@@ -565,7 +565,7 @@ were reverted.
 
 ## Plant collisions off (an experiment to find the lag spikes)
 
-`PHYS.plants`, now **off** by default and switchable live in the performance panel ("Plant collisions"), takes plant
+`PHYS.plants`, now **on** by default (it was off while hunting lag spikes) and switchable live in the performance panel ("Plant collisions"), takes plant
 matter out of collision entirely:
 - trunks, saplings, limbs and branches;
 - logs, ground wood, roots and stumps;

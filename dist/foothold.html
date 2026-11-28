@@ -167,7 +167,7 @@
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="32" selected>32 m</option><option value="40">40 m</option></select></label>
     <label for="qFoliage">Foliage<select id="qFoliage"><option value="1">Shown</option><option value="0">Hidden (wood, rock and ground only)</option></select></label>
     <label for="qBodyCol">Body collisions<select id="qBodyCol"><option value="1">On</option><option value="0">Off (walk on the ground through everything)</option></select></label>
-    <label for="qPlantCol">Plant collisions<select id="qPlantCol"><option value="1">On</option><option value="0" selected>Off (only rock and soil)</option></select></label>
+    <label for="qPlantCol">Plant collisions<select id="qPlantCol"><option value="1" selected>On</option><option value="0">Off (only rock and soil)</option></select></label>
     <label for="qRoots">Roots<select id="qRoots"><option value="1">Shown</option><option value="0">Hidden</option></select></label>
     <label for="qGround">Ground cover<select id="qGround"><option value="1">Shown</option><option value="0">Hidden</option></select></label>
     <label for="qPR">Resolution<select id="qPR"><option value="auto">Default</option><option value="1">1× pixels</option><option value="0.75">0.75× pixels</option><option value="0.5">0.5× pixels</option></select></label>
@@ -4433,7 +4433,7 @@ function closestRaySeg(e, d, ws, k, maxT) { // closest approach of the ray e + t
 //           plant moves only when the hands push it. Switchable live (setPlantCollide).
 //   bend:   with plants on, the body also pushes the plants it touches into bending (off: they stay solid but rigid)
 //   body:   the body colliding with anything but the ground (off: you walk on the terrain through rock, soil and plants)
-const PHYS = { free: false, breaks: false, roots: false, plants: false, bend: true, body: true };
+const PHYS = { free: false, breaks: false, roots: false, plants: true, bend: true, body: true };
 let plantsOn = true, bodyOn = true; // in effect now (PHYS.plants and PHYS.body are the settings)
 const NO_SOLIDS = new Map();
 function applyCollide() { // swap the collider maps: everything, everything but plant matter, or nothing (terrain only)

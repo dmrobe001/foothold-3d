@@ -1348,7 +1348,7 @@ function closestRaySeg(e, d, ws, k, maxT) { // closest approach of the ray e + t
 //           plant moves only when the hands push it. Switchable live (setPlantCollide).
 //   bend:   with plants on, the body also pushes the plants it touches into bending (off: they stay solid but rigid)
 //   body:   the body colliding with anything but the ground (off: you walk on the terrain through rock, soil and plants)
-const PHYS = { free: false, breaks: false, roots: false, plants: false, bend: true, body: true };
+const PHYS = { free: false, breaks: false, roots: false, plants: true, bend: true, body: true };
 let plantsOn = true, bodyOn = true; // in effect now (PHYS.plants and PHYS.body are the settings)
 const NO_SOLIDS = new Map();
 function applyCollide() { // swap the collider maps: everything, everything but plant matter, or nothing (terrain only)
