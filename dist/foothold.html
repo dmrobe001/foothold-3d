@@ -3999,9 +3999,9 @@ class NearBatch { // fixed-capacity instanced mesh refilled as the player moves
     const c = this.mesh.instanceColor.array; c[this.n * 3] = lin(r); c[this.n * 3 + 1] = lin(g); c[this.n * 3 + 2] = lin(b);
     this.n++;
   }
-  commit() { this.mesh.count = this.n; this.mesh.instanceMatrix.needsUpdate = true; this.mesh.instanceColor.needsUpdate = true; }
-  hide(i) { this.mesh.instanceMatrix.array.fill(0, i * 16, i * 16 + 16); this.mesh.instanceMatrix.needsUpdate = true; } // degenerate: draws nothing
-  show(i, m) { m.toArray(this.mesh.instanceMatrix.array, i * 16); this.mesh.instanceMatrix.needsUpdate = true; }
+  commit() { this.mesh.count = this.n; this.mesh.instanceMatrix.needsUpdate = true; this.mesh.instanceColor.needsUpdate = true; shadowDirty = true; }
+  hide(i) { this.mesh.instanceMatrix.array.fill(0, i * 16, i * 16 + 16); this.mesh.instanceMatrix.needsUpdate = true; shadowDirty = true; } // degenerate: draws nothing
+  show(i, m) { m.toArray(this.mesh.instanceMatrix.array, i * 16); this.mesh.instanceMatrix.needsUpdate = true; shadowDirty = true; }
 }
 
 // ---------------------------------------------------------------- plants near the player: grown skeletons
@@ -4010,6 +4010,7 @@ class NearBatch { // fixed-capacity instanced mesh refilled as the player moves
 // Beyond the ring, the tiles' card crowns draw them, and those hide the trees inside it (uNear), so each tree is drawn once.
 let PLANT_R = 32; const PCLASS = [1.5, 4, 10, 20, 35, 60], PSHAPE = ['shaded', 'open', 'forked', 'one-sided'];
 const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+let shadowDirty = true, shadowCount = 0; // what casts shadows changed (a swap, a refresh, a hidden piece): redraw the shadow map this frame, whatever the shadow interval, or for a frame or three the new things wear the old things' shadows
 function hidePatch(sh, origin, declare = false) {
   sh.uniforms.uNear = uNear;
   sh.vertexShader = `uniform vec3 uNear;\n${declare ? 'attribute vec4 aBend;\n' : ''}` + sh.vertexShader.replace('#include <clipping_planes_vertex>', `#include <clipping_planes_vertex>
@@ -4215,7 +4216,7 @@ function refreshPlants(px, pz, force) {
     v.bark.count = v.leaf.count = v.n; v.bark.visible = v.leaf.visible = v.n > 0;
     if (v.n) { v.bark.instanceMatrix.needsUpdate = true; v.bark.instanceColor.needsUpdate = true; v.leaf.instanceColor.needsUpdate = true; v.bendA.needsUpdate = true; v.wobA.needsUpdate = true; }
   }
-  uNear.value.set(px, pz, PLANT_R);
+  uNear.value.set(px, pz, PLANT_R); shadowDirty = true;
   refreshRoots(px, pz);
 }
 
@@ -4316,7 +4317,7 @@ function assembleRoots() {
   }
   for (const at of [g.attributes.position, g.attributes.normal, g.attributes.uv, g.attributes.color]) { at.clearUpdateRanges(); at.addUpdateRange(0, v * at.itemSize); at.needsUpdate = true; }
   g.index.clearUpdateRanges(); g.index.addUpdateRange(0, k); g.index.needsUpdate = true;
-  g.setDrawRange(0, k); rootBuf.mesh.visible = perfOpt.roots && k > 0;
+  g.setDrawRange(0, k); rootBuf.mesh.visible = perfOpt.roots && k > 0; shadowDirty = true;
 }
 // ---------------------------------------------------------------- branches in the world (docs/plants.md, step 3)
 // A live tree near the player is its library variant's graph seen through the tree's own placement: the instance
@@ -5555,7 +5556,7 @@ class MergeBuf { // one reusable, growing buffer for many small meshes near the 
     let v = 0, k = 0;
     for (const M of list) { if (!M) continue; P.set(M.pos, v * 3); N.set(M.nor, v * 3); U.set(M.uv, v * 2); C.set(M.col, v * 3); for (let q = 0; q < M.idx.length; q++) I[k + q] = M.idx[q] + v; v += M.pos.length / 3; k += M.idx.length; }
     for (const at of [g.attributes.position, g.attributes.normal, g.attributes.uv, g.attributes.color]) { at.clearUpdateRanges(); at.addUpdateRange(0, v * at.itemSize); at.needsUpdate = true; }
-    g.index.clearUpdateRanges(); g.index.addUpdateRange(0, k); g.index.needsUpdate = true; g.setDrawRange(0, k); this.mesh.visible = k > 0;
+    g.index.clearUpdateRanges(); g.index.addUpdateRange(0, k); g.index.needsUpdate = true; g.setDrawRange(0, k); this.mesh.visible = k > 0; shadowDirty = true;
   }
 }
 const logBuf = new MergeBuf(mats.root), logLeafBuf = { needle: null, leaf: null };
@@ -8543,7 +8544,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   // shadow camera follows the player, snapped to texels to avoid shimmering
   const texel = 96 / sun.shadow.mapSize.x, sx = Math.round(player.x / texel) * texel, sz = Math.round(player.z / texel) * texel;
   sun.target.position.set(sx, player.eye - 1.6, sz); sun.position.copy(sun.target.position).addScaledVector(sunDir, 150);
-  const shadowNow = perfOpt.shadow > 0 && frameNo % perfOpt.shadow === 0;
+  const shadowNow = perfOpt.shadow > 0 && (frameNo % perfOpt.shadow === 0 || shadowDirty); shadowDirty = false; if (shadowNow) shadowCount++;
   renderer.shadowMap.needsUpdate = shadowNow;
   updateTiles();
   terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8);
@@ -8710,6 +8711,7 @@ function updateTiles() {
     const d = Math.hypot(dx, dz);
     t.visible = d < 330;
     const nearTile = d < 30;
+    if (t.userData.wasNear !== nearTile) { t.userData.wasNear = nearTile; shadowDirty = true; }
     for (const m of t.userData.hi) m.visible = nearTile;
     for (const m of t.userData.lo) m.visible = !nearTile;
   }
@@ -8747,7 +8749,7 @@ start();
 
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
-  get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
+  get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
   physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, MD, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },
