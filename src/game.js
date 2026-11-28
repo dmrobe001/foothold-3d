@@ -285,11 +285,15 @@ const terrainU = {
   uCenter: { value: new THREE.Vector2(0, 0) }, uPatchHalf: { value: 48 }, uStone: { value: new THREE.Color(0.5, 0.48, 0.45) },
 };
 const NOISE_GLSL = `
-  float h21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+  // hash of a lattice point. The lattice index is wrapped first (mod 1024): hashing raw world-scale numbers (thousands of
+  // cells out at the fine scales) ran out of float precision, and the values came out quantized and striped
+  float h21(vec2 p){ p = mod(p, 1024.0); vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
   float vn(vec2 p){ vec2 i = floor(p), f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);
     return mix(mix(h21(i), h21(i + vec2(1.0, 0.0)), u.x), mix(h21(i + vec2(0.0, 1.0)), h21(i + vec2(1.0, 1.0)), u.x), u.y); }
   // two value-noise lattices rotated against each other: no visible grid at close range
-  float vr(vec2 p){ return 0.5 * (vn(p) + vn(mat2(0.8, -0.6, 0.6, 0.8) * p * 1.13 + 17.3)); }`;
+  float vr(vec2 p){ return 0.5 * (vn(p) + vn(mat2(0.8, -0.6, 0.6, 0.8) * p * 1.13 + 17.3)); }
+  // the same with the contrast of a single lattice (an average of two has about 1/sqrt(2) the spread): for colour layers
+  float vc(vec2 p){ return clamp(0.5 + 1.4 * (vr(p) - 0.5), 0.0, 1.0); }`;
 const TERRAIN_FRAG_HEAD = `varying vec3 vW; varying vec3 vNw;
   uniform sampler2D uEcoA; uniform sampler2D uEcoB; uniform vec2 uCenter; uniform float uPatchHalf; uniform float uDiscard; uniform vec3 uStone;
   ${NOISE_GLSL}
@@ -304,7 +308,7 @@ const TERRAIN_COLOR = `
   vec4 eA = texture2D(uEcoA, ecoUV(P)); vec4 eB = texture2D(uEcoB, ecoUV(P));
   float wet = eA.r, li = eA.g, con = eA.b, rk = eA.a, strm = eB.r;
   float dist = length(vViewPosition), near = 1.0 - smoothstep(8.0, 45.0, dist);
-  float n1 = vn(P * 1.9), n2 = vn(P * 0.42 + 7.0), n3 = vn(P * 0.07 + 3.0), n4 = vn(P * 7.0), n5 = vn(P * 0.9 + 11.0);
+  float n1 = vc(P * 1.9), n2 = vc(P * 0.42 + 7.0), n3 = vc(P * 0.07 + 3.0), n4 = vc(P * 7.0), n5 = vc(P * 0.9 + 11.0); // (two rotated lattices each: a single square lattice read as a grid of squares)
   float n6 = vr(P * 17.0 + 1.7), n7 = vr(P * 41.0);
   vec3 litter = mix(vec3(0.36, 0.27, 0.17), vec3(0.48, 0.36, 0.22), n1 * 0.6 + n4 * 0.4);
   vec3 duff = mix(vec3(0.28, 0.19, 0.12), vec3(0.39, 0.27, 0.17), n1 * 0.6 + n6 * 0.4);
