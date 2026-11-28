@@ -927,3 +927,22 @@ hold of step 23 (`VEER_HOLD`) is gone.
 **Measured:** the step 23 forest walks and the crown crossings gave exactly the same figures as step 23 (2.8 cm sideways
 per metre; 0.35 rad/m of turning; 20 reversals; 23 stop-go switches). On those walks, straight on seldom reopened within
 0.3 s of a veer. The difference is at single things brushed past. Gym 36/36.
+
+### Step 25: no trap inside a trunk
+
+**Problem:** now and then, in a dense crown or between close trees, the body stuck fast. Pushing any way did nothing.
+
+**Found with:** a search of 40 random forest walks (15 s each, slowly wandering heading). Wherever pushing forward made
+under 5 cm of progress in 1 s, the walk turned 90° four times, pushing 1 s each way.
+
+**Cause:** two parts.
+1. `stemPushOut` made one pass, trunks first, then stems. A stem (branch, sapling) beside a trunk could push the body
+   back inside the trunk's circle.
+2. Inside a stem's circle the move out is eased (at most the step plus 2 cm). But `assess` refused every point still
+   inside a trunk (`trunkHit`). No move was taken, so the command speed bled to nothing, and the step shrank to about
+   2 mm. Nothing ever got out: a deadlock in every direction.
+
+**Now:**
+- `stemPushOut` makes three passes, stems then trunks, so a trunk has the last word.
+- `trunkHit` is given where you come from. A point further out of a trunk you are already inside is not a hit, so you
+  can always ease out.
