@@ -3316,6 +3316,7 @@ function pushPatch(sh, footR) {
     vec3 pushIO = vec3(1e6); float pushUp = 0.0;
     #ifdef USE_INSTANCING
       mvPosition = instanceMatrix * mvPosition;
+      if (mvPosition.w < 0.5) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; } // a hidden instance (zero matrix): draw nothing. Offsets added to a w = 0 point made it a direction, a streak to infinity
       pushIO = (modelMatrix * vec4(instanceMatrix[3].xyz, 1.0)).xyz;
       pushUp = normalize(instanceMatrix[1].xyz).y;
     #endif
@@ -5216,6 +5217,7 @@ function rodPatch(sh, o, inst) {
     vec4 mvPosition = vec4(transformed, 1.0);
 ${inst ? `#ifdef USE_INSTANCING
       mvPosition = instanceMatrix * mvPosition;
+      if (mvPosition.w < 0.5) { gl_Position = vec4(0.0, 0.0, -2.0, 1.0); return; } // hidden instance (zero matrix): see above
 #endif
 ` : ''}
     mvPosition = modelMatrix * mvPosition;
