@@ -872,3 +872,41 @@ From play:
 - A level wall met 23° off square, either way: the legs swung the way of heading in both. The step 21 build also did
   here, by its alternation; the rule now makes it so.
 - Gym 36/36.
+
+## Step 23: why you dodged; stepping onto low things
+
+From play, running in the forest: the body often dodged or was pushed sideways. Was it sidestepping branches on the
+ground? Generally, something low enough to step over should get a foot planted on it, for a little rise and fall.
+
+**Measured first** (six straight 20 s walks from spread-out starts, plant collisions on). Sideways motion was 8.3 cm per
+metre walked; with plant collisions off, 1.0. Of 12.5 m sideways, 10.1 m came while steering had veered off the way you
+push. In those frames straight on was **not** blocked: the steering of step 7 tries the angle taken last first, so after
+one moment of being held up it kept walking 20–50° off the stick for as long as that angle still worked. That was the
+dodge.
+
+**The rules now:**
+- **Back to straight** (`VEER_HOLD`). Once straight on has been open for 0.3 s, it is tried first again; the body
+  turns back at the usual 3 rad/s.
+- **Stepping onto, not over** (`STEP_ONTO`). A top low enough to step over (up to 0.55 m) is stepped onto at any pace;
+  only walking slowly did that before. The gait already puts a foot on the highest thing under it, so the body rises
+  onto the branch and down off it. Squaring up to cross a thin top (step 4's `crossPlan`) no longer arises, since it
+  only applied to stepping over. It had turned you to cross a branch met at an angle square on: another sideways push.
+- **Branches you can step onto are not steered round.** A stiff plant segment ahead (`planScan`) that is too stiff to
+  push aside is steered round only if its top is more than a step high.
+- **A swing over a low top** (its footholds under the bob's pelvis height) had no real spring to solve for: the
+  square root went negative and the player's position became not-a-number. The spring is now at least a small hop
+  (0.8 m/s). Any script whose pose ever comes out not finite is abandoned where you are.
+
+**Measured:**
+
+| | before | now |
+|---|---|---|
+| forest walks, plant collisions on: sideways per metre | 8.3 cm (after the step onto and branch changes; 3.8 before them) | 2.8 cm |
+| ... sideways while veered | 10.1 m | 2.0 m |
+| ... rises onto things (frames rising > 3 cm) | 54 | 112 |
+| forest walks, plant collisions off: sideways per metre | 1.0 cm | 1.0 cm |
+| crowns (step 7 measure): turning of the path | 0.45 rad/m | 0.35 rad/m |
+| ... reversals; stop-go switches | 31; 117 (step 12) | 20; 23 |
+| ... eye height jerk | 50.3 | 30.7 |
+
+Gym 36/36.
