@@ -910,3 +910,20 @@ dodge.
 | ... eye height jerk | 50.3 | 30.7 |
 
 Gym 36/36.
+
+## Step 24: steering returns to straight at once, keeping its side
+
+From play: steering should not be sticky as described. It should return to straight ahead as soon as possible, but keep
+to the same side when straight ahead does not work and that side still does.
+
+**Now:** candidates are tried in a fixed order:
+1. straight on, every frame;
+2. the side veered to last, 0.35, 0.6 and 0.87 rad;
+3. the other side, the same.
+
+The turn toward the chosen angle is still limited to 3 rad/s, so the return to straight is a turn, not a snap. The 0.3 s
+hold of step 23 (`VEER_HOLD`) is gone.
+
+**Measured:** the step 23 forest walks and the crown crossings gave exactly the same figures as step 23 (2.8 cm sideways
+per metre; 0.35 rad/m of turning; 20 reversals; 23 stop-go switches). On those walks, straight on seldom reopened within
+0.3 s of a veer. The difference is at single things brushed past. Gym 36/36.

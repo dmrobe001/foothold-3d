@@ -3802,7 +3802,6 @@ const SWING_HANDS = 4, SWING_VY = 3.2, SEAT_DRAG = 2, SCOOT_VY = 0.6; // the swi
 const SCOOT_REACH = 0.7, ROLL_DROP = 0.25, SEAT_REACH = 0.8, SCOOT_V = 1.6; // the seat: a far edge within 0.7 m of the footholds is slid off; a floor beyond within 0.25 m of the top is rolled up onto, within 0.8 m the feet reach it first; deeper, the seat slides off at 1.6 m/s
 const SWING_V = 0.5; // m/s: arriving faster than this (and pushing on), the mantle is the flowing swing
 const STEP_DOWN = 0.45; // m: a drop walked off as a step down; deeper is a fall
-const VEER_HOLD = 0.3; // s: straight on open this long, a veer gives way back to it
 const STEER_TURN = 3; // rad/s: how fast the way you walk may swing off the way you push (steering round things)
 const QUAD_TURN = 1.5; // rad/s: the fastest the body turns on hands (the head is well ahead of the hips: turning swings it)
 const MANTLE_MAX = 1.7, MANTLE_LOW = 1.0; // the highest top the hands press you up onto; below MANTLE_LOW (about the waist) a mantle ranks with a hop
@@ -4257,16 +4256,13 @@ function movePlayer(dt) {
       if (body.four) go = tryMove(dx, dz, 0); // on hands, you go where the holds lead or not at all
       else if (body.gap) { for (const c of gapC) if ((go = tryMove(...c, 'gap'))) break; }
       else {
-        // Walking: straight on, or veering up to ~50° either way. The way taken is an angle off the way you push (o), and it
-        // is sticky: the candidate nearest the last one taken is tried first, and the body turns toward a new one at most
+        // Walking: straight on, or veering up to ~50° either way. The way taken is an angle off the way you push (o). Straight
+        // on is tried first, then the side veered to last, then the other; the body turns toward a new one at most
         // STEER_TURN rad/s, standing still while the way it is turning through does not fit. Head-on into a wall nothing
         // fits and you stop (no response, not a search back and forth); at an edge or round a boulder you veer.
         const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a)), base = wrap(Math.atan2(dz, dx) - raw), prev = body.steerOff ?? base;
         const cand = (o) => { const v = wrap(o - base), k = v ? Math.max(0.5, Math.cos(v) * 0.9) : 1, a = raw + o; return tryMove(Math.cos(a) * step * k, Math.sin(a) * step * k, v ? Math.sign(v) : 0); };
-        const offs = [0]; if (!wide) for (const a of [0.35, 0.6, 0.87]) offs.push(a, -a);
-        const straight = cand(base); body.clearT = straight ? (body.clearT || 0) + dt : 0; // straight on has been open this long
-        if (body.clearT > VEER_HOLD) offs.sort((u, v) => Math.abs(u) - Math.abs(v)); // open for a while: back to the way you push (turning at STEER_TURN), not kept veering because the veer still works
-        else offs.sort((u, v) => Math.abs(wrap(base + u - prev)) + 0.15 * Math.abs(u) - Math.abs(wrap(base + v - prev)) - 0.15 * Math.abs(v));
+        const sd = body.veer || 1, offs = [0]; if (!wide) { for (const a of [0.35, 0.6, 0.87]) offs.push(a * sd); for (const a of [0.35, 0.6, 0.87]) offs.push(-a * sd); } // straight on first, always; failing that, the side veered to last, the least angle first; then the other side
         let T = null; for (const v of offs) { const r = cand(base + v); if (r) { T = base + v; go = r; break; } }
         if (T !== null) {
           const d = wrap(T - prev), A = Math.abs(d) <= STEER_TURN * dt ? T : prev + Math.sign(d) * STEER_TURN * dt;
