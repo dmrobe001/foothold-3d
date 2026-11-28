@@ -6529,7 +6529,7 @@ function footSupport(x, z) { // the highest footing under a foot-sized ring (and
 const feetAt = (x, z) => footSupport(x, z);
 const slopeAt = (x, z) => Math.hypot(sampleGrid(W.H, N, x + 1, z) - sampleGrid(W.H, N, x - 1, z), sampleGrid(W.H, N, x, z + 1) - sampleGrid(W.H, N, x, z - 1)) / 2;
 const supportGrad = (x, z, e = 0.15) => Math.hypot(supportAt(x + e, z) - supportAt(x - e, z), supportAt(x, z + e) - supportAt(x, z - e)) / (2 * e);
-function trunkHit(x, z) { for (const t of nearbyTrunks(x, z)) if (Math.hypot(t.x - x, t.z - z) < t.r) return true; return false; }
+function trunkHit(x, z, px, pz) { for (const t of nearbyTrunks(x, z)) { const d = Math.hypot(t.x - x, t.z - z); if (d < t.r && !(px !== undefined && d > Math.hypot(t.x - px, t.z - pz) + 1e-4)) return true; } return false; } // (from (px, pz): a move further out of a trunk you are already inside is not a hit, so you can always ease out)
 function blockedAt(x, z) { return trunkHit(x, z) || footSupport(x, z) - ground(x, z) > SCRAMBLE; }
 function nearbyTrunks(x, z) {
   const ci = Math.floor((x + HALF) / 8), cj = Math.floor((z + HALF) / 8), out = [];
@@ -6657,14 +6657,9 @@ function steerAround(px, pz, dx, dz) { // bend the step around stems ahead; the 
   return [(nx / nl) * step, (nz / nl) * step];
 }
 function stemPushOut(x, z) { // trunks and woody stems: slide around them rather than stopping dead
-  for (const t of nearbyTrunks(x, z)) {
-    const ex = x - t.x, ez = z - t.z, d = Math.hypot(ex, ez);
-    if (d < t.r) { x = t.x + (ex / (d || 1)) * t.r; z = t.z + (ez / (d || 1)) * t.r; }
-  }
-  for (const o of stemObstacles(x, z)) {
-    const ex = x - o.x, ez = z - o.z, d = Math.hypot(ex, ez), r = o.r + 0.2;
-    if (d < r) { x = o.x + (ex / (d || 1)) * r; z = o.z + (ez / (d || 1)) * r; }
-  }
+  const trunks = nearbyTrunks(x, z), stems = stemObstacles(x, z);
+  const out = (cx, cz, r) => { const ex = x - cx, ez = z - cz, d = Math.hypot(ex, ez); if (d < r) { x = cx + (ex / (d || 1)) * r; z = cz + (ez / (d || 1)) * r; } };
+  for (let pass = 0; pass < 3; pass++) { for (const o of stems) out(o.x, o.z, o.r + 0.2); for (const t of trunks) out(t.x, t.z, t.r); } // stems, then trunks last, a few times over: a stem beside a trunk no longer pushes you back inside it (a trunk has the last word)
   return [x, z];
 }
 
@@ -6853,7 +6848,7 @@ function legRoom(x, z, s) { // (every 10 cm from the body to the foothold: a thi
 function assess(x, z, px, pz) {
   let sup = footSupport(x, z); const kind = footKind; { const mx = x - px, mz = z - pz, ml = Math.hypot(mx, mz); if (ml > 1e-6) { const so = stepOverAt(x, z, sup, mx / ml, mz / ml); if (so !== null) sup = so; } }
   const rise = sup - rig.feet;
-  if (rise > SCRAMBLE || trunkHit(x, z)) return null;
+  if (rise > SCRAMBLE || trunkHit(x, z, px, pz)) return null;
   const mx = x - px, mz = z - pz, ml = Math.hypot(mx, mz) || 1, ux = mx / ml, uz = mz / ml;
   const U = [ux, uz], head = Math.min(ceilingAt(x, z, sup, U), ceilingAt(x + ux * 0.45, z + uz * 0.45, sup, U), body.four ? ceilingAt(x + ux * 0.9, z + uz * 0.9, sup, U) : Infinity) - sup;
   if (head < CLEAR4) return null; // on hands, the head and chest are well ahead of the hips
