@@ -2,15 +2,9 @@
 // south-east in rank order, then reports (1) how well shared edges match, field by field, (2) whether each patch is like
 // the origin (relief, slope, wetness, stand), and (3) that a patch comes out the same when made twice.
 // Run: node tools/patch-test.mjs [seed]
-import { generatePatch, predecessors, patchKey, WORLD, HALF, N, NF, sampleGrid } from '../src/worldgen.js';
+import { generatePatch, predecessors, predRecord, patchKey, N, NF } from '../src/worldgen.js';
 const seed = +(process.argv[2] || 1), opt = { seed };
 const made = new Map();
-// what a successor is given of a finished patch
-export function predRecord(w) {
-  const stems = [];
-  for (const t of w.trees) if (t.st <= 1 && (Math.abs(t.x - w.ox) > HALF - 5 || Math.abs(t.z - w.oz) > HALF - 5)) stems.push(t.x, t.z, t.d);
-  return { pi: w.pi, pj: w.pj, H: w.H, acc: w.acc, slope: w.slope, north: w.north, wet: w.wet, stream: w.stream, light: w.light, conShare: w.conShare, pits: w.pits, predOff: w.predOff, stems };
-}
 async function make(pi, pj) {
   const k = patchKey(pi, pj); if (made.has(k)) return made.get(k);
   const preds = [];

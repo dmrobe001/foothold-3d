@@ -274,6 +274,28 @@ const pitKeep = (preds, ox, oz, x, z) => {
   return f;
 };
 
+// Terrain before erosion, one function of world position: domain-warped fBm plus ridged noise (heights before the datum).
+// Beyond the patches made so far, the game draws this (erosion moves valleys by a few metres; it is only seen far off).
+export function rawTerrain(seed) {
+  const R = (k) => mulberry32((seed * 2654435761 + k * 40503) >>> 0);
+  const nzA = makeNoise2D(R(2)), nzB = makeNoise2D(R(3)), nzW = makeNoise2D(R(4)), nzC = makeNoise2D(R(5)), nzD = makeNoise2D(R(6));
+  return (x, z) => {
+    const wx = x + 50 * fbm(nzW, x / 350, z / 350, 3), wz = z + 50 * fbm(nzW, x / 350 + 31.7, z / 350 - 12.3, 3);
+    const base = fbm(nzA, wx / 520, wz / 520, 5) * 36;
+    const rmask = 0.45 + 0.55 * smoothstep(-0.4, 0.5, fbm(nzC, x / 700, z / 700, 2));
+    const r = 1 - Math.abs(fbm(nzB, wx / 230, wz / 230, 4));
+    const det = fbm(nzD, x / 45, z / 45, 3) * 1.4;
+    return base + r * r * 20 * rmask + det;
+  };
+}
+// What a successor is given of a finished patch (its predecessor record): the fields it is fitted to, its flow, its pits,
+// and its stems near the edges (x, z, dbh triples).
+export function predRecord(w) {
+  const stems = [];
+  for (const t of w.trees) if (t.st <= 1 && (Math.abs(t.x - w.ox) > HALF - 5 || Math.abs(t.z - w.oz) > HALF - 5)) stems.push(t.x, t.z, t.d);
+  return { pi: w.pi, pj: w.pj, H: w.H, acc: w.acc, slope: w.slope, north: w.north, wet: w.wet, stream: w.stream, light: w.light, conShare: w.conShare, pits: w.pits, predOff: w.predOff, stems };
+}
+
 // The origin patch (and the only patch, for the gym and tests): generatePatch with no position.
 export async function generateWorld(opt = {}, progress = async () => {}) { return generatePatch(opt, {}, progress); }
 
@@ -299,17 +321,8 @@ export async function generatePatch(opt = {}, at = {}, progress = async () => {}
   // 1. terrain, on the patch and its margin ------------------------------------------------------------
   const m = MARGIN, NE = N + 2 * m, NE2 = NE * NE;
   const xOf = (i) => (i - m) * CELL - HALF + ox, zOf = (j) => (j - m) * CELL - HALF + oz;
-  const nzA = makeNoise2D(R(2)), nzB = makeNoise2D(R(3)), nzW = makeNoise2D(R(4)), nzC = makeNoise2D(R(5)), nzD = makeNoise2D(R(6));
-  const HE = new Float32Array(NE2);
-  for (let j = 0; j < NE; j++) for (let i = 0; i < NE; i++) {
-    const x = xOf(i), z = zOf(j);
-    const wx = x + 50 * fbm(nzW, x / 350, z / 350, 3), wz = z + 50 * fbm(nzW, x / 350 + 31.7, z / 350 - 12.3, 3);
-    const base = fbm(nzA, wx / 520, wz / 520, 5) * 36;
-    const rmask = 0.45 + 0.55 * smoothstep(-0.4, 0.5, fbm(nzC, x / 700, z / 700, 2));
-    const r = 1 - Math.abs(fbm(nzB, wx / 230, wz / 230, 4));
-    const det = fbm(nzD, x / 45, z / 45, 3) * 1.4;
-    HE[j * NE + i] = base + r * r * 20 * rmask + det;
-  }
+  const raw = rawTerrain(seed), HE = new Float32Array(NE2);
+  for (let j = 0; j < NE; j++) for (let i = 0; i < NE; i++) HE[j * NE + i] = raw(xOf(i), zOf(j));
   await progress('Shaping terrain', 0.04);
   const S = 50;
   for (let k = 0; k < NE2; k++) HE[k] /= S;

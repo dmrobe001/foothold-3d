@@ -1,7 +1,7 @@
 // Foothold renderer, controls and UI. World data comes from ./worldgen.js.
 import * as THREE from 'three';
-import { generateWorld, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
-import { settleDeadfall, trunkProfile } from './deadfall.js';
+import { generateWorld, generatePatch, rawTerrain, predRecord, predecessors, patchRank, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
+import { settleDeadfallSteps, trunkProfile } from './deadfall.js';
 import { buildGymWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
 import * as SK from './skeleton.js';
 import * as PL from './plants.js';
@@ -300,7 +300,7 @@ const NOISE_GLSL = `
 const TERRAIN_FRAG_HEAD = `varying vec3 vW; varying vec3 vNw;
   uniform sampler2D uEcoA; uniform sampler2D uEcoB; uniform vec2 uCenter; uniform float uPatchHalf; uniform float uDiscard; uniform vec3 uStone;
   ${NOISE_GLSL}
-  vec2 ecoUV(vec2 xz){ return ((xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / ${N.toFixed(1)}; }
+  vec2 ecoUV(vec2 xz){ return ((xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / 512.0; } // (a 512-texel window that wraps around)
   float bumpH(vec2 P, float rough){ return (0.012 * vr(P * 8.0) + 0.006 * vr(P * 21.0 + 3.1)) * rough + 0.02 * smoothstep(0.72, 0.9, vr(P * 4.3)) * rough; }
   float triN(vec3 p, vec3 w, float s){ return vr(p.zy * s) * w.x + vr(p.xz * s + 5.0) * w.y + vr(p.xy * s + 9.0) * w.z; }
 `;
@@ -364,10 +364,10 @@ nearTerrainMat.onBeforeCompile = (sh) => {
   Object.assign(sh.uniforms, terrainU, { uDiscard: { value: 0 } });
   sh.vertexShader = `varying vec3 vW; varying vec3 vNw;
     uniform sampler2D uHF; uniform sampler2D uHC; uniform vec2 uCenter; uniform float uPatchHalf;
-    float hfAt(ivec2 c){ return texelFetch(uHF, clamp(c, ivec2(0), ivec2(${NF - 1})), 0).r; }
-    float hcAt(ivec2 c){ return texelFetch(uHC, clamp(c, ivec2(0), ivec2(${N - 1})), 0).r; }
+    float hfAt(ivec2 c){ return texelFetch(uHF, c & ivec2(1023), 0).r; } // windows that wrap around (FieldWindow)
+    float hcAt(ivec2 c){ return texelFetch(uHC, c & ivec2(255), 0).r; }
     float coarseH(vec2 w){
-      vec2 g = (w + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)}; ivec2 i = clamp(ivec2(floor(g)), ivec2(0), ivec2(${N - 2})); vec2 f = g - vec2(i);
+      vec2 g = (w + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)}; ivec2 i = ivec2(floor(g)); vec2 f = g - vec2(i);
       float h00 = hcAt(i), h10 = hcAt(i + ivec2(1, 0)), h01 = hcAt(i + ivec2(0, 1)), h11 = hcAt(i + ivec2(1, 1));
       return (f.x + f.y < 1.0) ? h00 + f.x * (h10 - h00) + f.y * (h01 - h00) : h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
     }
@@ -812,7 +812,7 @@ rockMat.onBeforeCompile = (sh) => {
     float crack = (1.0 - smoothstep(0.0, 0.018, abs(tri(wq, tw, 1.6) - 0.5))) * smoothstep(0.45, 0.6, g1);
     c *= 1.0 - 0.45 * crack;
     c *= 1.0 - uBedding * 0.16 * smoothstep(0.45, 0.55, fract(vRW.y * 2.6 + g1 * 0.4));
-    vec4 eA = texture2D(uEcoA, ((vRW.xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / ${N.toFixed(1)});
+    vec4 eA = texture2D(uEcoA, ((vRW.xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / 512.0);
     float up = clamp(vRN.y, 0.0, 1.0);
     float lich = smoothstep(0.64, 0.7, tri(vRW + 13.0, tw, 3.1)) * (0.35 + 0.65 * up) * (0.5 + 0.5 * eA.g);
     c = mix(c, pow(uLichen, vec3(2.2)) * (0.85 + 0.3 * g3), lich * 0.85);
@@ -1017,19 +1017,22 @@ function impostorMaterials(tex) {
   return { leaf: m, depth: d };
 }
 // keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [u0, v0, wA, wB, top] and builds impAtlas / impMats.
-function bakeImpostors(keys) {
+function bakeImpostors(keys, had = null) { // had: cells already baked (a patch's new keys are drawn into the same atlas, the rest kept)
   const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = AW / 16, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = 5;
-  const list = [...keys.values()], rows = Math.max(1, Math.ceil(list.length / perRow)), AH = Math.min(8192, 1 << Math.ceil(Math.log2(rows * ch)));
-  impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose();
-  const rt = new THREE.WebGLRenderTarget(AW, AH, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); // mips once, after the last view
-  const scene = new THREE.Scene(), out = new Map(), avg = textureMeans().leaf;
+  const list = [...keys.values()], maxKeys = Math.max(list.length, 4 * SPECIES.filter((S) => S.regions?.includes(W.region ?? 'temperate')).length); // (a species has at most 4 far keys: 3 size classes, and a one-sided crown for the biggest)
+  const rows = Math.max(1, Math.ceil(maxKeys / perRow)), AH = Math.min(8192, 1 << Math.ceil(Math.log2(rows * ch))); // fixed per region, so a rebake for a new patch keeps every cell in place
+  const keep = had && impAtlas && impAtlas.width === AW && impAtlas.height === AH;
+  if (!keep) { impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose(); }
+  const rt = keep ? impAtlas : new THREE.WebGLRenderTarget(AW, AH, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); // mips once, after the last view
+  const scene = new THREE.Scene(), out = keep ? new Map(had) : new Map(), avg = textureMeans().leaf;
   const leafM = { leaf: new THREE.MeshBasicMaterial({ map: tex.leaf, alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true }), needle: new THREE.MeshBasicMaterial({ map: tex.needle, alphaTest: 0.38, side: THREE.DoubleSide, vertexColors: true }) };
   const barkM = new THREE.MeshBasicMaterial({ map: tex.bark }); barkM.onBeforeCompile = barkStylePatch; barkM.customProgramCacheKey = () => 'impBakeBark';
   const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
-  renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); rt.scissorTest = false; renderer.setRenderTarget(rt); renderer.clear();
+  renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); rt.scissorTest = false; renderer.setRenderTarget(rt); if (!keep) renderer.clear();
   const cam = new THREE.OrthographicCamera(-1, 1, 1, 0, 0.1, 200);
   const tg = performance.now(); for (const k of list) plantVariant(k.sp, k.ci, k.shape, 0); bakeImpostors.growMs = Math.round(performance.now() - tg); // (most are already grown for the near ring)
-  list.forEach((k, i) => {
+  const todo = list.map((k, i) => [k, i]).filter(([k]) => !out.has(`${k.sp}:${k.ci}:${k.shape}`)), last = todo.length ? todo[todo.length - 1][1] : -1;
+  todo.forEach(([k, i]) => {
     const v = plantVariant(k.sp, k.ci, k.shape, 0), conifer = isConifer(k.sp);
     const lm = leafM[conifer ? 'needle' : 'leaf'].clone(), lt = leafTint(k.sp), bt = TINT.bark[k.sp];
     lm.color.setRGB(lin(lt[0]), lin(lt[1]), lin(lt[2])); const bm = barkM.clone(); bm.onBeforeCompile = barkStylePatch; bm.color.setRGB(lin(bt[0]) * 0.85, lin(bt[1]) * 0.85, lin(bt[2]) * 0.85);
@@ -1044,7 +1047,7 @@ function bakeImpostors(keys) {
       [[x0 + 2 * cw, y0, cw, cw], [0, 50, 0], [0, 0, -1], [-Math.max(wA, wB), Math.max(wA, wB), Math.max(wA, wB), -Math.max(wA, wB)]],
     ];
     shots.forEach(([vp, p, up, f], si) => {
-      rt.texture.generateMipmaps = i === list.length - 1 && si === 2;
+      rt.texture.generateMipmaps = i === last && si === 2;
       rt.viewport.set(vp[0] + pad, vp[1] + pad, vp[2] - 2 * pad, vp[3] - 2 * pad); rt.scissor.copy(rt.viewport); rt.scissorTest = true;
       cam.left = f[0]; cam.right = f[1]; cam.top = f[2]; cam.bottom = f[3]; cam.position.set(...p); cam.up.set(...up); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
       renderer.setRenderTarget(rt); renderer.clearDepth(); renderer.render(scene, cam);
@@ -1055,7 +1058,7 @@ function bakeImpostors(keys) {
   rt.scissorTest = false; renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
   leafM.leaf.dispose(); leafM.needle.dispose(); barkM.dispose();
   impU.uCell.value.set(cw / AW, ch / AH); impU.uSq.value = cw / AH; impU.uPad.value.set(pad / AW, pad / AH);
-  impAtlas = rt; impMats = impostorMaterials(rt.texture);
+  if (!keep) { impAtlas = rt; impMats = impostorMaterials(rt.texture); }
   return out;
 }
 
@@ -1146,7 +1149,7 @@ const ROOT_TINT = [[0.56, 0.50, 0.44], [0.60, 0.50, 0.42], [0.58, 0.54, 0.48], [
 function outcropTop(x, z) { let y = -Infinity; for (const o of solidsAt(x, z)) if (o.kind === 'mesh' && o.big !== undefined) y = Math.max(y, topOf(o, x, z)); return y; }
 function rootSite(t) {
   const g = (x, z) => ground(x, z), gx = (g(t.x + 1.5, t.z) - g(t.x - 1.5, t.z)) / 3, gz = (g(t.x, t.z + 1.5) - g(t.x, t.z - 1.5)) / 3;
-  return { soil: t.soil ?? 0.6, slope: [gx, gz], wet: sampleGrid(W.wet, N, t.x, t.z), rocky: sampleGrid(W.rock, N, t.x, t.z) };
+  return { soil: t.soil ?? 0.6, slope: [gx, gz], wet: fld('wet', t.x, t.z), rocky: fld('rock', t.x, t.z) };
 }
 // A root system as the same kind of object as a crown: a graph of segments with wood properties. Built for a standing
 // tree (draped over the ground: buried segments are held by the soil, exposed ones are rods, and an exposed run that
@@ -2676,7 +2679,22 @@ let worldGroup = null; // all meshes for the current world
 let tiles = [];        // {group, cx, cz}
 let near = null;       // near-field scatter batches
 let colTrunks = null, colLogs = null, logCells = null, pieceCells = new Map(), solidSink = null;
-const ground = (x, z) => sampleGrid(W.HF, NF, x, z);
+// ---- patches: the world beyond the first square (src/worldgen.js, "patches"). patchData holds every patch made so far
+// (the generator's record, by pkey); patchLive the installed ones (meshes, solids, plants). Fields are read from whichever
+// patch holds the point; where none is made yet the ground is the terrain before erosion (seen only far off).
+const pkey = (pi, pj) => (pi + 32768) * 65536 + (pj + 32768);
+const patchData = new Map(), patchLive = new Map();
+let patchHit = null, rawH = null;
+function patchAt(x, z) {
+  const pi = Math.floor((x + HALF) / WORLD), pj = Math.floor((z + HALF) / WORLD), c = patchHit;
+  if (c && c.pi === pi && c.pj === pj) return c;
+  const P = patchData.get(pkey(pi, pj)); if (P) patchHit = P; return P || null;
+}
+const liveAt = (x, z) => patchLive.has(pkey(Math.floor((x + HALF) / WORLD), Math.floor((z + HALF) / WORLD)));
+const farGround = (x, z) => (rawH ? rawH(x, z) - W.datum.hmin : 0);
+const ground = (x, z) => { const P = patchAt(x, z); return P ? sampleGrid(P.HF, NF, x - P.ox, z - P.oz) : farGround(x, z); };
+// a 2 m (or, for light and conShare, 4 m) field at world (x, z): name is the record's key; dflt where no patch is made
+const fld = (name, x, z, dflt = 0) => { const P = patchAt(x, z); return P ? sampleGrid(P[name], name === 'light' || name === 'conShare' ? P.LN : N, x - P.ox, z - P.oz) : name === 'H' ? farGround(x, z) : dflt; };
 const LITH = { granite: { kind: 'angular', round: 0.5, col: [0.50, 0.48, 0.46], bed: 0, lichen: [0.66, 0.68, 0.56] }, sandstone: { kind: 'slab', round: 0.2, col: [0.58, 0.48, 0.37], bed: 1, lichen: [0.70, 0.66, 0.50] }, basalt: { kind: 'angular', round: 0.08, col: [0.30, 0.30, 0.29], bed: 0, lichen: [0.62, 0.66, 0.52] } };
 let hfTex = null, hcTex = null, ecoATex = null, ecoBTex = null, nearTerrain = null;
 
@@ -2693,55 +2711,136 @@ function dataTex(data, n, format, type, filter) {
   t.minFilter = t.magFilter = filter; t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; t.generateMipmaps = false; t.needsUpdate = true;
   return t;
 }
+// GPU copies of the ground fields for the shaders. Each is a fixed-size texture that wraps around (toroidal): world vertex
+// (I, J) (at x = I·step − HALF) lives in texel (I mod S, J mod S), and the texture holds the S×S vertices of a window
+// about the player, refilled a strip at a time as the window follows you and wherever a patch arrives. Shaders read only
+// near its middle: the 0.5 m ground within the near patch (48 m), the ecological fields within the fog (about 330 m).
+class FieldWindow {
+  constructor(S, step, comps, Arr, format, type, filter, fill) { // fill(I, J, data, o): world vertex (I, J) into data[o..]
+    Object.assign(this, { S, step, comps, fill, I0: null, J0: null });
+    this.data = new Arr(S * S * comps); this.tex = dataTex(this.data, S, format, type, filter); this.tex.wrapS = this.tex.wrapT = THREE.RepeatWrapping;
+  }
+  follow(x, z, force = false) { // recentre when you are a quarter window from its centre
+    const S = this.S, q = S / 8, I0 = Math.round((x + HALF) / this.step / q) * q - S / 2, J0 = Math.round((z + HALF) / this.step / q) * q - S / 2;
+    if (!force && this.I0 !== null && Math.abs(I0 - this.I0) < S / 4 && Math.abs(J0 - this.J0) < S / 4) return false;
+    const oI = this.I0, oJ = this.J0; this.I0 = I0; this.J0 = J0;
+    if (force || oI === null || Math.abs(I0 - oI) >= S || Math.abs(J0 - oJ) >= S) this.fillRect(I0, I0 + S, J0, J0 + S);
+    else {
+      if (I0 > oI) this.fillRect(oI + S, I0 + S, J0, J0 + S); else if (I0 < oI) this.fillRect(I0, oI, J0, J0 + S);
+      if (J0 > oJ) this.fillRect(I0, I0 + S, oJ + S, J0 + S); else if (J0 < oJ) this.fillRect(I0, I0 + S, J0, oJ);
+    }
+    this.tex.needsUpdate = true; return true;
+  }
+  fillRect(a0, a1, b0, b1) { // world vertices [a0, a1) × [b0, b1), clipped to the window
+    if (this.I0 === null) return;
+    const S = this.S, c = this.comps;
+    a0 = Math.max(a0, this.I0); a1 = Math.min(a1, this.I0 + S); b0 = Math.max(b0, this.J0); b1 = Math.min(b1, this.J0 + S);
+    for (let J = b0; J < b1; J++) { const row = (((J % S) + S) % S) * S; for (let I = a0; I < a1; I++) this.fill(I, J, this.data, (row + ((I % S) + S) % S) * c); }
+    this.tex.needsUpdate = true;
+  }
+  fillPatch(P) { const n = WORLD / this.step; this.fillRect(P.pi * n + HALF / this.step - n / 2, P.pi * n + HALF / this.step + n / 2 + 1, P.pj * n + HALF / this.step - n / 2, P.pj * n + HALF / this.step + n / 2 + 1); }
+}
+// the patch holding world vertex I of a grid with nPer vertices per patch side, and the vertex's index in it
+const vertPatch = (I, J, nPer) => { const pi = Math.floor(I / nPer), pj = Math.floor(J / nPer); return [patchData.get(pkey(pi, pj)), I - pi * nPer, J - pj * nPer]; };
+let fieldWins = null;
 function buildTextures() {
   for (const t of [hfTex, hcTex, ecoATex, ecoBTex]) t?.dispose();
-  hfTex = dataTex(W.HF, NF, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter);
-  hcTex = dataTex(W.H, N, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter);
-  const A = new Uint8Array(N * N * 4), B = new Uint8Array(N * N * 4);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const k = j * N + i, x = i * CELL - HALF, z = j * CELL - HALF, q = (n) => Math.round(clamp(n, 0, 1) * 255);
-    A[k * 4] = q(W.wet[k]); A[k * 4 + 1] = q(sampleGrid(W.light, W.LN, x, z)); A[k * 4 + 2] = q(sampleGrid(W.conShare, W.LN, x, z)); A[k * 4 + 3] = q(W.rock[k]);
-    B[k * 4] = q(W.stream[k]); B[k * 4 + 1] = q(W.soil[k]); B[k * 4 + 3] = 255;
-  }
-  ecoATex = dataTex(A, N, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter);
-  ecoBTex = dataTex(B, N, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter);
-  Object.assign(terrainU, {}); terrainU.uHF.value = hfTex; terrainU.uHC.value = hcTex; terrainU.uEcoA.value = ecoATex; terrainU.uEcoB.value = ecoBTex;
+  const q = (n) => Math.round(clamp(n, 0, 1) * 255);
+  fieldWins = {
+    hf: new FieldWindow(1024, 0.5, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, NF - 1); D[o] = P ? P.HF[j * NF + i] : farGround(I * 0.5 - HALF, J * 0.5 - HALF); }),
+    hc: new FieldWindow(256, CELL, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, N - 1); D[o] = P ? P.H[j * N + i] : farGround(I * CELL - HALF, J * CELL - HALF); }),
+    ecoA: new FieldWindow(512, CELL, 4, Uint8Array, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter, (I, J, D, o) => {
+      const [P, i, j] = vertPatch(I, J, N - 1); if (!P) { D[o] = 70; D[o + 1] = 90; D[o + 2] = 128; D[o + 3] = 0; return; }
+      const k = j * N + i, x = i * CELL - HALF, z = j * CELL - HALF;
+      D[o] = q(P.wet[k]); D[o + 1] = q(sampleGrid(P.light, P.LN, x, z)); D[o + 2] = q(sampleGrid(P.conShare, P.LN, x, z)); D[o + 3] = q(P.rock[k]); }),
+    ecoB: new FieldWindow(512, CELL, 4, Uint8Array, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter, (I, J, D, o) => {
+      const [P, i, j] = vertPatch(I, J, N - 1), k = j * N + i; D[o] = P ? q(P.stream[k]) : 0; D[o + 1] = P ? q(P.soil[k]) : 128; D[o + 2] = 0; D[o + 3] = 255; }),
+  };
+  hfTex = fieldWins.hf.tex; hcTex = fieldWins.hc.tex; ecoATex = fieldWins.ecoA.tex; ecoBTex = fieldWins.ecoB.tex;
+  terrainU.uHF.value = hfTex; terrainU.uHC.value = hcTex; terrainU.uEcoA.value = ecoATex; terrainU.uEcoB.value = ecoBTex;
   const L = LITH[W.opt.geology] || LITH.granite;
   terrainU.uStone.value.setRGB(L.col[0], L.col[1], L.col[2]);
   rockU.uBedding.value = L.bed; rockU.uPits.value = W.opt.geology === 'basalt' ? 1 : 0; rockU.uLichen.value.setRGB(...L.lichen);
 }
+function followFields(x, z, force = false) { if (fieldWins) for (const w of Object.values(fieldWins)) w.follow(x, z, force); }
 
+// Once per world: clear everything, make the shared meshes and maps, and install the origin patch (all at once, at load).
+// Patches made later are installed by installPatch a slice at a time between frames (see "patch scheduling").
+let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes = [], skirtMesh = null;
 function buildWorld() {
   if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
-  tiles = [];
-  buildTextures();
+  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null;
+  patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; genReset();
+  Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
+  patchData.set(pkey(W.pi, W.pj), W);
+  rawH = W.gym || !W.datum ? null : rawTerrain(W.seed);
+  buildTextures(); followFields(0, 0, true);
   const lith = LITH[W.opt.geology] || LITH.granite;
   // weathering: wet climates and granite round rock edges; dry climates keep fresh, sharp joint faces
   const rounding = clamp(({ dry: 0, mesic: 1, wet: 2 }[W.opt.moisture] ?? 1) - (W.opt.geology === 'basalt' ? 1 : 0), 0, 3);
-  const rocks = rockSet(lith.kind, rounding);
-
-  // far terrain mesh (2 m); the near patch covers the ground around the player at 0.5 m
-  const pos = new Float32Array(N * N * 3);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const k = j * N + i; pos[k * 3] = i * CELL - HALF; pos[k * 3 + 1] = W.H[k]; pos[k * 3 + 2] = j * CELL - HALF;
-  }
-  const idx = new Uint32Array((N - 1) * (N - 1) * 6); let q = 0;
-  for (let j = 0; j < N - 1; j++) for (let i = 0; i < N - 1; i++) {
-    const a = j * N + i, b = a + 1, c = a + N, d = c + 1;
-    idx[q++] = a; idx[q++] = c; idx[q++] = b; idx[q++] = b; idx[q++] = c; idx[q++] = d;
-  }
-  const tg = new THREE.BufferGeometry();
-  tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeVertexNormals();
-  const terrain = new THREE.Mesh(tg, terrainMat); terrain.receiveShadow = true;
-  worldGroup.add(terrain, buildSkirt());
+  worldRocks = rockSet(lith.kind, rounding);
   if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; }
   worldGroup.add(nearTerrain);
+  colTrunksAll = colTrunks = new Map(); colLogs = []; logCells = new Map(); solidsAll = solids = new Map(); solidsRock = new Map(); fineAll = fine = new Map(); fineRock = new Map(); pieceCells = new Map(); saplingAll = saplingCells = new Map(); plantCells = new Map(); rootCells = new Map(); branchLogCells = new Map();
+  for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
+  if (!plantGroup) { plantGroup = new THREE.Group(); scene.add(plantGroup); }
+  W.rockStyle = [lith.kind, rounding];
+  const it = installPatch(W); while (!it.next().done); // the origin, all at once
+  buildSkirt();
+  applyCollide(); // a new world keeps the collision settings
+  setFoliage(foliageOn); // and the foliage setting (the impostor material is new)
 
+  // near-field scatter
+  if (near) for (const nb of Object.values(near.b)) nb.mesh.dispose?.();
+  const Q = settings.quality === 'high', rocks = worldRocks;
+  near = {
+    cells: new Map(), cx: Infinity, cz: Infinity,
+    nz: makeNoise2D(mulberry32(W.seed * 7 + 3)), nz2: makeNoise2D(mulberry32(W.seed * 7 + 4)),
+    b: {
+      shrub: new NearBatch(geos.shrub, mats.shrub, 9000), fern: new NearBatch(geos.fern, mats.fern, 9000),
+      grass: new NearBatch(geos.grass, mats.grass, Q ? 18000 : 11000), sedge: new NearBatch(geos.grass, mats.grass, 7000),
+      herb: new NearBatch(geos.herb, mats.shrub, 7000), litter: new NearBatch(geos.litter, mats.litter, 7000),
+      tleaf: new NearBatch(geos.tleaf, mats.shrub, 3000), tstem: new NearBatch(geos.tstem, mats.wood, 3000),
+      seedB: new NearBatch(geos.broadLo, mats.leaf, 4000), seedC: new NearBatch(geos.coneLo, mats.needle, 4000),
+      twig: new NearBatch(geos.twig, mats.wood, 5000), stick: new NearBatch(geos.stick, mats.wood, 4000), limb: new NearBatch(geos.limb, mats.wood, 2000, { cast: true }),
+      ...Object.fromEntries(rocks.small.map((gm, i) => [`rockS${i}`, new NearBatch(gm, rockMat, 2000)])),
+      ...Object.fromEntries(rocks.big.map((gm, i) => [`rockB${i}`, new NearBatch(gm, rockMat, 300, { cast: true })])),
+      roundS: new NearBatch(rocks.roundS, rockMat, 3000), roundB: new NearBatch(rocks.roundB, rockMat, 500, { cast: true }),
+    },
+  };
+  for (const nb of Object.values(near.b)) worldGroup.add(nb.mesh);
+}
+
+// One patch's meshes, solids and plant records. A generator: it yields every few milliseconds' work, so a patch made
+// during play goes in between frames (the origin runs it straight through at load).
+function* installPatch(P) {
+  const tStart = performance.now(), group = new THREE.Group(), rocks = worldRocks, lith = LITH[W.opt.geology] || LITH.granite, ox = P.ox, oz = P.oz;
+  const live = { P, group, tiles: [], ms: 0 }; installPhase = 'terrain';
+  // far terrain (2 m), in 128 m pieces so each can be culled; normals from the heights across piece and patch edges
+  {
+    const SUB = 4, nS = (N - 1) / SUB + 1, Hc = (x, z) => fld('H', x, z);
+    for (let tj = 0; tj < SUB; tj++) for (let ti = 0; ti < SUB; ti++) {
+      const pos = new Float32Array(nS * nS * 3), nor = new Float32Array(nS * nS * 3);
+      for (let j = 0; j < nS; j++) for (let i = 0; i < nS; i++) {
+        const gi = ti * (nS - 1) + i, gj = tj * (nS - 1) + j, k = (j * nS + i) * 3, x = gi * CELL - HALF + ox, z = gj * CELL - HALF + oz;
+        pos[k] = x; pos[k + 1] = P.H[gj * N + gi]; pos[k + 2] = z;
+        const hx = Hc(x + CELL, z) - Hc(x - CELL, z), hz = Hc(x, z + CELL) - Hc(x, z - CELL), l = Math.hypot(hx, 2 * CELL, hz);
+        nor[k] = -hx / l; nor[k + 1] = 2 * CELL / l; nor[k + 2] = -hz / l;
+      }
+      const idx = new Uint32Array((nS - 1) * (nS - 1) * 6); let q = 0;
+      for (let j = 0; j < nS - 1; j++) for (let i = 0; i < nS - 1; i++) { const a = j * nS + i, b = a + 1, c = a + nS, d = c + 1; idx[q++] = a; idx[q++] = c; idx[q++] = b; idx[q++] = b; idx[q++] = c; idx[q++] = d; }
+      const tg = new THREE.BufferGeometry();
+      tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeBoundingSphere();
+      const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true;
+      group.add(m); live.tiles.push(m);
+      yield;
+    }
+  }
   // streams: a thin water sheet over channel cells
   {
     const wp = [], wi = [], map = new Int32Array(N * N).fill(-1);
-    for (let k = 0; k < N * N; k++) if (W.stream[k] > 0.3) { map[k] = wp.length / 3; wp.push(pos[k * 3], W.H[k] + 0.1 + 0.12 * W.stream[k], pos[k * 3 + 2]); }
+    for (let k = 0; k < N * N; k++) if (P.stream[k] > 0.3) { map[k] = wp.length / 3; wp.push((k % N) * CELL - HALF + ox, P.H[k] + 0.1 + 0.12 * P.stream[k], Math.floor(k / N) * CELL - HALF + oz); }
     for (let j = 0; j < N - 1; j++) for (let i = 0; i < N - 1; i++) {
       const a = j * N + i, b = a + 1, c = a + N, d = c + 1;
       if (map[a] >= 0 && map[b] >= 0 && map[c] >= 0) wi.push(map[a], map[c], map[b]);
@@ -2749,28 +2848,27 @@ function buildWorld() {
     }
     if (wi.length) {
       const wg = new THREE.BufferGeometry(); wg.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3)); wg.setIndex(wi); wg.computeVertexNormals();
-      const water = new THREE.Mesh(wg, mats.water); water.receiveShadow = true; worldGroup.add(water);
+      const water = new THREE.Mesh(wg, mats.water); water.receiveShadow = true; group.add(water);
     }
   }
+  installPhase = 'outcrops'; yield;
 
   // trees, snags, logs, root plates, outcrops — batched into 64 m tiles so whole tiles can be culled
   const TILE = 64, NT = WORLD / TILE;
-  const impKeys = new Map(), impItems = [];
+  const impItems = [];
   const B = Array.from({ length: NT * NT }, () => ({ imp: new Batch(), live: new Batch(), trunk: new Batch(), piece: new Batch(), butt: new Batch(), broad: new Batch(), cone: new Batch(), pine: new Batch(), plate: new Batch(), stumpLo: new Batch(), stumpHi: new Batch(), wad: { pos: [], nor: [], uv: [], col: [], idx: [] }, rk: [new Batch(), new Batch(), new Batch(), new Batch()] }));
-  const tileOf = (x, z) => clamp(Math.floor((z + HALF) / TILE), 0, NT - 1) * NT + clamp(Math.floor((x + HALF) / TILE), 0, NT - 1);
-  colTrunksAll = colTrunks = new Map(); colLogs = []; logCells = new Map(); solidsAll = solids = new Map(); solidsRock = new Map(); fineAll = fine = new Map(); fineRock = new Map(); pieceCells = new Map(); saplingAll = saplingCells = new Map(); plantCells = new Map(); rootCells = new Map(); branchLogCells = new Map();
-  for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
-  if (!plantGroup) { plantGroup = new THREE.Group(); scene.add(plantGroup); }
+  const tileOf = (x, z) => clamp(Math.floor((z - oz + HALF) / TILE), 0, NT - 1) * NT + clamp(Math.floor((x - ox + HALF) / TILE), 0, NT - 1);
   const ckey = (ci, cj) => ci * 4096 + cj;
   const pushCol = (map, x, z, item, cs = 8) => { const k = ckey(Math.floor((x + HALF) / cs), Math.floor((z + HALF) / cs)); let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(item); };
+  const colT = colTrunksAll, sapC = saplingAll;
   // bedrock outcrops: large, partly buried blocks on steep rocky ground, aligned with the slope
   {
-    const r = mulberry32(W.seed * 31 + 9);
+    const r = P === W ? mulberry32(W.seed * 31 + 9) : mulberry32(hash3(W.seed * 31 + 9, P.pi, P.pj));
     for (let j = 1; j < N - 1; j += 2) for (let i = 1; i < N - 1; i += 2) {
-      const k = j * N + i, rk = W.rock[k];
+      const k = j * N + i, rk = P.rock[k];
       if (rk < 0.35 || r() > rk * 0.55) continue;
-      const x = i * CELL - HALF + (r() - 0.5) * 3, z = j * CELL - HALF + (r() - 0.5) * 3;
-      if (sampleGrid(W.stream, N, x, z) > 0.3) continue;
+      const x = i * CELL - HALF + ox + (r() - 0.5) * 3, z = j * CELL - HALF + oz + (r() - 0.5) * 3;
+      if (fld('stream', x, z) > 0.3) continue;
       const s = 1.2 + 3.5 * r() * rk, gy = ground(x, z);
       const hx = ground(x + 1, z) - ground(x - 1, z), hz = ground(x, z + 1) - ground(x, z - 1);
       const tilt = Math.min(0.5, Math.hypot(hx, hz) / 2);
@@ -2780,20 +2878,23 @@ function buildWorld() {
       addSolid(Object.assign(meshSolid(rocks.big[vi], trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), x, z), { big: vi }), s * 1.6);
     }
   }
-  W.rockStyle = [lith.kind, rounding];
-  if (W.gym) buildGymExtras(rocks);
-  // deadfall: how each fallen stem came to rest among the standing ones, on terrain and rock (decided once per world)
-  if (!W.deadfall) { const t0 = performance.now(); W.deadfall = settleDeadfall(W, rockSupport); W.deadfall.ms = Math.round(performance.now() - t0); }
-  for (const t of W.trees) {
+  if (P.gym) buildGymExtras(rocks);
+  installPhase = 'deadfall'; yield;
+  // deadfall: how each fallen stem came to rest among the standing ones, on terrain and rock (decided once per patch)
+  if (!P.deadfall) { const t0 = performance.now(), st = settleDeadfallSteps(P, rockSupport); let r; while (!(r = st.next()).done) yield; P.deadfall = r.value; P.deadfall.ms = Math.round(performance.now() - t0); }
+  installPhase = 'trees';
+  let nTree = 0;
+  for (const t of P.trees) {
+    if (++nTree % 150 === 0) yield;
     if (t.crushed) continue;
-    const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 77)), b = B[tileOf(t.x, t.z)], P = SPECIES[t.sp];
-    const gy = ground(t.x, t.z), kind = P.kind, rad = t.d / 100, f0 = t.form;
+    const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 77)), b = B[tileOf(t.x, t.z)], P0 = SPECIES[t.sp];
+    const gy = ground(t.x, t.z), kind = P0.kind, rad = t.d / 100, f0 = t.form;
     // a tree at the edge of a gap, with a strong light gradient across it, grows a one-sided crown reaching into the light;
     // the variant reaches toward its +x, so turn the tree that way (broadleaves and pine: fir and spruce hold their shape)
     // wind-flagged: on an exposed ridge, any species loses the limbs on its windward side and its crown streams downwind
     const flagged = t.st === 0 && t.d >= 6 && (t.ex ?? 0) > 0.45;
-    const oneSided = flagged || (t.st === 0 && t.d >= 6 && P.phot >= 0.6 && (f0?.pull ?? 0) / P.phot > 0.8); // about the most lopsided 15 %
-    let yaw = r() * Math.PI * 2; if (oneSided) yaw = (flagged ? -W.windDir : Math.atan2(-f0.gz, f0.gx)) + (yaw - Math.PI) * 0.08;
+    const oneSided = flagged || (t.st === 0 && t.d >= 6 && P0.phot >= 0.6 && (f0?.pull ?? 0) / P0.phot > 0.8); // about the most lopsided 15 %
+    let yaw = r() * Math.PI * 2; if (oneSided) yaw = (flagged ? -P.windDir : Math.atan2(-f0.gz, f0.gx)) + (yaw - Math.PI) * 0.08;
     const vari = 0.88 + 0.24 * r();
     const f = t.form || { lx: 0, lz: 0, sx: 0, sz: 0, A: 0, k: 1, ph: 0 };
     const cy0 = Math.cos(yaw), sy0 = Math.sin(yaw);
@@ -2814,7 +2915,7 @@ function buildWorld() {
       b.live.add(trs(t.x, gy - 0.15, t.z, yaw, rad, H, rad), bt[0] * vari, bt[1] * vari, bt[2] * vari, t.d, bendAttr, wobAttr); // plain far trunks: drawn only with foliage hidden (the impostors carry their own)
       { // far: an impostor of this species' grown tree, scaled like the near variant
         const fci = FAR_CLASS(t.d), fshape = oneSided && fci === 4 ? 3 : 1, fkey = `${t.sp}:${fci}:${fshape}`;
-        if (!impKeys.has(fkey)) impKeys.set(fkey, { sp: t.sp, ci: fci, shape: fshape });
+        if (!impKeysAll.has(fkey)) impKeysAll.set(fkey, { sp: t.sp, ci: fci, shape: fshape });
         impItems.push({ b, t, gy, yaw, cr, h, cv, bendAttr, wobAttr, fkey });
       }
       { // the grown plant drawn near the player: a library variant by size class and crown shape, scaled to this tree
@@ -2825,8 +2926,8 @@ function buildWorld() {
         pushCol(plantCells, t.x, t.z, rec, 16); rec.t = t; t._prec = rec;
       }
       if (t.d >= 3) pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z }, 16);
-      if (t.d >= 8) pushCol(colTrunks, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
-      else if (h > 1.3) pushCol(saplingCells, t.x, t.z, { sap: true, tx: t.x, tz: t.z, tol: Math.hypot(dx, dz) + 0.05, x: t.x + dx * 0.3, z: t.z + dz * 0.3, r: 0.04 + t.d / 200, h, R: cr * 0.9, base: h - crownLen });
+      if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
+      else if (h > 1.3) pushCol(sapC, t.x, t.z, { sap: true, tx: t.x, tz: t.z, tol: Math.hypot(dx, dz) + 0.05, x: t.x + dx * 0.3, z: t.z + dz * 0.3, r: 0.04 + t.d / 200, h, R: cr * 0.9, base: h - crownLen });
     } else if (t.st === 1) {
       const grey = mix3(TINT.bark[t.sp], [0.62, 0.60, 0.56], clamp(t.t / 20, 0, 0.8));
       if (t.d >= 3) pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z }, 16);
@@ -2834,13 +2935,13 @@ function buildWorld() {
         const low = t.sh < 2.5, m = trs(t.x, gy - 0.15, t.z, yaw, rad * 0.5, t.sh + 0.15, rad * 0.5);
         (low ? b.stumpLo : b.stumpHi).add(m, grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
         if (t.sh + 0.15 < SCRAMBLE + 0.2) addSolid(Object.assign(meshSolid(geos.stumpLo, m.clone(), t.x, t.z), { stump: true }), rad * 0.8); // low enough to step or climb onto
-        else if (t.d >= 8) pushCol(colTrunks, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
+        else if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       } else {
         b.trunk.add(trs(t.x, gy - 0.15, t.z, yaw, rad, t.sh, rad), grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
-        if (t.d >= 8) pushCol(colTrunks, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
+        if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       }
     } else if (t.st === 2) {
-      const T = (15 + 1.3 * t.d) * P.decay, fd = clamp(t.t / T, 0, 1), cls = 1 + Math.floor(fd * 4.999), R = t.rest;
+      const T = (15 + 1.3 * t.d) * P0.decay, fd = clamp(t.t / T, 0, 1), cls = 1 + Math.floor(fd * 4.999), R = t.rest;
       const dirx = Math.cos(R.a), dirz = Math.sin(R.a), rr = (t.d / 200) * (1 - 0.15 * fd);
       const col = cls <= 2 ? mix3(TINT.bark[t.sp], [0.42, 0.34, 0.27], SPECIES[t.sp].pale ? 0.3 : 0.6) : mix3([0.44, 0.36, 0.28], [0.34, 0.37, 0.21], (cls - 3) / 2);
       for (const p of R.pieces) {
@@ -2875,32 +2976,40 @@ function buildWorld() {
       }
     }
   }
-  { // bake the distant-tree atlas from the grown variants, then place every live tree's impostor in its tile
-    const t0 = performance.now(), cells = bakeImpostors(impKeys);
+  installPhase = 'impostors'; yield;
+  { // distant trees: impostors of the grown variants. The atlas is baked for every key seen so far; a patch with new ones
+    // rebakes it (the atlas height is fixed by the region's possible keys, so cells already placed keep their place)
+    const before = impKeysAll.size;
+    if (before !== impCells.size) {
+      const t0 = performance.now(), mats0 = impMats; impCells = bakeImpostors(impKeysAll, impCells.size ? impCells : null);
+      if (impMats !== mats0) for (const m of impMeshes) { m.material = impMats.leaf; m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; }
+      W.impostors = { keys: impKeysAll.size, ms: Math.round(performance.now() - t0), growMs: bakeImpostors.growMs, atlas: [impAtlas.width, impAtlas.height] };
+      yield;
+    }
     for (const it of impItems) {
-      const c = cells.get(it.fkey), [sp, ci, shape] = it.fkey.split(':').map(Number), v = plantVariant(sp, ci, shape, 0), sx = v.hRep * (it.cr / v.crRep);
+      const c = impCells.get(it.fkey), [sp, ci, shape] = it.fkey.split(':').map(Number), v = plantVariant(sp, ci, shape, 0), sx = v.hRep * (it.cr / v.crRep);
       it.b.imp.add(trs(it.t.x, it.gy - 0.15, it.t.z, it.yaw, sx, it.h * c[4], sx), it.cv, it.cv, it.cv, it.t.d, it.bendAttr, it.wobAttr, null, c);
     }
-    W.impostors = { keys: impKeys.size, trees: impItems.length, ms: Math.round(performance.now() - t0), growMs: bakeImpostors.growMs, atlas: [impAtlas.width, impAtlas.height] };
   }
+  installPhase = 'tiles';
   for (let ti = 0; ti < B.length; ti++) {
+    if (ti) yield;
     const g = new THREE.Group(), b = B[ti];
     { const m = b.plate.build(geos.plate, mats.soil); if (m) g.add(m); }
     g.userData.hi = []; g.userData.lo = [];
     if (b.wad.idx.length) { const gw = arraysGeo(b.wad); gw.setAttribute('aBase', new THREE.Float32BufferAttribute(b.wad.base, 2)); const m = new THREE.Mesh(gw, wadFarMat); m.castShadow = true; m.receiveShadow = true; g.add(m); g.userData.hi.push(m); }
     for (const [batch, geo] of [[b.stumpLo, geos.stumpLo], [b.stumpHi, geos.stumpHi]]) { const m = batch.build(geo, mats.bark, { farMin: 12, form: true }); if (m) { g.add(m); g.userData.hi.push(m); } }
     b.rk.forEach((rb, i) => { const hi = rb.build(rocks.big[i], rockMat); if (!hi) return; const lo = lodTwin(hi, rocks.bigLo[i], true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); });
-    {
-      for (const [batch, hiG, loG] of [[b.trunk, geos.trunk, geos.trunkLo], [b.piece, geos.piece, geos.pieceLo], [b.butt, geos.butt, geos.buttLo]]) {
-        const hi = batch.build(hiG, mats.bark, { farMin: 9, form: true });
-        if (hi) { const lo = lodTwin(hi, loG, true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); }
-      }
+    for (const [batch, hiG, loG] of [[b.trunk, geos.trunk, geos.trunkLo], [b.piece, geos.piece, geos.pieceLo], [b.butt, geos.butt, geos.buttLo]]) {
+      if (batch.items.length > 200) yield; // (a tile thick with logs: one batch a slice)
+      const hi = batch.build(hiG, mats.bark, { farMin: 9, form: true });
+      if (hi) { const lo = lodTwin(hi, loG, true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); }
     }
     { // distant live trees: impostor cards (one draw for the tile, at every distance)
+      if (b.imp.items.length > 300) yield;
       const m = b.imp.build(geos.imp, impMats.leaf, { form: true, extra: ['aImp', (c) => [c[0], c[1], c[2], c[3]]] });
-      if (m) { m.customDepthMaterial = impMats.depth; g.add(m); }
+      if (m) { m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; g.add(m); impMeshes.push(m); }
     }
-    // crowns get a full and a reduced geometry sharing one instance buffer; the loop picks one by distance
     {
       const hi = b.live.build(geos.trunk, treeMats.farBark, { farMin: 9, form: true });
       if (hi) { const lo = lodTwin(hi, geos.trunkLo, true); hi.customDepthMaterial = lo.customDepthMaterial = treeMats.farBarkDepth; g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); }
@@ -2910,56 +3019,32 @@ function buildWorld() {
       const lo = lodTwin(hi, loG, false); hi.customDepthMaterial = lo.customDepthMaterial = treeMats.farFolDepth;
       g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo);
     }
-    g.userData.cx = (ti % NT) * TILE - HALF + TILE / 2; g.userData.cz = Math.floor(ti / NT) * TILE - HALF + TILE / 2;
-    worldGroup.add(g); tiles.push(g);
+    g.userData.cx = (ti % NT) * TILE - HALF + TILE / 2 + ox; g.userData.cz = Math.floor(ti / NT) * TILE - HALF + TILE / 2 + oz;
+    group.add(g); tiles.push(g);
   }
-  for (const [k, a] of logCells) logCells.set(k, [...new Set(a)]);
-  applyCollide(); // a new world keeps the collision settings
-  setFoliage(foliageOn); // and the foliage setting (the impostor material is new)
-
-  // near-field scatter
-  if (near) for (const nb of Object.values(near.b)) nb.mesh.dispose?.();
-  const Q = settings.quality === 'high';
-  near = {
-    cells: new Map(), cx: Infinity, cz: Infinity,
-    nz: makeNoise2D(mulberry32(W.seed * 7 + 3)), nz2: makeNoise2D(mulberry32(W.seed * 7 + 4)),
-    b: {
-      shrub: new NearBatch(geos.shrub, mats.shrub, 9000), fern: new NearBatch(geos.fern, mats.fern, 9000),
-      grass: new NearBatch(geos.grass, mats.grass, Q ? 18000 : 11000), sedge: new NearBatch(geos.grass, mats.grass, 7000),
-      herb: new NearBatch(geos.herb, mats.shrub, 7000), litter: new NearBatch(geos.litter, mats.litter, 7000),
-      tleaf: new NearBatch(geos.tleaf, mats.shrub, 3000), tstem: new NearBatch(geos.tstem, mats.wood, 3000),
-      seedB: new NearBatch(geos.broadLo, mats.leaf, 4000), seedC: new NearBatch(geos.coneLo, mats.needle, 4000),
-      twig: new NearBatch(geos.twig, mats.wood, 5000), stick: new NearBatch(geos.stick, mats.wood, 4000), limb: new NearBatch(geos.limb, mats.wood, 2000, { cast: true }),
-      ...Object.fromEntries(rocks.small.map((gm, i) => [`rockS${i}`, new NearBatch(gm, rockMat, 2000)])),
-      ...Object.fromEntries(rocks.big.map((gm, i) => [`rockB${i}`, new NearBatch(gm, rockMat, 300, { cast: true })])),
-      roundS: new NearBatch(rocks.roundS, rockMat, 3000), roundB: new NearBatch(rocks.roundB, rockMat, 500, { cast: true }),
-    },
-  };
-  for (const nb of Object.values(near.b)) worldGroup.add(nb.mesh);
+  for (const [k, a] of logCells) if (a.length > 1) logCells.set(k, [...new Set(a)]);
+  worldGroup.add(group);
+  for (const w of Object.values(fieldWins)) w.fillPatch(P);
+  patchLive.set(pkey(P.pi, P.pj), live);
+  live.ms = Math.round(performance.now() - tStart);
+  if (near) near.cx = Infinity; // the near field refills, now with this patch's ground cover
+  if (skirtMesh) buildSkirt();
 }
 
+// Low-resolution land beyond the installed patches (the terrain before erosion), so the edge of what is made dissolves
+// into haze instead of ending at a cliff. 16 m cells over the 5×5 patches about the one you are in, rebuilt when a patch
+// is installed or you change patch.
 function buildSkirt() {
-  // Low-resolution land beyond the simulated square, so the world edge dissolves into haze instead of ending at a cliff.
-  const R0 = HALF, R1 = 1100, rings = 22, seg = 96, nz = makeNoise2D(mulberry32(W.seed + 404));
-  const pos = [], idx = [];
-  for (let r = 0; r <= rings; r++) for (let s = 0; s < seg; s++) {
-    const a = (s / seg) * Math.PI * 2, f = r / rings, rad = R0 * 1.0 + (R1 - R0) * f * f;
-    const sq = Math.max(Math.abs(Math.cos(a)), Math.abs(Math.sin(a)));
-    const rr = r === 0 ? R0 - 2 : rad, x = (Math.cos(a) / sq) * rr, z = (Math.sin(a) / sq) * rr;
-    const ex = clamp(x, -HALF, HALF), ez = clamp(z, -HALF, HALF);
-    const h0 = sampleGrid(W.H, N, ex, ez), far = clamp((Math.hypot(x - ex, z - ez)) / 300, 0, 1);
-    const y = lerp(h0, W.hmax * 0.4, far * 0.6) + nz(x / 260, z / 260) * 30 * far + nz(x / 70, z / 70) * 4 * Math.min(1, far * 3) - (r === 0 ? 0.3 : 0);
-    pos.push(x, y, z);
+  if (skirtMesh) { skirtMesh.parent?.remove(skirtMesh); skirtMesh.geometry.dispose(); }
+  const c = 16, ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD), n = (5 * WORLD) / c, x0 = (ci - 2) * WORLD - HALF, z0 = (cj - 2) * WORLD - HALF;
+  const pos = new Float32Array((n + 1) * (n + 1) * 3), idx = [];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) { const x = x0 + i * c, z = z0 + j * c, k = (j * (n + 1) + i) * 3; pos[k] = x; pos[k + 1] = (rawH ? farGround(x, z) : 0) - 0.4; pos[k + 2] = z; }
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    if (liveAt(x0 + (i + 0.5) * c, z0 + (j + 0.5) * c)) continue;
+    const a = j * (n + 1) + i, b = a + 1, cc = a + n + 1, d = cc + 1; idx.push(a, cc, b, b, cc, d);
   }
-  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
-    const a = r * seg + s, b = r * seg + ((s + 1) % seg), c = a + seg, d = b + seg;
-    idx.push(a, b, c, b, d, c);
-  }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setIndex(idx); g.computeVertexNormals();
-  if (g.attributes.normal.getY(seg * 2) < 0) { for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; } g.setIndex(idx); g.computeVertexNormals(); }
-  return new THREE.Mesh(g, terrainMat);
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
+  skirtMesh = new THREE.Mesh(g, terrainMat); skirtMesh.userData.at = [ci, cj]; worldGroup.add(skirtMesh);
 }
 
 // ---------------------------------------------------------------- near-field ground cover (deterministic per 8 m cell)
@@ -2967,9 +3052,9 @@ function rockBatch(type, v) { if (type === 'rockS') return near.b[`rockS${Math.f
 const NC = 8;
 function fieldAt(x, z) {
   return {
-    L: sampleGrid(W.light, W.LN, x, z), wet: sampleGrid(W.wet, N, x, z), m: sampleGrid(W.moist, N, x, z),
-    s: sampleGrid(W.stream, N, x, z), rk: sampleGrid(W.rock, N, x, z), sl: sampleGrid(W.slope, N, x, z),
-    con: sampleGrid(W.conShare, W.LN, x, z), soil: sampleGrid(W.soil, N, x, z),
+    L: fld('light', x, z), wet: fld('wet', x, z), m: fld('moist', x, z),
+    s: fld('stream', x, z), rk: fld('rock', x, z), sl: fld('slope', x, z),
+    con: fld('conShare', x, z), soil: fld('soil', x, z),
   };
 }
 function genCell(ci, cj) {
@@ -2982,7 +3067,7 @@ function genCell(ci, cj) {
   const dry = 1 - f.m, open = 1 - f.s;
   const pois = (lam) => { let L = Math.exp(-lam), k = 0, p = 1; do { k++; p *= r(); } while (p > L); return k - 1; };
   const rnd = () => [x0 + r() * NC, z0 + r() * NC];
-  const Lat = (x, z) => sampleGrid(W.light, W.LN, x, z);
+  const Lat = (x, z) => fld('light', x, z);
   // tall shrubs (1.5–4 m): gap edges and moderately open ground, clonal patches; a few shade-tolerant ones under canopy
   const nTall = pois((0.25 + 4.5 * smoothstep(0.06, 0.45, f.L)) * clump2 * clump2 * 1.8 * (0.4 + 0.9 * f.m) * open * (1 - 0.85 * f.rk));
   for (let k = 0; k < nTall; k++) { const [x, z] = rnd(); const h = 1.5 + 2.5 * r() * (0.5 + Lat(x, z)); items.push(['tall', x, z, r() * 6.28, h * (0.55 + 0.3 * r()), h, 0.8 + 0.3 * r(), r()]); }
@@ -3023,13 +3108,13 @@ function genCell(ci, cj) {
   for (let k = 0; k < nRock; k++) { const [x, z] = rnd(); const big = r() < 0.06 + 0.15 * f.rk; const s = big ? 0.6 + 1.6 * r() : 0.07 + 0.3 * r() * r(); items.push([big ? 'rockB' : 'rockS', x, z, r() * 6.28, s, s, 0.85 + 0.25 * r(), r()]); }
   // scree: frost- and gravity-shed fragments collect below rocky ground, on moderate slopes
   {
-    const hx = sampleGrid(W.H, N, x0 + 6, z0 + 4) - sampleGrid(W.H, N, x0 + 2, z0 + 4), hz = sampleGrid(W.H, N, x0 + 4, z0 + 6) - sampleGrid(W.H, N, x0 + 4, z0 + 2);
-    const gm = Math.hypot(hx, hz) + 1e-6, upRock = Math.max(sampleGrid(W.rock, N, x0 + 4 + (hx / gm) * 10, z0 + 4 + (hz / gm) * 10), sampleGrid(W.rock, N, x0 + 4 + (hx / gm) * 20, z0 + 4 + (hz / gm) * 20));
+    const hx = fld('H', x0 + 6, z0 + 4) - fld('H', x0 + 2, z0 + 4), hz = fld('H', x0 + 4, z0 + 6) - fld('H', x0 + 4, z0 + 2);
+    const gm = Math.hypot(hx, hz) + 1e-6, upRock = Math.max(fld('rock', x0 + 4 + (hx / gm) * 10, z0 + 4 + (hz / gm) * 10), fld('rock', x0 + 4 + (hx / gm) * 20, z0 + 4 + (hz / gm) * 20));
     const nScree = pois(14 * smoothstep(0.3, 0.8, upRock) * smoothstep(0.12, 0.35, f.sl) * (1 - 0.5 * f.rk) * (1 - f.s));
     for (let k = 0; k < nScree; k++) { const [x, z] = rnd(); const s = 0.08 + 0.45 * r() * r(); items.push(['rockS', x, z, r() * 6.28, s, s, 0.8 + 0.3 * r(), r()]); }
   }
   const nCob = pois(9 * smoothstep(0.35, 0.85, f.s));
-  for (let k = 0; k < nCob; k++) { const [x, z] = rnd(); if (sampleGrid(W.stream, N, x, z) < 0.3) continue; const big = r() < 0.08; const s = big ? 0.4 + 0.6 * r() : 0.06 + 0.18 * r(); items.push([big ? 'roundB' : 'roundS', x, z, r() * 6.28, s, s, 0.85 + 0.25 * r(), r()]); }
+  for (let k = 0; k < nCob; k++) { const [x, z] = rnd(); if (fld('stream', x, z) < 0.3) continue; const big = r() < 0.08; const s = big ? 0.4 + 0.6 * r() : 0.06 + 0.18 * r(); items.push([big ? 'roundB' : 'roundS', x, z, r() * 6.28, s, s, 0.85 + 0.25 * r(), r()]); }
   return items;
 }
 const _n = new THREE.Vector3(), _t = new THREE.Vector3(), _b = new THREE.Vector3();
@@ -3049,9 +3134,9 @@ function refreshNear(px, pz, force = false) {
   const RAD = { tall: 85, scree: 70, shrub: 75, fern: 60, grass: Q ? 45 : 32, sedge: 34, herb: 30, litter: 26, seedB: 40, seedC: 40, twig: 30, stick: 45, limb: 60, rockS: 70, rockB: 110, roundS: 60, roundB: 90 };
   const maxR = 110, c0 = Math.floor((px - maxR + HALF) / NC), c1 = Math.floor((px + maxR + HALF) / NC), r0 = Math.floor((pz - maxR + HALF) / NC), r1 = Math.floor((pz + maxR + HALF) / NC);
   const keep = new Set();
-  for (let cj = Math.max(0, r0); cj <= Math.min(WORLD / NC - 1, r1); cj++) for (let ci = Math.max(0, c0); ci <= Math.min(WORLD / NC - 1, c1); ci++) {
+  for (let cj = r0; cj <= r1; cj++) for (let ci = c0; ci <= c1; ci++) {
     const cx = ci * NC - HALF + NC / 2, cz = cj * NC - HALF + NC / 2, d = Math.hypot(cx - px, cz - pz);
-    if (d > maxR + 6) continue;
+    if (d > maxR + 6 || !liveAt(cx, cz)) continue; // (ground cover only where its patch is installed: it reads the patch's logs)
     const key = ci * 4096 + cj; keep.add(key);
     let items = near.cells.get(key); if (!items) { items = genCell(ci, cj); near.cells.set(key, items); }
     for (const it of items) {
@@ -3299,10 +3384,10 @@ let solidsAll = null, solidsRock = null, colTrunksAll = null, saplingAll = null;
 // one 8 m cell, and every point query used to scan them all. Each solid is listed in the 1 m cells its footprint
 // touches (a capsule within its radius along its length; a rock or box by its bounding box, padded 0.5 m).
 let fine = null, fineAll = null, fineRock = null; const NO_FINE = new Map(), NO_LIST = [];
-const ckey1 = (x, z) => Math.floor(x + HALF) * 4096 + Math.floor(z + HALF);
+const ckey1 = (x, z) => Math.floor(x + HALF) * 1048576 + Math.floor(z + HALF); // (1 m cells: a wide multiplier, so keys stay distinct kilometres out)
 const solidsAt = (x, z) => fine.get(ckey1(x, z)) || NO_LIST;
 function fineKeys(o) {
-  const keys = new Set(), box = (x0, z0, x1, z1) => { for (let i = Math.floor(x0 + HALF); i <= Math.floor(x1 + HALF); i++) for (let j = Math.floor(z0 + HALF); j <= Math.floor(z1 + HALF); j++) keys.add(i * 4096 + j); };
+  const keys = new Set(), box = (x0, z0, x1, z1) => { for (let i = Math.floor(x0 + HALF); i <= Math.floor(x1 + HALF); i++) for (let j = Math.floor(z0 + HALF); j <= Math.floor(z1 + HALF); j++) keys.add(i * 1048576 + j); };
   if (o.kind === 'mesh' || o.kind === 'box') box(o.x0 - 0.5, o.z0 - 0.5, o.x1 + 0.5, o.z1 + 0.5);
   else if (o.kind === 'ell') { const m = Math.max(o.ax, o.az) + 0.1; box(o.x - m, o.z - m, o.x + m, o.z + m); }
   else if (o.x0 !== undefined) {
@@ -3490,9 +3575,9 @@ function nearRockSolid(it) { // near-field rock item -> mesh solid, using exactl
   const [type, x, z, yaw, a, , , v] = it, nb = rockBatch(type, v), gy = ground(x, z);
   return meshSolid(nb.mesh.geometry, trs(x, gy - a * 0.25, z, yaw, a * (0.8 + 0.5 * v), a, a * (1.2 - 0.4 * v), (v - 0.5) * 0.3, 0), x, z);
 }
-function rockSupport(x, z) { // ground and the static solids registered so far (outcrops, when deadfall settles)
+function rockSupport(x, z) { // ground and the static rock registered so far (outcrops, when deadfall settles)
   let y = ground(x, z);
-  const list = solidsAt(x, z);
+  const list = fineRock?.get(ckey1(x, z));
   if (list) for (const o of list) { const t = topOf(o, x, z); if (t > y) y = t; }
   return y;
 }
@@ -3553,7 +3638,7 @@ function footSupport(x, z) { // the highest footing under a foot-sized ring (and
   return y;
 }
 const feetAt = (x, z) => footSupport(x, z);
-const slopeAt = (x, z) => Math.hypot(sampleGrid(W.H, N, x + 1, z) - sampleGrid(W.H, N, x - 1, z), sampleGrid(W.H, N, x, z + 1) - sampleGrid(W.H, N, x, z - 1)) / 2;
+const slopeAt = (x, z) => Math.hypot(fld('H', x + 1, z) - fld('H', x - 1, z), fld('H', x, z + 1) - fld('H', x, z - 1)) / 2;
 const supportGrad = (x, z, e = 0.15) => Math.hypot(supportAt(x + e, z) - supportAt(x - e, z), supportAt(x, z + e) - supportAt(x, z - e)) / (2 * e);
 function trunkHit(x, z, px, pz) { for (const t of nearbyTrunks(x, z)) { const d = Math.hypot(t.x - x, t.z - z); if (d < t.r && !(px !== undefined && d > Math.hypot(t.x - px, t.z - pz) + 1e-4)) return true; } return false; } // (from (px, pz): a move further out of a trunk you are already inside is not a hit, so you can always ease out)
 function blockedAt(x, z) { return trunkHit(x, z) || footSupport(x, z) - ground(x, z) > SCRAMBLE; }
@@ -4335,7 +4420,6 @@ function movePlayer(dt) {
     if (step > 0 && !vault) {
       const raw = Math.atan2(dz, dx); // the way you push, before any steering
       [dx, dz] = steerAround(px, pz, dx, dz);
-      const lim = (v) => clamp(v, -HALF + 6, HALF - 6);
       const gapC = gapPlan(px, pz, dx, dz, dt); // a narrow gap only a side-on body fits: a committed plan (to its mouth, turn, through)
       { const cr = crossPlan(px, pz, dx, dz); if (cr) { dx = cr[0]; dz = cr[1]; } } // squared up to a barrier being stepped over
       let wide = false; { const l = Math.hypot(dx, dz) || 1, ux0 = dx / l, uz0 = dz / l, lo = rig.feet + STEP + 0.02, hi = rig.feet + CLEAR4; // a wall across the way (blocked at both shoulders and the middle): you stop, not slide along it
@@ -4344,7 +4428,8 @@ function movePlayer(dt) {
       const inStem = (([cx, cz]) => cx !== px || cz !== pz)(stemPushOut(px, pz)); // standing inside a stem's push-out ring already
       const tryMove = (mx, mz, sd, tag) => { // can the body go to (px + mx, pz + mz)? where it ends up, or null. No side effects.
         if (!mx && !mz) return null;
-        let [nx, nz] = stemPushOut(lim(px + mx), lim(pz + mz));
+        if (!liveAt(px + mx + Math.sign(mx) * 2, pz + mz + Math.sign(mz) * 2)) return null; // the next patch is not in yet: the edge of what is made holds you
+        let [nx, nz] = stemPushOut(px + mx, pz + mz);
         { // pushed out round a stem: a slide along it, never a throw backwards or further than the step (that is a stop: no response)
           const ex = nx - px, ez = nz - pz, el = Math.hypot(ex, ez), ml = Math.hypot(mx, mz);
           if (inStem) { if (el > ml + 0.02) { nx = px + ex * (ml + 0.02) / el; nz = pz + ez * (ml + 0.02) / el; } } // (already inside one: eased out, 2 cm a step at most)
@@ -5026,7 +5111,7 @@ function updateBody(dt, moved, run, dx, dz, fwdInput) {
     const cur = body.shimYaw ?? body.yaw ?? player.yaw, dy = Math.atan2(Math.sin(yawT - cur), Math.cos(yawT - cur));
     body.shimYaw = cur + dy * Math.min(1, dt * 8); body.shimTurn = sh ? Math.abs(dy) : 1; body.shimOn = sh || !!cr || Math.abs(dy) > 0.05; // (it holds the facing while sideways or turning back)
   }
-  const uphill = moved > 0 ? (sampleGrid(W.H, N, player.x + ux, player.z + uz) - sampleGrid(W.H, N, player.x - ux, player.z - uz)) / 2 : 0;
+  const uphill = moved > 0 ? (fld('H', player.x + ux, player.z + uz) - fld('H', player.x - ux, player.z - uz)) / 2 : 0;
   const steep = smoothstep(0.1, 0.8, uphill);
   const four = body.four;
   surfaceFrame(dt, ux, uz, moved > 0);
@@ -5387,21 +5472,23 @@ for (const [p, b] of Object.entries(panels)) $(b).addEventListener('click', () =
 document.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', () => toggle(null)));
 
 const SPECIES_COLOR = ['#4f9fc0', '#d4ad3a', '#d0674a', '#e6e1d3', '#5a7fd6', '#8f6a3c', '#a8d05a', '#b7d36b', '#5f8f80', '#e05a7a', '#f08a30', '#c8c08a', '#9aa6a0', '#b4835a', '#3f8a4a', '#d0402a', '#e8c040', '#f0ece0']; // map identity colours, in SPECIES order
-function mapLegend() { // the species this world grows
-  const has = SPECIES.map(() => false); for (const t of W.trees) if (t.st === 0 && t.d >= 10) has[t.sp] = true;
+let mapP = null; // the map shows the patch you are in
+function mapLegend() { // the species this patch grows
+  const has = SPECIES.map(() => false); for (const t of mapP.trees) if (t.st === 0 && t.d >= 10) has[t.sp] = true;
   $('mapLegend').innerHTML = SPECIES.map((s, i) => has[i] ? `<span><i style="background:${SPECIES_COLOR[i]}"></i>${s.name}</span>` : '').join('') +
     '<span><i class="line" style="background:#a0784e"></i>Log</span><span><i style="background:#8d8a84"></i>Snag</span><span><i class="line" style="background:#6fa3c9"></i>Stream</span>';
 }
 
 function drawMapBase() {
+  mapP = patchAt(player.x, player.z) || W; const ox = mapP.ox || 0, oz = mapP.oz || 0;
   mapLegend();
   const c = $('mapBase'), g = c.getContext('2d'), S = c.width, img = g.createImageData(S, S), k = S / WORLD;
   const L = new THREE.Vector3(-0.5, 0.8, -0.6).normalize();
   for (let py = 0; py < S; py++) for (let px = 0; px < S; px++) {
-    const x = px / k - HALF, z = py / k - HALF;
+    const x = px / k - HALF + ox, z = py / k - HALF + oz;
     const hx = (ground(x + 2, z) - ground(x - 2, z)) / 4, hz = (ground(x, z + 2) - ground(x, z - 2)) / 4;
     const nl = (-hx * L.x + L.y - hz * L.z) / Math.sqrt(hx * hx + 1 + hz * hz);
-    const li = sampleGrid(W.light, W.LN, x, z), st = sampleGrid(W.stream, N, x, z);
+    const li = fld('light', x, z), st = fld('stream', x, z);
     let col = mix3([0.20, 0.27, 0.18], [0.66, 0.60, 0.44], clamp(li * 1.6, 0, 1));
     col = mix3(col, [0.42, 0.62, 0.76], smoothstep(0.35, 0.7, st));
     const sh = 0.55 + 0.6 * clamp(nl, 0, 1);
@@ -5411,18 +5498,18 @@ function drawMapBase() {
   // contours every 5 m
   g.fillStyle = 'rgba(30,24,16,0.28)';
   for (let py = 0; py < S; py += 1) for (let px = 0; px < S; px += 1) {
-    const x = px / k - HALF, z = py / k - HALF, h = Math.floor(ground(x, z) / 5);
+    const x = px / k - HALF + ox, z = py / k - HALF + oz, h = Math.floor(ground(x, z) / 5);
     if (Math.floor(ground(x + 1 / k, z) / 5) !== h || Math.floor(ground(x, z + 1 / k) / 5) !== h) g.fillRect(px, py, 1, 1);
   }
-  for (const t of W.trees) {
-    const x = (t.x + HALF) * k, y = (t.z + HALF) * k;
+  for (const t of mapP.trees) {
+    const x = (t.x - ox + HALF) * k, y = (t.z - oz + HALF) * k;
     if (t.st === 2 && t.d >= 10) {
       g.strokeStyle = 'rgba(160,120,78,0.95)'; g.lineWidth = Math.max(1, (t.d / 100) * k * 2.5);
       for (const p of t.rest?.pieces || []) { g.beginPath(); g.moveTo(x + (p.x0 - t.x) * k, y + (p.z0 - t.z) * k); g.lineTo(x + (p.x1 - t.x) * k, y + (p.z1 - t.z) * k); g.stroke(); }
     }
   }
-  for (const t of W.trees) {
-    const x = (t.x + HALF) * k, y = (t.z + HALF) * k;
+  for (const t of mapP.trees) {
+    const x = (t.x - ox + HALF) * k, y = (t.z - oz + HALF) * k;
     if (t.crushed) continue;
     if (t.st === 0 && t.d >= 10) { g.fillStyle = SPECIES_COLOR[t.sp] + '90'; g.beginPath(); g.arc(x, y, Math.max(1.1, crownRadius(t.sp, t.d) * k * 0.32), 0, 6.283); g.fill(); }
     else if (t.st === 1 && t.d >= 10) { g.fillStyle = '#8d8a84'; g.fillRect(x - 1.5, y - 1.5, 3, 3); }
@@ -5431,7 +5518,7 @@ function drawMapBase() {
 function drawMapTop() {
   const c = $('mapTop'), g = c.getContext('2d'), S = c.width, k = S / WORLD;
   g.clearRect(0, 0, S, S);
-  const x = (player.x + HALF) * k, y = (player.z + HALF) * k;
+  const x = (player.x - (mapP?.ox || 0) + HALF) * k, y = (player.z - (mapP?.oz || 0) + HALF) * k;
   g.save(); g.translate(x, y); g.rotate(-player.yaw);
   g.fillStyle = '#d9a25b'; g.strokeStyle = '#1c1914'; g.lineWidth = 2;
   g.beginPath(); g.moveTo(0, -14); g.lineTo(9, 10); g.lineTo(0, 5); g.lineTo(-9, 10); g.closePath(); g.stroke(); g.fill();
@@ -5442,8 +5529,8 @@ function drawMapTop() {
 }
 $('mapTop').addEventListener('click', (e) => {
   const r = e.currentTarget.getBoundingClientRect();
-  const x = ((e.clientX - r.left) / r.width) * WORLD - HALF, z = ((e.clientY - r.top) / r.height) * WORLD - HALF;
-  if (Math.abs(x) > HALF - 8 || Math.abs(z) > HALF - 8) return;
+  const ox = mapP?.ox || 0, oz = mapP?.oz || 0, x = ((e.clientX - r.left) / r.width) * WORLD - HALF + ox, z = ((e.clientY - r.top) / r.height) * WORLD - HALF + oz;
+  if (Math.abs(x - ox) > HALF - 8 || Math.abs(z - oz) > HALF - 8) return;
   let tx = x, tz = z;
   for (let k = 0; k < 20 && blockedAt(tx, tz); k++) { tx += Math.cos(k) * 0.8; tz += Math.sin(k) * 0.8; }
   player.x = tx; player.z = tz; refreshNear(tx, tz, true); resetRig(); drawMapTop();
@@ -5546,6 +5633,60 @@ function resize() { renderer.setSize(innerWidth, innerHeight, false); camera.asp
 addEventListener('resize', resize);
 
 let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false;
+// ---------------------------------------------------------------- patch scheduling
+// Twice a second, the patches about the one you are in (within one, nearest first) are wanted; a wanted patch's
+// predecessors are wanted before it (src/worldgen.js: a patch is made from them). A worker makes one patch at a time; a
+// made patch is installed a few milliseconds per frame (more when you are close to its edge).
+const gen = { worker: null, ready: false, busy: null, queue: [], id: 0, t: 0, made: 0, ms: 0 }, installQueue = [];
+const INSTALL_MS = 4, INSTALL_MS_NEAR = 14;
+let installPhase = '';
+function genReset() { gen.queue.length = 0; gen.busy = null; gen.id++; } // a reply for an older world is dropped by its id
+function genWorker() {
+  if (gen.worker) return gen.worker;
+  const src = typeof GEN_WORKER_SOURCE === 'string' ? GEN_WORKER_SOURCE : null; // the bundle's worker as text; in development, the module file
+  try { gen.worker = src ? new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))) : new Worker(new URL('./gen-worker.js', import.meta.url), { type: 'module' }); }
+  catch (e) { console.warn('no patch worker', e); gen.worker = false; return null; }
+  gen.worker.onmessage = (e) => {
+    if (e.data.ready) { gen.ready = true; return; }
+    const job = gen.busy; if (!job || e.data.id !== job.id) return;
+    gen.busy = null; gen.made++; gen.ms = Date.now() - job.t0;
+    patchData.set(job.k, e.data.w);
+  };
+  gen.worker.onerror = (e) => { console.error('patch worker', e.message); gen.busy = null; };
+  const ping = () => { if (!gen.ready) { gen.worker.postMessage({ ping: 1 }); setTimeout(ping, 200); } }; ping(); // (a message sent while it starts can be lost)
+  return gen.worker;
+}
+function wantPatch(pi, pj) {
+  const k = pkey(pi, pj); if (patchData.has(k) || gen.busy?.k === k || gen.queue.some((q) => q.k === k)) return;
+  for (const [a, b] of predecessors(pi, pj)) wantPatch(a, b);
+  gen.queue.push({ pi, pj, k });
+}
+function patchTick(dt) {
+  if (W.gym || !W.datum) return;
+  const ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD);
+  if ((gen.t -= dt) <= 0) {
+    gen.t = 0.5;
+    const around = [];
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) around.push([ci + di, cj + dj, Math.hypot(clamp(player.x, (ci + di) * WORLD - HALF, (ci + di) * WORLD + HALF) - player.x, clamp(player.z, (cj + dj) * WORLD - HALF, (cj + dj) * WORLD + HALF) - player.z)]);
+    around.sort((a, b) => a[2] - b[2]);
+    for (const [a, b] of around) wantPatch(a, b);
+    for (const [a, b] of around) { const k = pkey(a, b), P = patchData.get(k); if (P && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) installQueue.push({ k, it: installPatch(P), d: 0 }); }
+    if (skirtMesh && (skirtMesh.userData.at[0] !== ci || skirtMesh.userData.at[1] !== cj)) { buildSkirt(); if (patchAt(player.x, player.z) !== mapP) drawMapBase(); }
+  }
+  const w = genWorker();
+  if (w && gen.ready && !gen.busy) {
+    const q = gen.queue.findIndex((j) => predecessors(j.pi, j.pj).every(([a, b]) => patchData.has(pkey(a, b))));
+    if (q >= 0) {
+      const job = gen.queue.splice(q, 1)[0]; job.id = gen.id * 100000 + gen.made + 1; job.t0 = Date.now(); gen.busy = job;
+      w.postMessage({ id: job.id, opt: W.opt, at: { pi: job.pi, pj: job.pj, datum: W.datum, preds: predecessors(job.pi, job.pj).map(([a, b]) => predRecord(patchData.get(pkey(a, b)))) } });
+    }
+  }
+  if (installQueue.length) {
+    const J = installQueue[0], P = patchData.get(J.k), edge = Math.max(Math.abs(player.x - P.ox), Math.abs(player.z - P.oz)) - HALF; // how far you are from its edge
+    const budget = edge < 40 ? INSTALL_MS_NEAR : INSTALL_MS, t0 = performance.now();
+    while (performance.now() - t0 < budget) { const a = performance.now(), done = J.it.next().done, ph = installPhase, dt1 = performance.now() - a; if (dt1 > (gen.maxStep || 0)) { gen.maxStep = dt1; gen.maxPhase = ph; } gen.byPhase ||= {}; gen.byPhase[ph] = Math.max(gen.byPhase[ph] || 0, Math.round(dt1)); if (done) { installQueue.shift(); break; } }
+  }
+}
 function loop(now) {
   requestAnimationFrame(loop);
   if (!running) return;
@@ -5559,6 +5700,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   movePlayer(dt);
   physStep(dt);
   const c1 = performance.now();
+  patchTick(dt); followFields(player.x, player.z);
   refreshNear(player.x, player.z);
   const c2 = performance.now();
   applyCamera();
@@ -5645,6 +5787,7 @@ function perfSummary(frames) {
 cpu     body ${f1(s.move)} (of it plants ${f1(s.plants)}, worst ${f1(s.plantsMax)}) · near refresh ${f1(s.near)} (worst ${f1(s.nearMax)}) · set-up ${f1(s.setup)} · render submit ${f1(s.submit)} (shadow frames ${f1(s.submitShadow)}, others ${f1(s.submitPlain)})
 gpu     ${perf.gpu ? `${f1(s.gpu)} ms (shadow frames ${f1(s.gpuShadow)}, others ${f1(s.gpuPlain)})` : 'no timer in this browser'}
 scene   ${Math.round(s.calls)} draw calls · ${(s.tris / 1e6).toFixed(2)} M triangles (shadow pass included)
+patches  ${patchLive.size} installed · ${patchData.size} made${gen.busy ? ' · making one' : ''} (last ${(gen.ms / 1000).toFixed(1)} s) · ${gen.queue.length} queued · ${installQueue.length ? 'installing one' : 'none to install'}
 plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0)} of ${[...modal.owners].reduce((a, o) => a + o.md.parts.length, 0)} parts built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
@@ -5773,7 +5916,7 @@ start();
 
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
-  get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
+  get world() { return W; }, tickPatches(ms, dt = 1 / 60) { const t0 = performance.now(); while (performance.now() - t0 < ms) patchTick(dt); }, patches: () => ({ maxStep: +(gen.maxStep || 0).toFixed(1), maxPhase: gen.maxPhase, byPhase: gen.byPhase, made: [...patchData.values()].map((P) => `${P.pi},${P.pj}`), live: [...patchLive.values()].map((L) => ({ at: `${L.P.pi},${L.P.pj}`, ms: L.ms })), busy: gen.busy ? `${gen.busy.pi},${gen.busy.pj}` : null, queue: gen.queue.map((q) => `${q.pi},${q.pj}`), installing: installQueue.length, lastMs: gen.ms, ready: gen.ready }), get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
   crowns: () => logPick.filter((r) => r.m && r.m.solids.length).map((r) => ({ x: +((r.m.box[0] + r.m.box[1]) / 2).toFixed(2), z: +((r.m.box[2] + r.m.box[3]) / 2).toFixed(2), solids: r.m.solids.length, soft: r.m.solids.filter((so) => so._soft).length, live: !!r.md?.parts.some((pt) => pt.S), parts: r.md?.parts.length, built: r.md?.parts.filter((pt) => pt.S).length })),
   probe: () => { const bx = player.x, bz = player.z, ci = Math.floor((bx + HALF) / 16), cj = Math.floor((bz + HALF) / 16); let cells = 0; for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) cells += (plantCells.get((ci + di) * 4096 + cj + dj) || []).length; return { plantsOn, bend: PHYS.bend, foliageOn, items: plantItemsNear(bx, bz, 2.5).length, cells, logs: logPick.length, modalT: modal.t }; },
   physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modeWorker, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },

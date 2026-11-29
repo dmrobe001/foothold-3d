@@ -7,7 +7,9 @@ const read = (p) => readFileSync(new URL(p, root), 'utf8');
 const worldgen = read('src/worldgen.js').replace(/^export (const|function|async function|let|class) /gm, '$1 ');
 const captured = read('src/captured.js').replace(/^export (const|function) /gm, '$1 '); // stations captured in play, kept as tests
 const gym = read('src/gym.js').replace(/^import \{[^}]*\} from '\.\/(worldgen|deadfall|captured)\.js';\n/gm, '').replace(/^export (const|function) /gm, '$1 ');
-const deadfall = read('src/deadfall.js').replace(/^import \{[^}]*\} from '\.\/worldgen\.js';\n/m, '').replace(/^export (const|function) /gm, '$1 ');
+const deadfall = read('src/deadfall.js').replace(/^import \{[^}]*\} from '\.\/worldgen\.js';\n/m, '').replace(/^export (const|function\*?) /gm, '$1 ');
+// the patch worker: the generator's text and its handler (it makes patches beyond the origin off the main thread)
+const genWorkerSrc = `${worldgen}\nconst KEYS = ['H', 'HF', 'slope', 'wet', 'stream', 'moist', 'rock', 'north', 'soil', 'light', 'conShare', 'acc'];\nonmessage = async (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const w = await generatePatch(e.data.opt, e.data.at); postMessage({ id: e.data.id, w }, KEYS.map((k) => w[k].buffer)); };`;
 // the skeleton module keeps its short helper names (add, dot, ...) private: it becomes one namespace object, SK
 const skelSrc = read('src/skeleton.js'), skelNames = [...skelSrc.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
 const skeleton = `const SK = (() => {\n${skelSrc.replace(/^export (const|function) /gm, '$1 ')}\nreturn { ${skelNames.join(', ')} };\n})();`;
@@ -22,7 +24,7 @@ const imp = [/^import \* as (FR|PL|SC) from '\.\/(frame|plants|structure-core)\.
 const core = nsOf('src/structure-core.js', 'SC', imp), plantFrame = nsOf('src/plant-frame.js', 'PF', imp), structures = nsOf('src/structures.js', 'ST', imp);
 // the worker: the frame and core namespaces as text, and its handler (it builds structures off the main thread)
 const workerSrc = `${frame}\n${core}\nonmessage = (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const r = SC.buildJob(e.data.job); postMessage({ id: e.data.id, r }, SC.transferList(r)); };`;
-const modal = `${frame}\n${core}\n${plantFrame}\n${structures}\nconst STRUCT_WORKER_SOURCE = ${JSON.stringify(workerSrc)};`;
+const modal = `${frame}\n${core}\n${plantFrame}\n${structures}\nconst STRUCT_WORKER_SOURCE = ${JSON.stringify(workerSrc)};\nconst GEN_WORKER_SOURCE = ${JSON.stringify(genWorkerSrc)};`;
 // the plants module likewise becomes a namespace, PL (its worldgen import is satisfied by the inlined worldgen)
 const plSrc = read('src/plants.js').replace(/^import \{[^}]*\} from '\.\/worldgen\.js';\n/m, ''), plNames = [...plSrc.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
 const plants = `const PL = (() => {\n${plSrc.replace(/^export (const|function) /gm, '$1 ')}\nreturn { ${plNames.join(', ')} };\n})();`;

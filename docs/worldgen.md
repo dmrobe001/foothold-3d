@@ -124,18 +124,50 @@ bump and speckle add grit up close. Steep stone uses triplanar projection so it 
   Shadows are only rendered within ~50 m of the player and updated every other frame.
 * **Muted palette.** Desaturated greens and browns. Saturated greens are the fastest route to "cartoon".
 
-## Scaling to a large or endless world (not built yet)
+## Beyond the first square: patches
 
-The simulation costs about 3–5 s for 26 ha on a laptop, so it cannot run live for an endless world. Options:
+The world is an unbounded lattice of **patches**, each 512 m square. Patch (pi, pj) is centred at (512·pi, 512·pj), so
+patch (0, 0), the *origin*, is the original square. Neighbours share their edge vertices. The origin is made at load;
+the game makes the others in a background worker while you walk (each takes about as long as the origin, 3–5 s on a
+laptop) and installs each one a few milliseconds per frame.
 
-1. **Stand library.** Run the simulation offline (or in a Web Worker at startup) for a grid of
-   (site quality × age × disturbance) conditions on periodic tiles. At runtime, place tiles chosen by
-   the local site fields. Because tiles are periodic, they abut without seams in the *point pattern*. Wang-tile
-   variants break up repetition. This is texture synthesis applied to point processes.
-2. **Statistical emulation.** Fit a marked point-process model (e.g. a Strauss or Gibbs process with
-   size marks) to simulation output and sample it per chunk. That is cheap and local, but loses history
-   such as aligned windthrow.
-3. **Chunked simulation with halos.** Simulate each chunk with a margin borrowed from neighbours.
-   It is deterministic per seed, but costs more.
+**Rule:** what can be one function of world position is one (the noise behind terrain, moisture, rock and micro-relief).
+What cannot is computed per patch and then fitted to the patches made before it:
 
-Option 1 is the most promising for a mobile survival game.
+| Step | Per patch | How neighbours agree |
+|---|---|---|
+| Terrain before erosion | `rawTerrain(seed)(x, z)`, one function everywhere | Identical by construction |
+| Erosion | On the patch plus a 64 m margin, the same droplets per area | The margin lets erosion run across the edge; the fit (below) closes what is left |
+| Height datum and scales | The origin's lowest point, height range and wetness (TWI) range | Shared numbers: a ridge is a ridge on the same scale everywhere |
+| Flow of water | Multiple-flow-direction routing over patch and margin | Where the margin lies in a finished neighbour, its heights and flow are used, so water flowing in arrives with its catchment |
+| 2 m fields (height, slope, aspect, wetness, streams) and 4 m light and conifer share | Computed, then fitted | Harmonic (Laplace) correction: on shared vertices it equals neighbour minus this patch, and it falls to zero 48 m in |
+| 0.5 m ground | Upsampled with the stencil clamped at the patch edge, plus world-position noise | On a shared edge it depends only on values both sides share. Pits fade out within 6 m of an older neighbour, and a neighbour's pits that reach over are added |
+| Forest | Each patch's stand is simulated on its own, periodic as before | Stand structure has no edge effect. A new stem standing on an older neighbour's stem at the edge is removed |
+
+**Order (why the world is the same whichever way you walk).** A patch's rank is 0 for the origin. In Chebyshev ring
+r = max(|pi|, |pj|) the rank is 2r − 1 where pi + pj is odd and 2r otherwise. A patch is fitted to its *predecessors*,
+the neighbours of lower rank, and is made from the seed, its position and their finished fields only.
+- Two patches sharing an edge never have the same rank.
+- Every 2×2 block of patches has a single lowest-ranked patch, so the four agree on the corner they share.
+- So each patch, and the whole world, is a function of the seed alone.
+
+The game makes a wanted patch's predecessors first. `tools/patch-test.mjs` checks this (seed 1, origin plus east, south and south-east):
+
+| Check | Result |
+|---|---|
+| Shared vertices, every field | Identical (0.5 m ground included); differences ≤ 6·10⁻⁸ in the 0–1 fields |
+| Height change across an edge vs within a patch (m per 2 m cell) | 0.311 vs 0.312, 0.171 vs 0.143, 0.320 vs 0.270, 0.263 vs 0.237 |
+| Relief and stand, origin vs the three others | Relief 55 vs 40–44 m, mean slope 0.24 vs 0.22, 380–390 trees/ha, 29 m²/ha basal area, about 137–143 logs/ha |
+| The same patch made twice | Identical |
+
+**What changed for the origin.** It is now eroded with a margin like every other patch. Before, droplets leaving the
+grid took their sediment with them, and its outer 40 m had about twice the interior's slope: a rim, hidden until now by
+the decorative land drawn beyond it. Its terrain and forest therefore differ from earlier versions with the same seed.
+That decorative land, with its added 30 m noise, was the "more extreme" terrain beyond the edge. It is replaced by the
+terrain before erosion, drawn at 16 m only where no patch is installed.
+
+**Known gaps.**
+- Water flowing from a new patch into an older one: the older one is finished, so its stream starts at its own edge.
+- Crowns do not shade across an edge.
+- A log that falls from one patch across the edge was settled against its own patch's stems only.
+- Patches are never unloaded. Memory grows with the area you visit.
