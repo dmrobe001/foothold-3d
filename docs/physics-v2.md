@@ -1,8 +1,8 @@
 # Physics v2: one structural model, queried per contact
 
 This replaces the per-branch modal model (`src/modal.js`, docs/physics.md "Modal plants"), the label-specific
-break rules and the rigid-body worker, step by step. Status: **steps 1–3 done** (the frame solver; modes and the response
-to a force; the outcome query, run across forest patches), tested in Node, not yet used by the game.
+break rules and the rigid-body worker, step by step. Status: **steps 1–3 done; step 4 wired into the game** (it replaces `modal.js`, now removed), not yet tried on a
+real device. See "Step 4, second part" for what is and is not in.
 
 ## Why the model in physics.md is replaced
 
@@ -385,3 +385,49 @@ is not yet hung; it is removed too.
 Stems no longer break. Twigs do, as they would if you pushed straight through a small fir rather than round it. The
 large maxima of "left" are brief: a stem wedged against the capsule, or the cap reached. In the game the body would
 give way or be stopped there. Into the trunk, the body takes everything (it is the body that must stop).
+
+## Step 4, second part: in the game
+
+- **One spec for every owner** (`structSpec` in `src/game.js`, the generation boundary on the game side). Trees,
+  saplings, fallen trees' crowns, roots and small plants (shrubs, ferns, herbs, seedlings) hand over the same thing:
+  - the graph and world segments they already have;
+  - end radii (a segment ends as thick as its thickest child);
+  - wood per segment (`PF.woodProps` from the species row, or the small-plant rows with specific gravity 0.5);
+  - foliage mass;
+  - what is gone;
+  - graph roots welded, except for a fallen tree's, which lies on the ground and is held by the soil rule.
+
+  The trunk of a standing tree is no longer fixed by rule. It is a beam like the rest and simply too stiff to move.
+- **Per body part** (`PART_F`, `PART_C`, rough):
+  - legs push with at most 40 N and give at 1400 N/m;
+  - torso: 250 N, 2600 N/m;
+  - head and arms: 120 N; the arms give at 650 N/m.
+
+  What the legs meet is moved only if it is soft. Otherwise it stops them, and the planner treats it as something to
+  step on, over or round.
+- **The planner** (`planScan`) asks each structure's static compliance at the point (`ST.compliance`), in series with
+  the body part's give. Below 0.6 m it judges by what the legs push with.
+- **Push** (button or B) is a load at the held point, through the same step.
+- **Breaks** (when `PHYS.breaks` is on; it is off by default, as before) go to the existing handlers. The structure
+  is then built again without what came away. Both kinds come away for now: a green break does not yet hang from its
+  hinge.
+- **The mode worker** is built from `frame.js`'s own text in the bundle (`FR_SOURCE`), or from `src/mode-worker.js`
+  in development. It is pinged until it answers, because its own hello at start-up was lost in the browser. Until a
+  structure's modes arrive it answers quasi-statically.
+
+**Measured in the browser** (headless, software rendering, seed 1, walking from the spot captured earlier):
+- no page errors;
+- 10–22 structures live at once (trees, plants, a log), 321–9,885 frame nodes in all;
+- every structure had its modes 2–4 s after the walk;
+- the structures' share of a frame: 0.15–2.4 ms on average, with single frames up to 40 ms in a stand of plants and
+  259 ms when trees came within reach.
+
+The worst frames are not yet broken down. Candidates: building a large tree's structure on the main thread (18 ms
+for a 1,574-node fir in Node), the tree's own mesh being made (as before), and software rendering.
+
+**Not yet in step 4:**
+- a dangling piece hanging from its hinge;
+- twist drawn on segments;
+- the planner choosing to push a branch up or down by its slant (the affordances of the design, section 5);
+- building structures in the worker too;
+- the gym stations re-run against v2.
