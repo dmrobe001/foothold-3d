@@ -1,8 +1,8 @@
 # Physics v2: one structural model, queried per contact
 
 This replaces the per-branch modal model (`src/modal.js`, docs/physics.md "Modal plants"), the label-specific
-break rules and the rigid-body worker, step by step. Status: **steps 1 and 2 done** (the frame solver; modes and the
-response to a force), tested in Node, not yet used by the game.
+break rules and the rigid-body worker, step by step. Status: **steps 1–3 done** (the frame solver; modes and the response
+to a force; the outcome query, run across forest patches), tested in Node, not yet used by the game.
 
 ## Why the model in physics.md is replaced
 
@@ -105,7 +105,7 @@ Where breaks happen:
 1. **Frame solver**, a standalone module tested in Node against textbook results and timed on generated trees. Done.
 2. **Modes and residual flexibility**, with gravity's geometric stiffness, checked against full dynamic solves. Done.
 3. **The outcome query across a whole forest** under a standard push: a histogram of outcomes and break locations,
-   before anything touches the game.
+   before anything touches the game. Done.
 4. **Into the game**, replacing `modal.js` and the label-specific paths; then the player's affordances.
 5. **Falling, lodging and re-assembly.**
 
@@ -236,3 +236,95 @@ per node) is not yet measured.
 quasi-static: the twig follows the push and springs back with no ringing of its own. If that looks dead, the remedy
 within this design is a few load-dependent Ritz vectors started from the contact force itself (K⁻¹f, then K⁻¹MK⁻¹f,
 ...; about one solve each) added to that tree's basis while the contact lasts.
+
+## Step 3: the outcome query, across the forest
+
+**The query** (`FR.prepare`, `FR.respond` in `src/frame.js`). `prepare` runs once per structure as it comes near:
+assembly, factorization, gravity's load and the stresses it already carries (and, optionally, modes). `respond` takes
+a node, a direction, the most force the body part would use, and optionally a clearance distance. It runs one static
+solve and returns one of these:
+- `free`: nothing holds the structure (a mechanism);
+- `still`: under 1 cm of movement;
+- `bends`, with how far;
+- `breaks`, with the element that fails and the force it fails at. The failing element is the one whose
+  bending-plus-axial stress (against bending strength) or twist (against shear strength) reaches 1 first. Gravity's
+  stresses are added as vectors, and each element's failing force is found by bisection (the ratio is convex in the
+  force). The result also says whether the element is brittle (it `snaps`; otherwise it `dangles`), whether it sits at
+  a weak fork, and whether it is just past a branch collar (a stub).
+
+**Two kinds of load.** Passing by is limited by displacement: the body moves a point only as far as it needs to clear
+it, so the force is min(F_max, clearance / compliance). Grabbing or pulling is limited by force. Without that
+distinction, linear statics would have every thin twig break at a few newtons as the body walks past.
+
+**Rules added at the generation boundary** (`src/plant-frame.js`, all rough, listed in its header):
+- **Roots in the same frame.** A root's first segment joins the stem's base. An element whose midpoint is below the
+  ground surface rests on soil: 3·10⁶ N/m³ times its width. Nothing else marks it as a root.
+- **Bending strength of thin green stems** rises from 1× green MOR at 2.5 cm radius to 5× at 5 mm and under. The
+  handbook's green MOR comes from 5 cm specimens; thin green stems bend into far tighter curves before they fail.
+- **Dead wood**: 0.8× green MOR (decayed on a standing tree), brittle.
+- **Strength spread**: × a lognormal factor with an 18 % spread, per segment.
+- **Forks**: near-equal partners (smaller over 0.7 of the larger's radius) may have bark in the crotch, so the smaller
+  one's first element is × 0.5–0.9. Any other branch has a collar (× 1.3 on its first element), so it fails just
+  beyond the collar and leaves a stub.
+- **Grown to carry itself** (Mattheck's axiom of uniform stress): an element whose self-weight stress is over 0.4 of
+  its strength is thickened until it is not. This changes only the physics radius, not the drawn one.
+
+What forced the last three. The first census had plants already failing under their own weight: a willow's thin
+twisting shoot, and a 1 cm fir with a weakened crotch. It also had 53 % of thin twigs at foot height "failing" because
+of that, and most twig breaks at forks.
+
+**The census** (`node tools/outcome-census.mjs seed x z radius`). Every standing plant within 18 m of a point is
+grown at its own size, with crown and roots. Up to 40 reachable points per plant are touched in each of three ways,
+level and across the element:
+- **foot passing:** up to 40 N, clearing 0.15 m, points under 0.5 m up;
+- **body passing:** up to 250 N, clearing 0.3 m, points 0.3–1.8 m up;
+- **hand pulling:** 150 N, points 0.5–2.0 m up.
+
+The rows below are by the radius of the element touched. "Crown" and "roots" label where the generator made the
+point, for this report only.
+
+Seed 1, patch at (0, 0): 57 plants (dbh 1.0–48.7 cm), 74,833 frame nodes, 24 elements in 1 plant thickened. Patch at
+(120, −80): 59 plants, 89,832 nodes, 7 elements in 4 plants thickened. Prepare took 5.5–6.5 ms per plant; a query
+1.0–1.2 ms on average (most of it in the large trees).
+
+Patch (0, 0); the other patch's figures are in brackets where they differ by more than 5 points.
+
+| | from | thickness | n | still | bends | snaps | dangles |
+|---|---|---|---|---|---|---|---|
+| foot passing | crown | under 1 cm | 57 | 9 % | 91 % | 0 % | 0 % |
+| | crown | 1–4 cm | 77 | 83 % (74) | 16 % (26) | 1 % | 0 % |
+| | crown | 4 cm and over | 391 | 100 % | 0 % | 0 % | 0 % |
+| | roots | 1 cm and over | 1,102 | 100 % | 0 % | 0 % | 0 % |
+| body passing | crown | under 1 cm | 702 | 0 % | 80 % (72) | 10 % (13) | 10 % (15) |
+| | crown | 1–4 cm | 228 | 3 % | 83 % (93) | 4 % | 10 % (3) |
+| | crown | 4–10 cm | 87 | 47 % | 53 % | 0 % | 0 % |
+| | crown | over 10 cm | 239 | 100 % | 0 % | 0 % | 0 % |
+| hand pulling | crown | under 1 cm | 759 | 0 % | 1 % | 11 % | 88 % (82) |
+| | crown | 1–4 cm | 243 | 6 % | 69 % (82) | 1 % | 25 % (11) |
+| | crown | 4–10 cm | 73 | 53 % (63) | 47 % (37) | 0 % | 0 % |
+| | crown | over 10 cm | 229 | 100 % | 0 % | 0 % | 0 % |
+
+Where breaks happen (patch (0, 0); the other patch's figures in brackets):
+
+| | breaks | at the touched element | within 0.5 m | farther | weak fork | stub | median force |
+|---|---|---|---|---|---|---|---|
+| body passing | 174 (214) | 90 % (88) | 9 % (12) | 1 % (0) | 14 % (10) | 9 % (5) | 24 N (18) |
+| hand pulling | 810 (791) | 55 % (62) | 35 % | 11 % (3) | 26 % | 15 % (14) | 17 N (22) |
+
+What this says, as far as it goes:
+- **Roots don't move underfoot**, at any size measured: the soil holds them and the stem base is clamped. That is the
+  behaviour asked for (step on, over or round them), and it falls out of the numbers, not a rule. Only 5 root points
+  under 1 cm were reachable.
+- **Thin twigs mostly bend out of the way when walked through**, about 1 in 5 breaking (half of those dead and
+  snapping). Anything over 10 cm thick doesn't move.
+- **A hard pull breaks almost any twig**: green ones mostly dangle, dead ones snap. Often the break is not where it
+  was grabbed: 35–46 % are elsewhere, a quarter at a weak fork, and about 15 % just past a collar, as stubs.
+
+Not yet, and where it would go:
+- **Big deflections are linear.** Up to 30 cm on a thin twig, the twig would really turn toward the push and carry
+  less moment. Breaks of long thin members are likely overstated (conjecture).
+- **The failure geometry is reported, not made.** The tear-out at a fork, the stub, and the hinge a dangling piece
+  hangs from are for step 4.
+- **A dry twig crumbling in the hand** (breaking again while still loaded) is not modelled.
+- **The query visits every element.** In a tree only the elements between the load and the support carry a point
+  load, so it could walk that path instead: tens of elements, not thousands.

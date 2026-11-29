@@ -18,9 +18,13 @@
 //   sup[6i..]
 // Foundation (soil along an element, N/m per metre of element per metre of displacement), lumped to its two ends:
 //   fnd[i]
+// Strength (for the outcome query): MOR[i] bending strength (Pa), tau[i] shear strength in twist (Pa), brittle[i] 1 if it
+// separates cleanly when it fails (dry wood), 0 if fibres hold it on as a hinge (green wood), crotch[i] 1 if the element
+// leaves a fork as a weak near-equal partner (its failure is at the fork), collar[i] 1 if it is a branch's strengthened
+// first element (a failure just beyond it leaves a stub)
 
 export function create(n) {
-  return { n, X: new Float64Array(n * 3), par: new Int32Array(n).fill(-1), r: new Float64Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), sup: new Float64Array(n * 6), fnd: new Float64Array(n), seg: new Int32Array(n).fill(-1), u: new Float64Array(n) };
+  return { n, X: new Float64Array(n * 3), par: new Int32Array(n).fill(-1), r: new Float64Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), sup: new Float64Array(n * 6), fnd: new Float64Array(n), seg: new Int32Array(n).fill(-1), u: new Float64Array(n), MOR: new Float64Array(n).fill(Infinity), tau: new Float64Array(n).fill(Infinity), brittle: new Uint8Array(n), crotch: new Uint8Array(n), collar: new Uint8Array(n) };
 }
 
 // local axes of the element a→b: rows e1 (along), e2, e3 (a right-handed frame; any e2 serves a circular section)
@@ -141,13 +145,14 @@ export function solve(Fa, b) {
 
 // internal forces of each element (local axes) from a solution x: per element (stored on its child node)
 // [N axial, T torsion, M at the parent end, M at the child end] and the largest stresses (Pa): bending + axial, shear
-export function memberForces(F, S, x) {
+export function memberForces(F, S, x, raw = null) { // raw: Float64Array(12n) to receive each element's local end forces
   const n = F.n, out = new Float64Array(n * 6), k = new Float64Array(144), ul = new Float64Array(12), f = new Float64Array(12);
   for (let i = 0; i < n; i++) {
     const p = F.par[i]; if (p < 0) continue; const R = S.R.subarray(i * 9, i * 9 + 9), L = S.L[i];
     for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; ul[e * 3 + a] = s; } }
     localK(L, F.E[i], F.G[i], F.r[i], k);
     for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += k[a * 12 + b] * ul[b]; f[a] = s; }
+    if (raw) raw.set(f, i * 12);
     const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, N = -f[0], T = -f[3], Ma = Math.hypot(f[4], f[5]), Mb = Math.hypot(f[10], f[11]);
     out[i * 6] = N; out[i * 6 + 1] = T; out[i * 6 + 2] = Ma; out[i * 6 + 3] = Mb;
     out[i * 6 + 4] = Math.max(Ma, Mb) * r / I + Math.abs(N) / A; // largest normal stress in the element (bending peaks at an end: moments vary linearly between loaded nodes)
@@ -198,6 +203,7 @@ export function fromSegments(segs, { maxEl = 0.25 } = {}) {
   for (let i = 0; i < F.n; i++) {
     F.X.set(X[i], i * 3); F.par[i] = par[i]; const P = prop[i]; if (!P) continue;
     F.r[i] = Math.max(P.r, 2e-4); F.E[i] = segs.E[P.s]; F.G[i] = segs.G[P.s]; F.rho[i] = segs.rho[P.s]; F.fnd[i] = segs.fnd ? segs.fnd[P.s] : 0; F.seg[i] = P.s; F.u[i] = P.u;
+    if (segs.MOR) F.MOR[i] = segs.MOR[P.s]; if (segs.tau) F.tau[i] = segs.tau[P.s]; if (segs.brittle) F.brittle[i] = segs.brittle[P.s];
   }
   return { F, nodesOf };
 }
@@ -321,4 +327,59 @@ export function mulK(F, S, x, out = new Float64Array(x.length)) {
     for (let a = 0; a < 6; a++) { let s = 0, t = 0; for (let b = 0; b < 6; b++) { s += S.Ko[i * 36 + a * 6 + b] * x[p * 6 + b]; t += S.Ko[i * 36 + b * 6 + a] * x[i * 6 + b]; } out[i * 6 + a] += s; out[p * 6 + a] += t; }
   }
   return out;
+}
+
+// ---- the outcome query (step 3)
+
+// everything the query needs about one structure, computed once when it comes near: factorization, gravity's load,
+// the stresses it already carries, and (with modes) its Ritz basis
+export function prepare(F, { extra = null, modes: p = 0 } = {}) {
+  const S = assemble(F), Fa = factor(F, S);
+  const T = { F, S, Fa, extra, g: null, fg: null };
+  if (!Fa.ok) return T;
+  T.g = gravity(F, S, 9.81, extra); const xg = solve(Fa, T.g); T.fg = new Float64Array(F.n * 12); memberForces(F, S, xg, T.fg); T.xg = xg;
+  if (p) { T.Mb = massBlocks(F, S, extra); T.modes = modes(Fa, T.Mb, p); }
+  return T;
+}
+
+// the stress state of element i under gravity plus s times a unit load case (raw end forces fu), as the largest ratio
+// to strength over both ends: bending + axial against MOR, twist against tau
+function ratioAt(F, fg, fu, i, s) {
+  const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, o = i * 12;
+  let worst = 0;
+  for (const e of [0, 6]) {
+    const N = fg[o + e] + s * fu[o + e], T = fg[o + e + 3] + s * fu[o + e + 3], My = fg[o + e + 4] + s * fu[o + e + 4], Mz = fg[o + e + 5] + s * fu[o + e + 5];
+    const sb = Math.hypot(My, Mz) * r / I + Math.abs(N) / A, st = Math.abs(T) * r / (2 * I);
+    worst = Math.max(worst, sb / F.MOR[i], st / F.tau[i]);
+  }
+  return worst;
+}
+
+// What a force does to a structure. node: where it acts; dir: unit direction; Fmax: the most the body part would put
+// in; dClear: if set, the body only needs to move the point this far along dir (passing by), so the force is
+// min(Fmax, dClear / compliance); unset, the full Fmax is applied (a grab or a pull). still: below this displacement
+// it does not move. Linear statics about the loaded rest state (gravity's stresses included).
+// Returns { kind: 'free' | 'still' | 'bends' | 'breaks', c (m/N compliance along dir), F (force applied or at failure),
+// u (displacement along dir), at (failing element), brittle, crotch, d (distance from the contact to the failure) }
+export function respond(T, node, dir, Fmax, { dClear = null, still = 0.01 } = {}) {
+  const { F, S, Fa } = T;
+  if (!Fa.ok) return { kind: 'free' };
+  const b = new Float64Array(F.n * 6); for (let d = 0; d < 3; d++) b[node * 6 + d] = dir[d];
+  const x = solve(Fa, b), c = x[node * 6] * dir[0] + x[node * 6 + 1] * dir[1] + x[node * 6 + 2] * dir[2];
+  const Fapp = dClear != null ? Math.min(Fmax, dClear / Math.max(c, 1e-12)) : Fmax;
+  const fu = new Float64Array(F.n * 12); memberForces(F, S, x, fu);
+  let at = -1, Fb = Infinity; // the weakest element: the smallest force that fails it, if under Fapp (bisection: the ratio is convex in s)
+  for (let i = 0; i < F.n; i++) {
+    if (F.par[i] < 0 || !(F.MOR[i] < Infinity)) continue;
+    if (ratioAt(F, T.fg, fu, i, Fapp) < 1) continue;
+    let lo = 0, hi = Fapp; if (ratioAt(F, T.fg, fu, i, 0) >= 1) hi = 0;
+    for (let k = 0; k < 40 && hi > 0; k++) { const mid = (lo + hi) / 2; if (ratioAt(F, T.fg, fu, i, mid) >= 1) hi = mid; else lo = mid; }
+    if (hi < Fb) { Fb = hi; at = i; }
+  }
+  if (at >= 0) {
+    const d = Math.hypot(F.X[at * 3] - F.X[node * 3], F.X[at * 3 + 1] - F.X[node * 3 + 1], F.X[at * 3 + 2] - F.X[node * 3 + 2]);
+    return { kind: 'breaks', c, F: Fb, u: c * Fb, at, brittle: F.brittle[at], crotch: F.crotch[at], stub: F.par[at] >= 0 && F.collar[F.par[at]] ? 1 : 0, d };
+  }
+  const u = c * Fapp;
+  return { kind: u < still ? 'still' : 'bends', c, F: Fapp, u };
 }
