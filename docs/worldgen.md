@@ -166,8 +166,20 @@ the decorative land drawn beyond it. Its terrain and forest therefore differ fro
 That decorative land, with its added 30 m noise, was the "more extreme" terrain beyond the edge. It is replaced by the
 terrain before erosion, drawn at 16 m only where no patch is installed.
 
+**What is kept in memory.**
+- **Installed:** a patch is installed (meshes, collision, plant records) when its nearest edge is within 330 m of you, and taken out past 430 m. The fog hides everything past about 290 m.
+- **Full generator record:** kept for patches within one of yours.
+- **Further away:** only the 2 m fields a successor is fitted to (about 3.5 MB). If you come back, the patch is made again, identically.
+- **Near you only:** log collision is built only within 100 m (dropped past 170 m). Static meshes are excluded from the renderer's per-frame matrix update. Tiles share their base meshes' vertex data instead of copying it.
+
+| Measured (headless, desktop, at rest at the spawn point) | Version 71 (one square) | Before these fixes | Now |
+|---|---|---|---|
+| Patches installed | 1 | 9 | 5 |
+| JS heap | 331 MB | 1,053 MB | 715 MB |
+| CPU per frame | 7.5 ms | 12.0 ms | 5.9 ms |
+| Garbage collector's share of CPU | 5% | 22% | 5% |
+
 **Known gaps.**
 - Water flowing from a new patch into an older one: the older one is finished, so its stream starts at its own edge.
 - Crowns do not shade across an edge.
 - A log that falls from one patch across the edge was settled against its own patch's stems only.
-- Patches are never unloaded. Memory grows with the area you visit.

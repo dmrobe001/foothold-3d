@@ -4663,6 +4663,15 @@ function along(px, py, pz, dx, dy, dz, sx, len, sz) { // local Y along (dx,dy,dz
   _Y.set(dx, dy, dz).normalize(); _X.crossVectors(_Y, UP); if (_X.lengthSq() < 1e-6) _X.set(1, 0, 0); _X.normalize(); _Z.crossVectors(_X, _Y);
   _m.makeBasis(_X.multiplyScalar(sx), _Y.multiplyScalar(len), _Z.multiplyScalar(sz)); _m.setPosition(px, py, pz); return _m;
 }
+// A geometry that shares another's vertex data (the same attribute objects, so one copy in memory and one on the GPU) and can
+// take attributes of its own (a tile's per-instance stem form). A full clone per batch per tile was tens of MB per patch.
+function shareGeo(geo) {
+  const g = new THREE.BufferGeometry();
+  for (const [k, a] of Object.entries(geo.attributes)) g.setAttribute(k, a);
+  g.setIndex(geo.index); for (const gr of geo.groups) g.addGroup(gr.start, gr.count, gr.materialIndex);
+  g.boundingBox = geo.boundingBox; g.boundingSphere = geo.boundingSphere; g.userData.shared = true;
+  return g;
+}
 class Batch {
   // Instances carry an importance value; they are sorted so the reduced (distant) mesh can draw only the important prefix.
   // Optional per-instance stem form (aBend, aWob) lives on a per-tile clone of the geometry.
@@ -4671,7 +4680,7 @@ class Batch {
   build(geo, mat, { cast = true, receive = true, farMin = 0, form = false, extra = null } = {}) { // extra: [attribute name, item -> vec4]
     const n = this.items.length; if (!n) return null;
     this.items.sort((a, b) => b[4] - a[4]);
-    const g = form ? geo.clone() : geo;
+    const g = form ? shareGeo(geo) : geo;
     const mesh = new THREE.InstancedMesh(g, mat, n), M = mesh.instanceMatrix.array, C = new Float32Array(n * 3);
     const BE = form ? new Float32Array(n * 4) : null, WO = form ? new Float32Array(n * 4) : null;
     let nFar = 0;
@@ -4695,7 +4704,7 @@ class Batch {
   }
 }
 function lodTwin(hi, loGeo, cast) { // reduced-geometry mesh sharing the instance buffers of `hi`
-  const g = hi.userData.form ? loGeo.clone() : loGeo;
+  const g = hi.userData.form ? shareGeo(loGeo) : loGeo;
   if (hi.userData.form) { g.setAttribute('aBend', hi.userData.form[0]); g.setAttribute('aWob', hi.userData.form[1]); }
   const lo = new THREE.InstancedMesh(g, hi.material, hi.count);
   lo.instanceMatrix = hi.instanceMatrix; lo.instanceColor = hi.instanceColor; lo.count = hi.userData.nFar;
@@ -5469,7 +5478,7 @@ function logForget() { // dormant logs (never woken) far behind you: back to bei
   }
 }
 function logAlive(o) { // first woken: its fixed solids gone, its branches (if any) part of it from now on; its instance follows it
-  const p = o.piece; o.live = true;
+  const p = o.piece; o.live = true; p._alive = true;
   for (const so of p._solids) removeSolid(so); p._solids = [];
   const rb = o.blog;
   if (rb && rb.m) { // its branches stop being rods hanging on a fixed stem: they are this object's now
@@ -6015,7 +6024,7 @@ function logAssemble() { // the shared buffers hold every fallen tree near you t
 }
 // closest distance between segments a0-a1 and b0-b1 (arrays of 3), with the parameters
 function segSeg(a0, a1, b0, b1) {
-  const d1 = [a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2]], d2 = [b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2]], r = [a0[0] - b0[0], a0[1] - b0[1], a0[2] - b0[2]];
+  const d1 = SS_D1, d2 = SS_D2, r = SS_R; for (let k = 0; k < 3; k++) { d1[k] = a1[k] - a0[k]; d2[k] = b1[k] - b0[k]; r[k] = a0[k] - b0[k]; }
   const a = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2], e = d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2], f = d2[0] * r[0] + d2[1] * r[1] + d2[2] * r[2];
   let s = 0, t = 0;
   if (a < 1e-9 && e < 1e-9) { s = t = 0; } else if (a < 1e-9) { t = clamp(f / e, 0, 1); } else {
@@ -6023,8 +6032,9 @@ function segSeg(a0, a1, b0, b1) {
     if (e < 1e-9) s = clamp(-c / a, 0, 1); else { const b = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2], den = a * e - b * b; s = den > 1e-9 ? clamp((b * f - c * e) / den, 0, 1) : 0; t = (b * s + f) / e; if (t < 0) { t = 0; s = clamp(-c / a, 0, 1); } else if (t > 1) { t = 1; s = clamp((b - c) / a, 0, 1); } }
   }
   const px = a0[0] + d1[0] * s - b0[0] - d2[0] * t, py = a0[1] + d1[1] * s - b0[1] - d2[1] * t, pz = a0[2] + d1[2] * s - b0[2] - d2[2] * t;
-  return { d: Math.hypot(px, py, pz), s, t };
+  SEGSEG.d = Math.sqrt(px * px + py * py + pz * pz); SEGSEG.s = s; SEGSEG.t = t; return SEGSEG; // (one result object, reused: every caller reads it at once)
 }
+const SEGSEG = { d: 0, s: 0, t: 0 }, SS_D1 = new Float64Array(3), SS_D2 = new Float64Array(3), SS_R = new Float64Array(3);
 // How much of the plant world near you is inside the body right now: every body capsule against every plant segment
 // within reach, simulated (where the solver has it) or not (rest pose), plus shrubs and seedlings as their volumes.
 // A clip is an overlap deeper than 1 cm. This is the measure the physics is meant to drive to zero.
@@ -6493,7 +6503,7 @@ function patchAt(x, z) {
 }
 const liveAt = (x, z) => patchLive.has(pkey(Math.floor((x + HALF) / WORLD), Math.floor((z + HALF) / WORLD)));
 const farGround = (x, z) => (rawH ? rawH(x, z) - W.datum.hmin : 0);
-const ground = (x, z) => { const P = patchAt(x, z); return P ? sampleGrid(P.HF, NF, x - P.ox, z - P.oz) : farGround(x, z); };
+const ground = (x, z) => { const P = patchAt(x, z); return P ? (P.HF ? sampleGrid(P.HF, NF, x - P.ox, z - P.oz) : sampleGrid(P.H, N, x - P.ox, z - P.oz)) : farGround(x, z); }; // (a reduced patch, far off, has only its 2 m ground)
 // a 2 m (or, for light and conShare, 4 m) field at world (x, z): name is the record's key; dflt where no patch is made
 const fld = (name, x, z, dflt = 0) => { const P = patchAt(x, z); return P ? sampleGrid(P[name], name === 'light' || name === 'conShare' ? P.LN : N, x - P.ox, z - P.oz) : name === 'H' ? farGround(x, z) : dflt; };
 const LITH = { granite: { kind: 'angular', round: 0.5, col: [0.50, 0.48, 0.46], bed: 0, lichen: [0.66, 0.68, 0.56] }, sandstone: { kind: 'slab', round: 0.2, col: [0.58, 0.48, 0.37], bed: 1, lichen: [0.70, 0.66, 0.50] }, basalt: { kind: 'angular', round: 0.08, col: [0.30, 0.30, 0.29], bed: 0, lichen: [0.62, 0.66, 0.52] } };
@@ -6548,7 +6558,7 @@ function buildTextures() {
   for (const t of [hfTex, hcTex, ecoATex, ecoBTex]) t?.dispose();
   const q = (n) => Math.round(clamp(n, 0, 1) * 255);
   fieldWins = {
-    hf: new FieldWindow(1024, 0.5, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, NF - 1); D[o] = P ? P.HF[j * NF + i] : farGround(I * 0.5 - HALF, J * 0.5 - HALF); }),
+    hf: new FieldWindow(1024, 0.5, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, NF - 1); D[o] = P?.HF ? P.HF[j * NF + i] : ground(I * 0.5 - HALF, J * 0.5 - HALF); }),
     hc: new FieldWindow(256, CELL, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, N - 1); D[o] = P ? P.H[j * N + i] : farGround(I * CELL - HALF, J * CELL - HALF); }),
     ecoA: new FieldWindow(512, CELL, 4, Uint8Array, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter, (I, J, D, o) => {
       const [P, i, j] = vertPatch(I, J, N - 1); if (!P) { D[o] = 70; D[o + 1] = 90; D[o + 2] = 128; D[o + 3] = 0; return; }
@@ -6569,9 +6579,9 @@ function followFields(x, z, force = false) { if (fieldWins) for (const w of Obje
 // Patches made later are installed by installPatch a slice at a time between frames (see "patch scheduling").
 let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes = [], skirtMesh = null;
 function buildWorld() {
-  if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
+  if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
-  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null;
+  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null; solidTiles.clear();
   patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; genReset();
   Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
   patchData.set(pkey(W.pi, W.pj), W);
@@ -6617,7 +6627,8 @@ function buildWorld() {
 // during play goes in between frames (the origin runs it straight through at load).
 function* installPatch(P) {
   const tStart = performance.now(), group = new THREE.Group(), rocks = worldRocks, lith = LITH[W.opt.geology] || LITH.granite, ox = P.ox, oz = P.oz;
-  const live = { P, group, tiles: [], ms: 0 }; installPhase = 'terrain';
+  const live = { P, group, tiles: [], ms: 0, cells: [], solids: [], pieces: [], logs: [] }; // (what it put where: uninstallPatch takes it out again)
+  const addS = (o, r) => { addSolid(o, r); live.solids.push(o); }; installPhase = 'terrain';
   // far terrain (2 m), in 128 m pieces so each can be culled; normals from the heights across piece and patch edges
   {
     const SUB = 4, nS = (N - 1) / SUB + 1, Hc = (x, z) => fld('H', x, z);
@@ -6633,6 +6644,7 @@ function* installPatch(P) {
       for (let j = 0; j < nS - 1; j++) for (let i = 0; i < nS - 1; i++) { const a = j * nS + i, b = a + 1, c = a + nS, d = c + 1; idx[q++] = a; idx[q++] = c; idx[q++] = b; idx[q++] = b; idx[q++] = c; idx[q++] = d; }
       const tg = new THREE.BufferGeometry();
       tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeBoundingSphere();
+      for (const a of [tg.attributes.position, tg.attributes.normal, tg.index]) a.onUpload(function () { this.array = null; }); // (on the GPU from then on: the CPU copy goes)
       const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true;
       group.add(m); live.tiles.push(m);
       yield;
@@ -6649,7 +6661,7 @@ function* installPatch(P) {
     }
     if (wi.length) {
       const wg = new THREE.BufferGeometry(); wg.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3)); wg.setIndex(wi); wg.computeVertexNormals();
-      const water = new THREE.Mesh(wg, mats.water); water.receiveShadow = true; group.add(water);
+      const water = new THREE.Mesh(wg, mats.water); water.receiveShadow = true; water.userData.cx = ox; water.userData.cz = oz; water.userData.half = HALF; group.add(water); live.tiles.push(water);
     }
   }
   installPhase = 'outcrops'; yield;
@@ -6660,7 +6672,7 @@ function* installPatch(P) {
   const B = Array.from({ length: NT * NT }, () => ({ imp: new Batch(), live: new Batch(), trunk: new Batch(), piece: new Batch(), butt: new Batch(), broad: new Batch(), cone: new Batch(), pine: new Batch(), plate: new Batch(), stumpLo: new Batch(), stumpHi: new Batch(), wad: { pos: [], nor: [], uv: [], col: [], idx: [] }, rk: [new Batch(), new Batch(), new Batch(), new Batch()] }));
   const tileOf = (x, z) => clamp(Math.floor((z - oz + HALF) / TILE), 0, NT - 1) * NT + clamp(Math.floor((x - ox + HALF) / TILE), 0, NT - 1);
   const ckey = (ci, cj) => ci * 4096 + cj;
-  const pushCol = (map, x, z, item, cs = 8) => { const k = ckey(Math.floor((x + HALF) / cs), Math.floor((z + HALF) / cs)); let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(item); };
+  const pushCol = (map, x, z, item, cs = 8) => { const k = ckey(Math.floor((x + HALF) / cs), Math.floor((z + HALF) / cs)); let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(item); live.cells.push(map, k, item); };
   const colT = colTrunksAll, sapC = saplingAll;
   // bedrock outcrops: large, partly buried blocks on steep rocky ground, aligned with the slope
   {
@@ -6676,7 +6688,7 @@ function* installPatch(P) {
       const col = mix3(lith.col, [0.5, 0.5, 0.48], 0.15 * r()), v = 0.85 + 0.25 * r();
       const vi = Math.floor(r() * 4), yaw = r() * 6.283, sx = s * (0.9 + 0.5 * r()), sy = s * (0.75 + 0.5 * r()), sz = s * (0.8 + 0.5 * r()), sink = s * (0.08 + 0.15 * r());
       B[tileOf(x, z)].rk[vi].add(trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), col[0] * v, col[1] * v, col[2] * v, s);
-      addSolid(Object.assign(meshSolid(rocks.big[vi], trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), x, z), { big: vi }), s * 1.6);
+      addS(Object.assign(meshSolid(rocks.big[vi], trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), x, z), { big: vi }), s * 1.6);
     }
   }
   if (P.gym) buildGymExtras(rocks);
@@ -6735,7 +6747,7 @@ function* installPatch(P) {
       if (t.sh < (t.h || treeHeight(t.sp, t.d)) * 0.7) { // a broken stem: a stump with a splintered top
         const low = t.sh < 2.5, m = trs(t.x, gy - 0.15, t.z, yaw, rad * 0.5, t.sh + 0.15, rad * 0.5);
         (low ? b.stumpLo : b.stumpHi).add(m, grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
-        if (t.sh + 0.15 < SCRAMBLE + 0.2) addSolid(Object.assign(meshSolid(geos.stumpLo, m.clone(), t.x, t.z), { stump: true }), rad * 0.8); // low enough to step or climb onto
+        if (t.sh + 0.15 < SCRAMBLE + 0.2) addS(Object.assign(meshSolid(geos.stumpLo, m.clone(), t.x, t.z), { stump: true }), rad * 0.8); // low enough to step or climb onto
         else if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       } else {
         b.trunk.add(trs(t.x, gy - 0.15, t.z, yaw, rad, t.sh, rad), grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
@@ -6754,12 +6766,11 @@ function* installPatch(P) {
         const lm = along(p.x0, p.y0, p.z0, p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0, R.sx * ks, len, R.sz * ks);
         Object.assign(p, { _mat: lm.elements.slice(), _col: [col[0] * vari, col[1] * vari, col[2] * vari], _r: (R.sx + R.sz) / 2 * ks, _t: t, _fd: fd, _geo: whole ? 'trunk' : p.u0 === 0 ? 'butt' : 'piece', _free: undefined });
         batch.add(lm, col[0] * vari, col[1] * vari, col[2] * vari, t.d * 0.4 * (p.u1 - p.u0), [0, 0, 0, 0], wob, p);
-        solidSink = []; if (t.d >= 5) logSolids(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, R.sx * ks, R.sz * ks, wob, whole ? trunkProfile : p.u0 === 0 ? buttProfile : () => 1); p._solids = solidSink; solidSink = null;
-        for (const so of p._solids) so.logPiece = p;
+        p._solids = []; if (t.d >= 5) { p._solArgs = [p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, R.sx * ks, R.sz * ks, wob, whole ? trunkProfile : p.u0 === 0 ? buttProfile : () => 1]; solidTileOf((p.x0 + p.x1) / 2, (p.z0 + p.z1) / 2).pieces.push(p); live.pieces.push(p); } // (its collision is built when you come near: logSolidsNear)
         if (t.d >= 3) pushCol(pieceCells, (p.x0 + p.x1) / 2, (p.z0 + p.z1) / 2, p, 16);
         if (t.d >= 12) {
           const log = { x0: p.x0, z0: p.z0, x1: p.x1, z1: p.z1, y0: p.y0 + rr * 0.8, y1: p.y1 + rr * 0.8, r: rr, cls };
-          colLogs.push(log);
+          colLogs.push(log); live.logs.push(log);
           const steps = Math.ceil(Math.hypot(p.x1 - p.x0, p.z1 - p.z0) / 8);
           for (let s2 = 0; s2 <= steps; s2++) { const f2 = s2 / steps; pushCol(logCells, p.x0 + (p.x1 - p.x0) * f2, p.z0 + (p.z1 - p.z0) * f2, log); }
         }
@@ -6773,7 +6784,7 @@ function* installPatch(P) {
         wadRoots(b.wad, t, t.x - dirx * 0.1, cyP, t.z - dirz * 0.1, dirx, dirz, pr, pf);
         pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z, wad: { cx: t.x - dirx * 0.1, cy: cyP, cz: t.z - dirz * 0.1, dx: dirx, dz: dirz, pr, pf } }, 16); // near you, the same roots as a physical graph
         // the wad is a near-vertical soil wall: ellipsoid thin along the fall direction
-        addSolid(ellipsoid(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, pr * (0.7 + 0.3 * pf), pr * (0.5 + 0.5 * pf), th * 0.5, -dirz, dirx), pr);
+        addS(ellipsoid(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, pr * (0.7 + 0.3 * pf), pr * (0.5 + 0.5 * pf), th * 0.5, -dirz, dirx), pr);
       }
     }
   }
@@ -6824,6 +6835,9 @@ function* installPatch(P) {
     group.add(g); tiles.push(g);
   }
   for (const [k, a] of logCells) if (a.length > 1) logCells.set(k, [...new Set(a)]);
+  // nothing in a patch's meshes moves (logs that come alive hide their instance and draw elsewhere): their world matrices are
+  // set once here, and the renderer's walk over the scene skips the whole patch (it was a quarter of the frame with nine)
+  group.updateMatrixWorld(true); group.traverse((o) => { o.matrixAutoUpdate = false; o.matrixWorldAutoUpdate = false; });
   worldGroup.add(group);
   for (const w of Object.values(fieldWins)) w.fillPatch(P);
   patchLive.set(pkey(P.pi, P.pj), live);
@@ -6835,6 +6849,34 @@ function* installPatch(P) {
 // Low-resolution land beyond the installed patches (the terrain before erosion), so the edge of what is made dissolves
 // into haze instead of ending at a cliff. 16 m cells over the 5×5 patches about the one you are in, rebuilt when a patch
 // is installed or you change patch.
+// A patch you have left far behind goes out again: its meshes (the GPU's copies too), collision, cell entries and log pieces.
+// The generator's record stays: the patch is reinstalled from it if you come back (its deadfall is kept), and patches made
+// later are fitted to it.
+function uninstallPatch(k) {
+  const L = patchLive.get(k); if (!L) return;
+  patchLive.delete(k); worldGroup.remove(L.group);
+  const meshes = new Set(), baseGeo = new Set([...Object.values(geos), ...Object.values(rockGeos).flatMap((r) => Object.values(r))]);
+  L.group.traverse((o) => { if (!o.isMesh) return; meshes.add(o); if (o.isInstancedMesh) o.dispose(); if (o.geometry && !o.geometry.userData.shared && !baseGeo.has(o.geometry)) o.geometry.dispose(); });
+  const gs = new Set(L.group.children); tiles = tiles.filter((t) => !gs.has(t)); impMeshes = impMeshes.filter((m) => !meshes.has(m));
+  const drop = new Map(); // map -> key -> items of this patch
+  for (let i = 0; i < L.cells.length; i += 3) { const [M, key, it] = [L.cells[i], L.cells[i + 1], L.cells[i + 2]]; let m = drop.get(M); if (!m) drop.set(M, (m = new Map())); let st = m.get(key); if (!st) m.set(key, (st = new Set())); st.add(it); }
+  for (const [M, m] of drop) for (const [key, st] of m) { const a = M.get(key); if (!a) continue; const b = a.filter((it) => !st.has(it)); if (b.length) M.set(key, b); else M.delete(key); }
+  for (const o of L.solids) removeSolid(o);
+  const ps = new Set(L.pieces); for (const p of L.pieces) { for (const so of p._solids) removeSolid(so); p._solids = []; }
+  for (const [tk, T] of solidTiles) { T.pieces = T.pieces.filter((p) => !ps.has(p)); if (!T.pieces.length) solidTiles.delete(tk); }
+  const ls = new Set(L.logs); colLogs = colLogs.filter((l) => !ls.has(l));
+  for (const t of L.P.trees) { t._prec = undefined; t._blog = undefined; if (t.rest) for (const p of t.rest.pieces) { p._inst = undefined; p._mat = undefined; p._solArgs = undefined; } } // (rebuilt on reinstall)
+  if (near) near.cx = Infinity; if (skirtMesh) buildSkirt();
+}
+
+// A patch two or more away from yours keeps only what its successors are fitted to and its 2 m fields (about 3.5 MB of the
+// 25–60 MB a made, installed patch holds); coming back, it is made again in the worker, identically.
+function reducePatch(P) {
+  P.pred = predRecord(P); P.reduced = true;
+  for (const k of ['trees', 'HF', 'deadfall', 'stats']) P[k] = null;
+  if (patchHit === P) patchHit = null;
+}
+
 function buildSkirt() {
   if (skirtMesh) { skirtMesh.parent?.remove(skirtMesh); skirtMesh.geometry.dispose(); }
   const c = 16, ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD), n = (5 * WORLD) / c, x0 = (ci - 2) * WORLD - HALF, z0 = (cj - 2) * WORLD - HALF;
@@ -6925,6 +6967,7 @@ function onGround(x, y, z, yaw, s) { // a flat item lying on the local slope
   _m.makeBasis(_t.multiplyScalar(s), _n.multiplyScalar(s), _b.multiplyScalar(s)); _m.setPosition(x, y, z); return _m;
 }
 function refreshNear(px, pz, force = false) {
+  if (force) logSolidsNear(); // (a jump: the collision about where you land, before the first step)
   const due = force || Math.hypot(px - near.cx, pz - near.cz) >= 6;
   if (force || !due) refreshPlants(px, pz, force); // never both refreshes in one frame: the trees catch up next frame
   rootWork(force ? Infinity : 1.5);
@@ -7105,7 +7148,7 @@ function captureSpot(R = 5) {
   const n = 2 * Math.round(R / 0.5) + 1, h = [];
   for (let b = 0; b < n; b++) for (let a = 0; a < n; a++) { const x = (a - (n - 1) / 2) * 0.5, f = (b - (n - 1) / 2) * 0.5; h.push(q(ground(px + x * Rt[0] + f * F[0], pz + x * Rt[1] + f * F[1]) - g0)); }
   feats.push({ grid: { step: 0.5, n, h } });
-  for (const t of W.trees) {
+  for (const t of patchAt(px, pz)?.trees || []) {
     if (t.st === 2 && t.rest) for (const p of t.rest.pieces) {
       if (W.gym && t.gym === undefined) continue;
       // keep the part of the piece within R + 2 m of you
@@ -7200,6 +7243,23 @@ function fineKeys(o) {
 const isPlantSolid = (o) => o.kind === 'log' || o.stump;
 let saplingCells = null; // small simulated trees (dbh < 8 cm): stems to walk around, crowns to push
 const ckey8 = (x, z) => Math.floor((x + HALF) / 8) * 4096 + Math.floor((z + HALF) / 8);
+// Log collision is built only near you: thousands of short segments per patch, held for nine patches, were most of a
+// patch's memory. Pieces are listed by 64 m tile (by their midpoint); twice a second, tiles within SOLID_ON of you build
+// their pieces' solids and tiles beyond SOLID_OFF drop them (a piece that has come alive as a free object has its own).
+const SOLID_ON = 100, SOLID_OFF = 170, solidTiles = new Map();
+function solidTileOf(x, z) { const i = Math.floor((x + HALF) / 64), j = Math.floor((z + HALF) / 64), k = i * 4096 + j; let T = solidTiles.get(k); if (!T) solidTiles.set(k, (T = { cx: i * 64 - HALF + 32, cz: j * 64 - HALF + 32, pieces: [], on: false })); return T; }
+function logSolidsNear() {
+  for (const T of solidTiles.values()) {
+    const d = Math.hypot(Math.max(0, Math.abs(T.cx - player.x) - 32), Math.max(0, Math.abs(T.cz - player.z) - 32));
+    if (!T.on && d < SOLID_ON) {
+      T.on = true;
+      for (const p of T.pieces) { if (p._solids.length || p._alive) continue; solidSink = []; logSolids(...p._solArgs); p._solids = solidSink; solidSink = null; for (const so of p._solids) so.logPiece = p; }
+    } else if (T.on && d > SOLID_OFF) {
+      T.on = false;
+      for (const p of T.pieces) if (!p._alive && p._free === undefined) { for (const so of p._solids) removeSolid(so); p._solids = []; }
+    }
+  }
+}
 // A fallen stem as collision: a chain of short segments following exactly what the bark shader draws for it
 // (straight axis + sinuosity wobble, lathe-profile taper, vertically slumped cross-section). Short segments also
 // register in every grid cell the log crosses.
@@ -7222,7 +7282,7 @@ function logSolids(bx, y0, bz, tx, y1, tz, sx, sz, wob, prof = trunkProfile) {
   }
 }
 // A box as an exact solid (the gym's): at any (x, z) it fills one span of height, [lo, hi] (topOf returns hi and leaves lo in
-// logUnder/logBottom, as a stem's underside), so what is under a roof is free space, not the inside of a wall.
+// LOGU[0]/LOGU[1], as a stem's underside), so what is under a roof is free space, not the inside of a wall.
 function boxSolid(b) {
   const R = trs(b.x, b.y, b.z, b.yaw * DEG, 1, 1, 1, b.pitch * DEG, b.roll * DEG).clone(), inv = R.clone().invert(), hw = b.size[0] / 2, h = b.size[1], hl = b.size[2] / 2;
   const o = { kind: 'box', x: b.x, z: b.z, e: Float64Array.from(inv.elements), r: Float64Array.from(R.elements), hw, h, hl, x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity, y0: Infinity, y1: -Infinity };
@@ -7306,7 +7366,7 @@ function meshSolid(geo, matrix, x, z) {
   return { kind: 'mesh', x, z, geo, e: matrix.elements.slice(), tf: null, x0: bb.min.x, x1: bb.max.x, z0: bb.min.z, z1: bb.max.z };
 }
 function topOf(o, x, z) {
-  if (o.kind === 'box') { if (x < o.x0 || x > o.x1 || z < o.z0 || z > o.z1) return -Infinity; const sp = boxSpan(o, x, z); if (!sp) return -Infinity; logUnder = logBottom = sp[0]; return sp[1]; }
+  if (o.kind === 'box') { if (x < o.x0 || x > o.x1 || z < o.z0 || z > o.z1) return -Infinity; const sp = boxSpan(o, x, z); if (!sp) return -Infinity; LOGU[0] = LOGU[1] = sp[0]; return sp[1]; }
   if (o.kind === 'mesh') {
     if (x < o.x0 || x > o.x1 || z < o.z0 || z > o.z1) return -Infinity;
     return sampleTop(o.tf || (o.tf = topField(o.geo, o.e)), x, z);
@@ -7322,7 +7382,7 @@ function topOf(o, x, z) {
   if (o.r0 === undefined) return d < o.r ? lerp(o.ya0, o.ya1, t) + Math.sqrt(o.r * o.r - d * d) : -Infinity;
   const rx = lerp(o.r0, o.r1, t); if (d >= rx) return -Infinity; // tapered, slumped (elliptical) section
   const yc = lerp(o.ya0, o.ya1, t), dz = lerp(o.rz0, o.rz1, t) * Math.sqrt(1 - (d / rx) ** 2);
-  logUnder = yc - dz; logBottom = yc - lerp(o.rz0, o.rz1, t);
+  LOGU[0] = yc - dz; LOGU[1] = yc - lerp(o.rz0, o.rz1, t);
   return yc + dz;
 }
 const BRANCH_R = { twig: 0.012, stick: 0.022, limb: 0.032 }; // radius as a fraction of length (matches crookedGeo)
@@ -7387,13 +7447,13 @@ function rockSupport(x, z) { // ground and the static rock registered so far (ou
 // `supportRef` is the height of the feet the query is for (set once per movement step); a stem resting near the ground
 // always counts, so lookups a little uphill of the feet still see logs lying there.
 const DUCK_MIN = 1.0; // lowest head-top height (above the feet) a stooped, knee-bent walk reaches; below it, hands and knees
-let supportRef = Infinity, logUnder = 0, logBottom = 0; // logUnder: a stem's underside at the point asked; logBottom: its lowest, under its axis
+let supportRef = Infinity; const LOGU = new Float64Array(2); // [0]: a stem's underside at the point asked; [1]: its lowest, under its axis (in a typed array: written on every support query, and a plain module variable holding a fraction allocates each time)
 let supKind = 'soil', footKind = 'soil'; // what the last supportAt / footSupport stood on: soil, rock or wood
 function supportAt(x, z) {
   let y = ground(x, z), kind = 'soil';
   const list = solidsAt(x, z);
   const clear = Math.max(supportRef, y) + CLEAR4; // y is the ground here; a stem with more headroom under it than that is passed beneath
-  if (list) for (const o of list) { logUnder = -Infinity; const t = topOf(o, x, z); if (t > y && logUnder < clear) { y = t; kind = o.kind === 'log' ? 'wood' : o.kind === 'ell' ? 'soil' : 'rock'; } }
+  if (list) for (const o of list) { LOGU[0] = -Infinity; const t = topOf(o, x, z); if (t > y && LOGU[0] < clear) { y = t; kind = o.kind === 'log' ? 'wood' : o.kind === 'ell' ? 'soil' : 'rock'; } }
   const ci = Math.floor((x + HALF) / NC), cj = Math.floor((z + HALF) / NC);
   for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { // big near-field rocks can overhang their cell
     const items = near?.cells.get((ci + di) * 4096 + cj + dj); if (!items) continue;
@@ -7413,8 +7473,8 @@ function ceilingAt(x, z, feet, along) {
   for (const o of list) {
     if (!(o.kind === 'log' && o.r0 !== undefined) && o.kind !== 'box') continue;
     if (along && o.kind === 'log') { const vx = o.x1 - o.x0, vz = o.z1 - o.z0, l = Math.hypot(vx, vz) || 1; if (Math.abs(vx * along[0] + vz * along[1]) / l > 0.85 && Math.abs(o.ya1 - o.ya0) / l > 0.3) continue; }
-    logUnder = -Infinity; if (topOf(o, x, z) === -Infinity) continue;
-    if (logBottom > feet + CLEAR4 && logUnder < c) c = logUnder; // a stem lower than crawling height is something to go over
+    LOGU[0] = -Infinity; if (topOf(o, x, z) === -Infinity) continue;
+    if (LOGU[1] > feet + CLEAR4 && LOGU[0] < c) c = LOGU[0]; // a stem lower than crawling height is something to go over
   }
   if (body.plan) for (const g of body.plan.ceil) { // stiff plant segments overhead (planScan): their underside where they pass over (x, z)
     const vx = g.B[0] - g.A[0], vz = g.B[2] - g.A[2], l2 = vx * vx + vz * vz, t = l2 > 1e-8 ? clamp(((x - g.A[0]) * vx + (z - g.A[2]) * vz) / l2, 0, 1) : 0;
@@ -7666,8 +7726,8 @@ let colWhy = ''; // (what blocked the last column asked: for tests)
 function colBlocked(px, pz, lo, hi) { // is any solid in the column at (px, pz) between heights lo and hi?
   for (const t of nearbyTrunks(px, pz)) if (Math.hypot(t.x - px, t.z - pz) < t.r - 0.25) { colWhy = 'trunk'; return true; } // (the bark itself: t.r carries the body's own 0.25 m, for its centre)
   for (const o of solidsAt(px, pz)) {
-    logUnder = -Infinity; const t = topOf(o, px, pz); if (t === -Infinity) continue;
-    const b = o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? logUnder : -Infinity; // meshes (rocks) are solid to the ground
+    LOGU[0] = -Infinity; const t = topOf(o, px, pz); if (t === -Infinity) continue;
+    const b = o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? LOGU[0] : -Infinity; // meshes (rocks) are solid to the ground
     if (t > lo && b < hi) { colWhy = `${o.kind} top ${(t - lo).toFixed(2)} above the band's foot, bottom ${b === -Infinity ? 'ground' : (b - lo).toFixed(2)}`; return true; }
   }
   return false;
@@ -7867,7 +7927,7 @@ function overOrUnder(px, pz, ux, uz, dt) {
 const OVER_S = RIG.leg - 0.04, OVER_A = 0.06; // pelvis above the feet standing; an ankle above its footing
 function colSpans(x, z) { // the solids in the column at (x, z): [bottom, top] of each (rocks reach the ground)
   const out = [];
-  for (const o of solidsAt(x, z)) { logUnder = -Infinity; const t = topOf(o, x, z); if (t === -Infinity) continue; out.push([o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? logUnder : -Infinity, t]); }
+  for (const o of solidsAt(x, z)) { LOGU[0] = -Infinity; const t = topOf(o, x, z); if (t === -Infinity) continue; out.push([o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? LOGU[0] : -Infinity, t]); }
   return out;
 }
 function windowsAt(x, z) { // the windows in the column at (x, z): each floor (the ground or a solid's top, not inside another solid) and the room above it
@@ -9439,7 +9499,7 @@ let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false
 // predecessors are wanted before it (src/worldgen.js: a patch is made from them). A worker makes one patch at a time; a
 // made patch is installed a few milliseconds per frame (more when you are close to its edge).
 const gen = { worker: null, ready: false, busy: null, queue: [], id: 0, t: 0, made: 0, ms: 0 }, installQueue = [];
-const INSTALL_MS = 4, INSTALL_MS_NEAR = 14;
+const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 330, UNINSTALL_R = 430; // a patch is installed when its nearest edge is this close (the fog hides all past about 290 m), and goes out again past the second
 let installPhase = '';
 function genReset() { gen.queue.length = 0; gen.busy = null; gen.id++; } // a reply for an older world is dropped by its id
 function genWorker() {
@@ -9451,19 +9511,19 @@ function genWorker() {
     if (e.data.ready) { gen.ready = true; return; }
     const job = gen.busy; if (!job || e.data.id !== job.id) return;
     gen.busy = null; gen.made++; gen.ms = Date.now() - job.t0;
-    patchData.set(job.k, e.data.w);
+    const old = patchData.get(job.k); if (old?.reduced) { Object.assign(old, e.data.w); delete old.reduced; delete old.pred; } else patchData.set(job.k, e.data.w); // (a reduced patch made again: the same record, filled back in)
   };
   gen.worker.onerror = (e) => { console.error('patch worker', e.message); gen.busy = null; };
   const ping = () => { if (!gen.ready) { gen.worker.postMessage({ ping: 1 }); setTimeout(ping, 200); } }; ping(); // (a message sent while it starts can be lost)
   return gen.worker;
 }
 function wantPatch(pi, pj) {
-  const k = pkey(pi, pj); if (patchData.has(k) || gen.busy?.k === k || gen.queue.some((q) => q.k === k)) return;
+  const k = pkey(pi, pj); if ((patchData.has(k) && !patchData.get(k).reduced) || gen.busy?.k === k || gen.queue.some((q) => q.k === k)) return;
   for (const [a, b] of predecessors(pi, pj)) wantPatch(a, b);
   gen.queue.push({ pi, pj, k });
 }
 function patchTick(dt) {
-  if (W.gym || !W.datum) return;
+  if (W.gym || !W.datum) { if ((gen.t -= dt) <= 0) { gen.t = 0.5; logSolidsNear(); } return; }
   const ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD);
   if ((gen.t -= dt) <= 0) {
     gen.t = 0.5;
@@ -9471,7 +9531,10 @@ function patchTick(dt) {
     for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) around.push([ci + di, cj + dj, Math.hypot(clamp(player.x, (ci + di) * WORLD - HALF, (ci + di) * WORLD + HALF) - player.x, clamp(player.z, (cj + dj) * WORLD - HALF, (cj + dj) * WORLD + HALF) - player.z)]);
     around.sort((a, b) => a[2] - b[2]);
     for (const [a, b] of around) wantPatch(a, b);
-    for (const [a, b] of around) { const k = pkey(a, b), P = patchData.get(k); if (P && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) installQueue.push({ k, it: installPatch(P), d: 0 }); }
+    for (const [a, b, d] of around) { const k = pkey(a, b), P = patchData.get(k); if (P && !P.reduced && d < INSTALL_R && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) installQueue.push({ k, it: installPatch(P), d: 0 }); }
+    for (const [k, L] of patchLive) { const d = Math.hypot(Math.max(0, Math.abs(player.x - L.P.ox) - HALF), Math.max(0, Math.abs(player.z - L.P.oz) - HALF)); if (d > UNINSTALL_R && !installQueue.some((q) => q.k === k)) uninstallPatch(k); }
+    for (const [k, P] of patchData) if (!P.reduced && !P.gym && Math.max(Math.abs(P.pi - ci), Math.abs(P.pj - cj)) >= 2 && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) reducePatch(P);
+    logSolidsNear();
     if (skirtMesh && (skirtMesh.userData.at[0] !== ci || skirtMesh.userData.at[1] !== cj)) { buildSkirt(); if (patchAt(player.x, player.z) !== mapP) drawMapBase(); }
   }
   const w = genWorker();
@@ -9479,7 +9542,7 @@ function patchTick(dt) {
     const q = gen.queue.findIndex((j) => predecessors(j.pi, j.pj).every(([a, b]) => patchData.has(pkey(a, b))));
     if (q >= 0) {
       const job = gen.queue.splice(q, 1)[0]; job.id = gen.id * 100000 + gen.made + 1; job.t0 = Date.now(); gen.busy = job;
-      w.postMessage({ id: job.id, opt: W.opt, at: { pi: job.pi, pj: job.pj, datum: W.datum, preds: predecessors(job.pi, job.pj).map(([a, b]) => predRecord(patchData.get(pkey(a, b)))) } });
+      w.postMessage({ id: job.id, opt: W.opt, at: { pi: job.pi, pj: job.pj, datum: W.datum, preds: predecessors(job.pi, job.pj).map(([a, b]) => { const Q = patchData.get(pkey(a, b)); return Q.reduced ? Q.pred : predRecord(Q); }) } });
     }
   }
   if (installQueue.length) {
@@ -9673,11 +9736,15 @@ ${perfSummary(240)}`;
 });
 renderer.shadowMap.autoUpdate = false;
 
+// Past this distance the fog leaves under 1/10 000 of anything's colour (FogExp2, density 0.0105): tiles and terrain pieces
+// whose nearest edge is further are not drawn.
+const FOG_CULL = 290;
 function updateTiles() {
+  for (const L of patchLive.values()) for (const m of L.tiles) { const h = m.userData.half, dx = Math.max(0, Math.abs(m.userData.cx - player.x) - h), dz = Math.max(0, Math.abs(m.userData.cz - player.z) - h); m.visible = Math.hypot(dx, dz) < FOG_CULL; }
   for (const t of tiles) {
     const dx = Math.max(0, Math.abs(t.userData.cx - player.x) - 32), dz = Math.max(0, Math.abs(t.userData.cz - player.z) - 32);
     const d = Math.hypot(dx, dz);
-    t.visible = d < 330;
+    t.visible = d < FOG_CULL;
     const nearTile = d < 30;
     if (t.userData.wasNear !== nearTile) { t.userData.wasNear = nearTile; shadowDirty = true; }
     for (const m of t.userData.hi) m.visible = nearTile;
