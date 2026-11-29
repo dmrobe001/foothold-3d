@@ -147,7 +147,7 @@ export function crownFraction(sp) {
 }
 
 // ---------------------------------------------------------------- terrain
-function erode(H, rand, droplets) {
+function erode(H, rand, droplets, N = 257) { // N: vertices per side of the grid eroded
   // Droplet erosion (after Hans Theobald Beyer, 2015). Operates on heights normalised to ~0..1.
   const inertia = 0.05, capF = 4, minCap = 0.01, erS = 0.3, depS = 0.3, evap = 0.012, grav = 4, life = 32, R = 2;
   const brush = [];
@@ -206,80 +206,182 @@ function blur(G, n, passes, mix = 1) {
 export const MOISTURE = { dry: -0.2, mesic: 0, wet: 0.2 };
 export const STORMS = { none: 0, occasional: 1 / 30, frequent: 1 / 10 }; // windthrow events per year per 26 ha
 
-export async function generateWorld(opt = {}, progress = async () => {}) {
+// ---------------------------------------------------------------- patches
+// The world is an unbounded lattice of patches, each WORLD metres square: patch (pi, pj) spans x from pi·WORLD − HALF to
+// pi·WORLD + HALF (z likewise), so patch (0, 0), the origin, is the original square. Neighbours share their edge vertices.
+// What is a function of world position is computed as one everywhere (the noise behind terrain, moisture and rock). What
+// is not (erosion, the flow of water, the forest) is computed for each patch on its own, and the patch is then fitted to
+// the patches made before it:
+//   - order: a patch's rank is 0 for the origin, then by its Chebyshev ring r = max(|pi|, |pj|): 2r − 1 where pi + pj is
+//     odd (those share an edge with ring r − 1), 2r for the rest. Patches sharing an edge never have the same rank, and
+//     every 2×2 block of patches has one lowest-ranked patch, so the four agree on the corner they share.
+//   - predecessors: a patch's (up to 8) neighbours of lower rank. A patch is made from the seed, its own position and its
+//     predecessors' finished fields, so it comes out the same whichever way the player walked to it.
+//   - margin: terrain is computed MARGIN cells (64 m) beyond the patch, so erosion runs across its edges, and where the
+//     margin lies in a predecessor that predecessor's finished heights and flow are used: water flowing in brings its
+//     catchment with it.
+//   - fit: each field is corrected near shared edges by a harmonic (Laplace) correction that equals predecessor minus
+//     this patch on the shared vertices and falls to zero 48 m in. Shared vertices end up identical.
+//   - datum: heights are measured from the origin's lowest point, and elevation and wetness use the origin's ranges, so a
+//     ridge in one patch is a ridge on the same scale in the next.
+// Not continuous across an edge: the forest (each patch's stand is simulated on its own, periodically as before, so its
+// structure has no edge effect, but crowns do not shade each other across the edge), and water flowing from a patch into
+// an older one (the older one is finished; its stream starts at its own edge).
+export const MARGIN = 32, FIT_M = 48, PIT_FADE = 6;
+export const patchRank = (pi, pj) => { const r = Math.max(Math.abs(pi), Math.abs(pj)); return r === 0 ? 0 : 2 * r - ((pi + pj) & 1); };
+export const patchKey = (pi, pj) => `${pi},${pj}`;
+export function predecessors(pi, pj) {
+  const out = [], r0 = patchRank(pi, pj);
+  for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) if ((di || dj) && patchRank(pi + di, pj + dj) < r0) out.push([pi + di, pj + dj]);
+  return out;
+}
+// distance (in vertices of an n-vertex grid) from vertex (i, j) of a patch to what it shares with its neighbour at offset (di, dj)
+const shareDist = (di, dj, i, j, n) => {
+  const a = di < 0 ? i : n - 1 - i, b = dj < 0 ? j : n - 1 - j;
+  return di && dj ? Math.hypot(a, b) : di ? a : b;
+};
+// Fit grid G (n×n vertices spanning the patch) to its predecessors: list of { di, dj, G } (offset, and the same field there).
+// The correction D is harmonic between the shared vertices (D = theirs − ours) and zero FIT_M metres in.
+export function fitToPredecessors(G, n, list) {
+  if (!list.length) return;
+  const band = FIT_M / (WORLD / (n - 1)), N2 = n * n, D = new Float32Array(N2), dist = new Float32Array(N2).fill(Infinity);
+  for (const p of list) {
+    const oi = p.di * (n - 1), oj = p.dj * (n - 1);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const k = j * n + i, d = shareDist(p.di, p.dj, i, j, n);
+      if (d < dist[k]) dist[k] = d;
+      if (d === 0) D[k] = p.G[(j - oj) * n + (i - oi)] - G[k];
+    }
+  }
+  const free = []; for (let k = 0; k < N2; k++) if (dist[k] > 0 && dist[k] < band) free.push(k);
+  const iters = Math.ceil(6 * band), w = 1.85;
+  for (let it = 0; it < iters; it++) for (const k of free) {
+    const i = k % n, j = (k / n) | 0; let s = 0, c = 0;
+    if (i > 0) { s += D[k - 1]; c++; } if (i < n - 1) { s += D[k + 1]; c++; } if (j > 0) { s += D[k - n]; c++; } if (j < n - 1) { s += D[k + n]; c++; }
+    D[k] += w * (s / c - D[k]);
+  }
+  for (let k = 0; k < N2; k++) G[k] += D[k];
+}
+// how much of a pit a patch keeps at (x, z): it fades out within PIT_FADE m of what the patch shares with its predecessors
+// (they were finished without it); preds: offsets [di, dj]; ox, oz: the patch's centre
+const pitKeep = (preds, ox, oz, x, z) => {
+  let f = 1;
+  for (const [di, dj] of preds) {
+    const a = di ? Math.abs(x - (ox + di * HALF)) : Infinity, b = dj ? Math.abs(z - (oz + dj * HALF)) : Infinity;
+    const d = di && dj ? Math.hypot(a, b) : Math.min(a, b);
+    f *= smoothstep(0, PIT_FADE, d);
+  }
+  return f;
+};
+
+// The origin patch (and the only patch, for the gym and tests): generatePatch with no position.
+export async function generateWorld(opt = {}, progress = async () => {}) { return generatePatch(opt, {}, progress); }
+
+// One patch. at: { pi, pj (patch, default 0, 0), datum (the origin's: { hmin, hmax, twiLo, twiHi }), preds (each predecessor's
+// finished patch: { pi, pj, H, acc, slope, north, wet, stream, light, conShare, pits, predOff, stems }) }.
+export async function generatePatch(opt = {}, at = {}, progress = async () => {}) {
   const seed = opt.seed ?? 1, age = opt.age ?? 160;
+  const pi = at.pi ?? 0, pj = at.pj ?? 0, origin = pi === 0 && pj === 0, ox = pi * WORLD, oz = pj * WORLD;
+  if (!origin && !at.datum) throw new Error('a patch away from the origin needs the origin datum');
+  const preds = (at.preds || []).map((p) => ({ ...p, di: p.pi - pi, dj: p.pj - pj }));
   const moist = MOISTURE[opt.moisture ?? 'mesic'] ?? 0;
   const stormRate = STORMS[opt.storms ?? 'occasional'] ?? STORMS.occasional;
   const geo = GEOLOGY[opt.geology ?? 'granite'] ?? GEOLOGY.granite;
   const regionKey = REGIONS[opt.region] ? opt.region : 'temperate', region = REGIONS[regionKey];
   const snow = clamp((0.6 + (moist + region.moist) * 2.5) * region.snow, 0.05, 1.6); // wetter climate: deeper snowpack, more soil and snow creep on slopes
   const t0 = Date.now();
+  // random streams: the noise behind the terrain is one function of world position (seed only); the rest is drawn per patch
   const R = (k) => mulberry32((seed * 2654435761 + k * 40503) >>> 0);
-  const rand = R(1);
+  const RP = origin ? R : (k) => mulberry32(hash3(seed, k * 977 + 13, Math.imul(pi, 65537) + pj) || 1);
+  const rand = RP(1);
+  const local = (G, n, x, z) => sampleGrid(G, n, x - ox, z - oz); // a field of this patch at world (x, z)
 
-  // 1. terrain -------------------------------------------------------------
+  // 1. terrain, on the patch and its margin ------------------------------------------------------------
+  const m = MARGIN, NE = N + 2 * m, NE2 = NE * NE;
+  const xOf = (i) => (i - m) * CELL - HALF + ox, zOf = (j) => (j - m) * CELL - HALF + oz;
   const nzA = makeNoise2D(R(2)), nzB = makeNoise2D(R(3)), nzW = makeNoise2D(R(4)), nzC = makeNoise2D(R(5)), nzD = makeNoise2D(R(6));
-  const H = new Float32Array(N * N);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const x = i * CELL - HALF, z = j * CELL - HALF;
+  const HE = new Float32Array(NE2);
+  for (let j = 0; j < NE; j++) for (let i = 0; i < NE; i++) {
+    const x = xOf(i), z = zOf(j);
     const wx = x + 50 * fbm(nzW, x / 350, z / 350, 3), wz = z + 50 * fbm(nzW, x / 350 + 31.7, z / 350 - 12.3, 3);
     const base = fbm(nzA, wx / 520, wz / 520, 5) * 36;
     const rmask = 0.45 + 0.55 * smoothstep(-0.4, 0.5, fbm(nzC, x / 700, z / 700, 2));
     const r = 1 - Math.abs(fbm(nzB, wx / 230, wz / 230, 4));
     const det = fbm(nzD, x / 45, z / 45, 3) * 1.4;
-    H[j * N + i] = base + r * r * 20 * rmask + det;
+    HE[j * NE + i] = base + r * r * 20 * rmask + det;
   }
   await progress('Shaping terrain', 0.04);
   const S = 50;
-  for (let k = 0; k < H.length; k++) H[k] /= S;
-  erode(H, R(7), 90000);
-  for (let k = 0; k < H.length; k++) H[k] *= S;
-  blur(H, N, 1, 0.35);
-  let hmin = Infinity, hmax = -Infinity;
-  for (const h of H) { if (h < hmin) hmin = h; if (h > hmax) hmax = h; }
-  for (let k = 0; k < H.length; k++) H[k] -= hmin;
-  hmax -= hmin;
+  for (let k = 0; k < NE2; k++) HE[k] /= S;
+  erode(HE, RP(7), Math.round(90000 * ((NE - 5) / (N - 5)) ** 2), NE); // the same droplets per area
+  for (let k = 0; k < NE2; k++) HE[k] *= S;
+  blur(HE, NE, 1, 0.35);
+  let hmin, hmax, twiLo, twiHi;
+  const inside = (k) => { const i = k % NE, j = (k / NE) | 0; return i >= m && j >= m && i < m + N && j < m + N; };
+  if (origin) { hmin = Infinity; hmax = -Infinity; for (let k = 0; k < NE2; k++) if (inside(k)) { const h = HE[k]; if (h < hmin) hmin = h; if (h > hmax) hmax = h; } hmax -= hmin; }
+  else ({ hmin, hmax } = at.datum);
+  for (let k = 0; k < NE2; k++) HE[k] -= hmin;
+  // where the margin lies in a predecessor, it is the predecessor (finished); kE: margin vertex -> [pred, its vertex index]
+  const inPred = new Int32Array(NE2).fill(-1), predIdx = new Int32Array(NE2);
+  preds.forEach((p, q) => {
+    for (let j = 0; j < NE; j++) for (let i = 0; i < NE; i++) {
+      const a = i - m - p.di * (N - 1), b = j - m - p.dj * (N - 1);
+      if (a < 0 || b < 0 || a >= N || b >= N) continue;
+      const k = j * NE + i; if (inPred[k] >= 0) continue;
+      inPred[k] = q; predIdx[k] = b * N + a;
+    }
+  });
+  const crop = (E) => { const G = new Float32Array(N * N); for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) G[j * N + i] = E[(j + m) * NE + i + m]; return G; };
+  const uncrop = (G, E) => { for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) E[(j + m) * NE + i + m] = G[j * N + i]; };
+  const fitList = (name) => preds.map((p) => ({ di: p.di, dj: p.dj, G: p[name] }));
+  if (preds.length) {
+    for (let k = 0; k < NE2; k++) if (inPred[k] >= 0) HE[k] = preds[inPred[k]].H[predIdx[k]];
+    const Hc = crop(HE); fitToPredecessors(Hc, N, fitList('H')); uncrop(Hc, HE); // fitted before water is routed over it
+  }
   await progress('Eroding valleys', 0.14);
 
   // 2. hydrology -----------------------------------------------------------
-  const slope = new Float32Array(N * N), north = new Float32Array(N * N);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const k = j * N + i;
-    const gx = (H[j * N + Math.min(i + 1, N - 1)] - H[j * N + Math.max(i - 1, 0)]) / (2 * CELL);
-    const gz = (H[Math.min(j + 1, N - 1) * N + i] - H[Math.max(j - 1, 0) * N + i]) / (2 * CELL);
+  const slopeE = new Float32Array(NE2), northE = new Float32Array(NE2);
+  for (let j = 0; j < NE; j++) for (let i = 0; i < NE; i++) {
+    const k = j * NE + i;
+    const gx = (HE[j * NE + Math.min(i + 1, NE - 1)] - HE[j * NE + Math.max(i - 1, 0)]) / (2 * CELL);
+    const gz = (HE[Math.min(j + 1, NE - 1) * NE + i] - HE[Math.max(j - 1, 0) * NE + i]) / (2 * CELL);
     const g = Math.hypot(gx, gz);
-    slope[k] = g;
-    north[k] = (gz / (g + 1e-6)) * smoothstep(0, 0.3, g); // north is -z; a north-facing slope rises toward +z
+    slopeE[k] = g;
+    northE[k] = (gz / (g + 1e-6)) * smoothstep(0, 0.3, g); // north is -z; a north-facing slope rises toward +z
   }
-  const order = new Uint32Array(N * N).map((_, k) => k).sort((a, b) => H[b] - H[a]);
-  const acc = new Float32Array(N * N).fill(1);
+  const order = new Uint32Array(NE2).map((_, k) => k).sort((a, b) => HE[b] - HE[a]);
+  const accE = new Float32Array(NE2).fill(1);
+  for (let k = 0; k < NE2; k++) if (inPred[k] >= 0) accE[k] = preds[inPred[k]].acc[predIdx[k]]; // their flow, finished: nothing more is added to it
   const nb = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
   const wts = new Float32Array(8);
   for (const k of order) {
-    const i = k % N, j = (k / N) | 0;
+    const i = k % NE, j = (k / NE) | 0;
     let sum = 0;
     for (let q = 0; q < 8; q++) {
       const a = i + nb[q][0], b = j + nb[q][1]; wts[q] = 0;
-      if (a < 0 || b < 0 || a >= N || b >= N) continue;
-      const dh = H[k] - H[b * N + a];
+      if (a < 0 || b < 0 || a >= NE || b >= NE) continue;
+      const dh = HE[k] - HE[b * NE + a];
       if (dh > 0) { wts[q] = Math.pow(dh / nb[q][2], 1.1); sum += wts[q]; }
     }
     if (sum <= 0) continue;
-    for (let q = 0; q < 8; q++) if (wts[q] > 0) acc[(j + nb[q][1]) * N + i + nb[q][0]] += (acc[k] * wts[q]) / sum;
+    for (let q = 0; q < 8; q++) if (wts[q] > 0) { const kk = (j + nb[q][1]) * NE + i + nb[q][0]; if (inPred[kk] < 0) accE[kk] += (accE[k] * wts[q]) / sum; }
   }
-  const twi = new Float32Array(N * N);
-  for (let k = 0; k < twi.length; k++) twi[k] = Math.log((acc[k] * CELL) / Math.max(slope[k], 0.02));
-  const sorted = Float32Array.from(twi).sort();
-  const lo = sorted[(0.05 * sorted.length) | 0], hi = sorted[(0.97 * sorted.length) | 0];
-  const wet = new Float32Array(N * N), stream = new Float32Array(N * N);
-  for (let k = 0; k < wet.length; k++) {
-    wet[k] = clamp((twi[k] - lo) / (hi - lo), 0, 1);
-    stream[k] = smoothstep(900, 4000, acc[k]); // ~0.4–1.6 ha catchment: channel head
+  const twi = new Float32Array(NE2);
+  for (let k = 0; k < NE2; k++) twi[k] = Math.log((accE[k] * CELL) / Math.max(slopeE[k], 0.02));
+  if (origin) { const sorted = Float32Array.from(crop(twi)).sort(); twiLo = sorted[(0.05 * sorted.length) | 0]; twiHi = sorted[(0.97 * sorted.length) | 0]; }
+  else ({ twiLo, twiHi } = at.datum);
+  const wetE = new Float32Array(NE2), streamE = new Float32Array(NE2);
+  for (let k = 0; k < NE2; k++) {
+    wetE[k] = clamp((twi[k] - twiLo) / (twiHi - twiLo), 0, 1);
+    streamE[k] = smoothstep(900, 4000, accE[k]); // ~0.4–1.6 ha catchment: channel head
   }
-  blur(wet, N, 2);
-  // carve stream beds slightly
-  for (let k = 0; k < H.length; k++) if (stream[k] > 0) H[k] -= stream[k] * (0.35 + 0.25 * Math.log10(acc[k] / 900 + 1));
-  const streamSoft = Float32Array.from(stream); blur(streamSoft, N, 1);
+  blur(wetE, NE, 2);
+  // carve stream beds slightly (in this patch: the margin is someone else's, or nobody's yet)
+  for (let j = m; j < m + N; j++) for (let i = m; i < m + N; i++) { const k = j * NE + i; if (streamE[k] > 0) HE[k] -= streamE[k] * (0.35 + 0.25 * Math.log10(accE[k] / 900 + 1)); }
+  const streamSoftE = Float32Array.from(streamE); blur(streamSoftE, NE, 1);
+  const H = crop(HE), slope = crop(slopeE), north = crop(northE), wet = crop(wetE), streamSoft = crop(streamSoftE), acc = crop(accE);
+  for (const [G, name] of [[H, 'H'], [slope, 'slope'], [north, 'north'], [wet, 'wet'], [streamSoft, 'stream']]) fitToPredecessors(G, N, fitList(name));
   await progress('Routing water', 0.2);
 
   // 3. site fields ---------------------------------------------------------
@@ -287,7 +389,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
   const soil = new Float32Array(N * N), expo = new Float32Array(N * N);
   const nzR = makeNoise2D(R(8));
   for (let k = 0; k < moistF.length; k++) {
-    const i = k % N, j = (k / N) | 0, x = i * CELL - HALF, z = j * CELL - HALF;
+    const i = k % N, j = (k / N) | 0, x = i * CELL - HALF + ox, z = j * CELL - HALF + oz;
     moistF[k] = clamp(0.14 + 0.72 * wet[k] + 0.12 * north[k] + moist + region.moist + geo.drain + 0.06 * fbm(nzR, x / 90, z / 90, 2), 0, 1);
     elev[k] = H[k] / hmax;
     rock[k] = clamp(smoothstep(0.5, 0.95, slope[k]) + geo.rockBias * smoothstep(0.25, 0.7, slope[k]) + 0.5 * smoothstep(0.25, 0.7, fbm(nzR, x / 35 + 9, z / 35, 3)) * smoothstep(0.65, 0.95, elev[k]), 0, 1);
@@ -295,9 +397,9 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
     expo[k] = smoothstep(0.55, 0.95, elev[k]) * (1 - wet[k]);   // ridge-top wind exposure
   }
   const site = (x, z) => ({
-    m: sampleGrid(moistF, N, x, z), e: sampleGrid(elev, N, x, z),
-    r: sampleGrid(rock, N, x, z), s: sampleGrid(streamSoft, N, x, z), w: sampleGrid(wet, N, x, z),
-    soil: sampleGrid(soil, N, x, z), ex: sampleGrid(expo, N, x, z),
+    m: local(moistF, N, x, z), e: local(elev, N, x, z),
+    r: local(rock, N, x, z), s: local(streamSoft, N, x, z), w: local(wet, N, x, z),
+    soil: local(soil, N, x, z), ex: local(expo, N, x, z),
   });
   const suit = (sp, st) => {
     const P = SPECIES[sp];
@@ -315,7 +417,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
   const GC = 10, NG = Math.ceil(WORLD / GC), RAD = 10, RAD2 = RAD * RAD, K = 7.5;
   const buckets = Array.from({ length: NG * NG }, () => []);
   const wrap = (d) => (d > HALF ? d - WORLD : d < -HALF ? d + WORLD : d);
-  const cellOf = (x, z) => [clamp(Math.floor((x + HALF) / GC), 0, NG - 1), clamp(Math.floor((z + HALF) / GC), 0, NG - 1)];
+  const cellOf = (x, z) => [clamp(Math.floor((x - ox + HALF) / GC), 0, NG - 1), clamp(Math.floor((z - oz + HALF) / GC), 0, NG - 1)];
   const trees = []; // {x,z,sp,d,h,st:0 live|1 snag|2 log, t, ang, up, sh, len, s, bornAt, diedAt}
   const pits = [];  // pit-and-mound records {x,z,ang,r,year}
   const live = () => trees.filter((t) => t.st === 0);
@@ -350,7 +452,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
     for (let i = 0; i < w.length; i++) { tot -= w[i]; if (tot <= 0) return i; }
     return 0;
   };
-  const uniformXZ = () => [rand() * WORLD - HALF, rand() * WORLD - HALF];
+  const uniformXZ = () => [rand() * WORLD - HALF + ox, rand() * WORLD - HALF + oz];
 
   // t = 0: a stand-replacing fire. Seedlings flush in; fire-killed legacy trees stand as snags or lie as logs.
   for (let n = 0; n < areaHa * 600; n++) {
@@ -425,7 +527,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
         const p = adults[(rand() * adults.length) | 0]; sp = p.sp;
         const r = -SPECIES[sp].disp * Math.log(1 - rand()), a = rand() * Math.PI * 2;
         x = p.x + r * Math.cos(a); z = p.z + r * Math.sin(a);
-        x = ((x + HALF) % WORLD + WORLD) % WORLD - HALF; z = ((z + HALF) % WORLD + WORLD) % WORLD - HALF;
+        x = ((x - ox + HALF) % WORLD + WORLD) % WORLD - HALF + ox; z = ((z - oz + HALF) % WORLD + WORLD) % WORLD - HALF + oz;
       } else { [x, z] = uniformXZ(); sp = pickSpecies(site(x, z), 1.5); }
       const P = SPECIES[sp];
       const Lg = shade(x, z, 0.3, null);
@@ -455,6 +557,22 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
     } else { t.st = 1; t.t = 0; t.sh = t.h * (0.6 + 0.4 * rand()); }
   }
 
+  // At an edge with a predecessor, a stem of this patch standing on one of theirs gives way (theirs are finished): the
+  // two stands were grown apart, so nothing kept them from overlapping. preds' stems: [x, z, d] near the edge.
+  let trimmed = 0;
+  if (preds.some((p) => p.stems?.length)) {
+    const near = new Map(), key = (x, z) => Math.floor(x / 4) * 65536 + Math.floor(z / 4);
+    for (const p of preds) for (let q = 0; q < (p.stems?.length || 0); q += 3) { const k = key(p.stems[q], p.stems[q + 1]); let a = near.get(k); if (!a) near.set(k, (a = [])); a.push(q, p.stems); }
+    let w = 0;
+    for (const t of trees) {
+      let hit = false;
+      if (t.st <= 1 && (Math.abs(t.x - ox) > HALF - 4 || Math.abs(t.z - oz) > HALF - 4))
+        for (let a = -1; a <= 1 && !hit; a++) for (let b = -1; b <= 1 && !hit; b++) { const L = near.get(key(t.x + a * 4, t.z + b * 4)); if (L) for (let q = 0; q < L.length; q += 2) { const S2 = L[q + 1], o = L[q]; if (Math.hypot(S2[o] - t.x, S2[o + 1] - t.z) < (S2[o + 2] + t.d) / 200 + 0.4) { hit = true; break; } } }
+      if (hit) trimmed++; else trees[w++] = t;
+    }
+    trees.length = w;
+  }
+
   // 5. microtopography: pits where root plates tore out and mounds where they rot down. Written into the 0.5 m
   //    ground (step 8): on the 2 m grid a pit the size of a root plate barely shows.
 
@@ -463,7 +581,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
   const LN = 129; // 4 m grid
   const light = new Float32Array(LN * LN);
   for (let j = 0; j < LN; j++) for (let i = 0; i < LN; i++) {
-    const x = (i * WORLD) / (LN - 1) - HALF, z = (j * WORLD) / (LN - 1) - HALF;
+    const x = (i * WORLD) / (LN - 1) - HALF + ox, z = (j * WORLD) / (LN - 1) - HALF + oz;
     light[j * LN + i] = shade(x, z, 1.0, null);
   }
   blur(light, LN, 1, 0.5);
@@ -472,20 +590,21 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
   {
     const cAcc = new Float32Array(LN * LN), tAcc = new Float32Array(LN * LN);
     for (const t of trees) if (t.st === 0 && t.d > 5) {
-      const i = Math.round(((t.x + HALF) / WORLD) * (LN - 1)), j = Math.round(((t.z + HALF) / WORLD) * (LN - 1));
+      const i = Math.round(((t.x - ox + HALF) / WORLD) * (LN - 1)), j = Math.round(((t.z - oz + HALF) / WORLD) * (LN - 1));
       const k = j * LN + i, k2 = SPECIES[t.sp].kind;
       tAcc[k] += t.ba; if (k2 !== 'broad') cAcc[k] += t.ba;
     }
     blur(cAcc, LN, 3); blur(tAcc, LN, 3);
     for (let k = 0; k < conShare.length; k++) conShare[k] = tAcc[k] > 1e-5 ? cAcc[k] / tAcc[k] : 0.5;
   }
+  fitToPredecessors(light, LN, fitList('light')); fitToPredecessors(conShare, LN, fitList('conShare'));
 
   // 7. stem form: lean toward light, basal sweep from slope creep, sinuosity -------------------------------
   // Offsets are in metres. lean*: displacement of the top of the stem; sweep*: pistol-butt offset reached a
   // couple of metres up; A, k, ph: sinuosity amplitude, wavenumber (rad/m) and phase in the stem's local frame.
   {
     const fr = R(11);
-    const gH = (x, z) => sampleGrid(H, N, x, z);
+    const gH = (x, z) => local(H, N, x, z);
     for (const t of trees) {
       const P = SPECIES[t.sp], soilT = t.soil ?? 0.6;
       const f = { lx: 0, lz: 0, sx: 0, sz: 0, A: 0, k: 1, ph: fr() * 6.283 };
@@ -514,7 +633,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
   const HF = new Float32Array(NF * NF);
   {
     const n1 = makeNoise2D(R(12)), n2 = makeNoise2D(R(13)), n3 = makeNoise2D(R(14));
-    const at = (i, j) => H[clamp(j, 0, N - 1) * N + clamp(i, 0, N - 1)];
+    const at = (i, j) => H[clamp(j, 0, N - 1) * N + clamp(i, 0, N - 1)]; // clamped at the edge: then the fine ground on a shared edge depends only on the heights along it, which both sides share
     const cr = (p0, p1, p2, p3, t) => p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3 + t * (3 * (p1 - p2) + p3 - p0)));
     const ratio = (NF - 1) / (N - 1);
     const col = new Float64Array(4);
@@ -524,8 +643,8 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
         const gx = I / ratio, i = Math.min(N - 2, Math.floor(gx)), tx = gx - i;
         for (let q = 0; q < 4; q++) col[q] = cr(at(i - 1, j - 1 + q), at(i, j - 1 + q), at(i + 1, j - 1 + q), at(i + 2, j - 1 + q), tx);
         let h = cr(col[0], col[1], col[2], col[3], tz);
-        const x = I * 0.5 - HALF, z = J * 0.5 - HALF, k = j * N + i;
-        const rk = rock[k], st = streamSoft[k], wt = wet[k];
+        const x = I * 0.5 - HALF + ox, z = J * 0.5 - HALF + oz;
+        const rk = local(rock, N, x, z), st = local(streamSoft, N, x, z), wt = local(wet, N, x, z); // (interpolated, so neighbours agree on their shared edge)
         h += 0.09 * n1(x / 3.1, z / 3.1) + 0.035 * n2(x / 1.15, z / 1.15);
         if (rk > 0.05) { const r = 1 - Math.abs(n3(x / 4.5, z / 4.5)); h += rk * (0.45 * r * r - 0.15); }
         if (wt > 0.5 && st < 0.3) h += (wt - 0.5) * 0.25 * Math.max(0, n3(x / 1.4 + 50, z / 1.4));
@@ -535,15 +654,20 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
     }
     // pit and mound: the plate tore out of a bowl at the stem base (slightly upwind: it hinges on the fall side);
     // it stood up over the base and, as it rots, slumps into a mound there. Pits fill over centuries.
-    for (const p of pits) {
+    // A patch's pits fade out near what it shares with its predecessors (finished without them); a predecessor's pits that
+    // reach over the edge are added here as they are there, so the shared edge matches.
+    const pitSets = [[pits, preds.map((p) => [p.di, p.dj]), ox, oz]];
+    for (const p of preds) if (p.pits) pitSets.push([p.pits.filter((q) => Math.abs(q.x - ox) < HALF + q.r * 2.4 && Math.abs(q.z - oz) < HALF + q.r * 2.4), p.predOff || [], p.pi * WORLD, p.pj * WORLD]);
+    for (const [list, off, px, pz] of pitSets) for (const p of list) {
       const ageY = age - p.year, fill = Math.exp(-ageY / 300), slump = 1 - Math.exp(-ageY / 25);
       const ca = Math.cos(p.ang), sa = Math.sin(p.ang), R = p.r, Rr = R * 2.4;
-      for (let J = Math.max(0, Math.floor((p.z - Rr + HALF) / 0.5)); J <= Math.min(NF - 1, Math.ceil((p.z + Rr + HALF) / 0.5)); J++)
-        for (let I = Math.max(0, Math.floor((p.x - Rr + HALF) / 0.5)); I <= Math.min(NF - 1, Math.ceil((p.x + Rr + HALF) / 0.5)); I++) {
-          const dx = I * 0.5 - HALF - p.x, dz = J * 0.5 - HALF - p.z, a = dx * ca + dz * sa, b = -dx * sa + dz * ca; // a: along the fall
+      for (let J = Math.max(0, Math.floor((p.z - oz - Rr + HALF) / 0.5)); J <= Math.min(NF - 1, Math.ceil((p.z - oz + Rr + HALF) / 0.5)); J++)
+        for (let I = Math.max(0, Math.floor((p.x - ox - Rr + HALF) / 0.5)); I <= Math.min(NF - 1, Math.ceil((p.x - ox + Rr + HALF) / 0.5)); I++) {
+          const wx = I * 0.5 - HALF + ox, wz = J * 0.5 - HALF + oz, dx = wx - p.x, dz = wz - p.z, a = dx * ca + dz * sa, b = -dx * sa + dz * ca; // a: along the fall
           const qp = ((a + R * 0.25) / (R * 0.8)) ** 2 + (b / R) ** 2, qm = ((a - R * 0.45) / (R * 0.55)) ** 2 + (b / (R * 0.9)) ** 2;
           const bowl = qp < 1.6 ? -p.th * fill * Math.pow(Math.max(0, 1 - qp / 1.6), 1.6) * 1.35 : 0;
-          HF[J * NF + I] += bowl + 0.6 * p.th * slump * fill * Math.exp(-qm * 2);
+          const keep = off.length ? pitKeep(off, px, pz, wx, wz) : 1;
+          HF[J * NF + I] += (bowl + 0.6 * p.th * slump * fill * Math.exp(-qm * 2)) * keep;
         }
     }
   }
@@ -551,8 +675,9 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
   const world = {
     seed, age: steps * dt, opt: { ...opt }, geology: geo, H, HF, hmax, slope, wet, stream: streamSoft, moist: moistF, rock, north, soil,
     light, conShare, LN, trees, pits, windDir, region: regionKey, stats: null, genMs: 0,
+    pi, pj, ox, oz, acc, predOff: preds.map((p) => [p.di, p.dj]), datum: { hmin: origin ? hmin : at.datum.hmin, hmax, twiLo, twiHi }, trimmed,
   };
-  world.stats = standStats(world);
+  world.stats = standStats(world, ox, oz);
   world.stats.storms = stats.storms;
   world.genMs = Date.now() - t0;
   await progress('Planting', 0.97);
@@ -562,7 +687,7 @@ export async function generateWorld(opt = {}, progress = async () => {}) {
 // ---------------------------------------------------------------- stand statistics
 // Conventions follow forest inventory practice: "trees" are live stems with dbh >= 10 cm,
 // coarse woody debris (CWD) is dead wood >= 10 cm diameter. Volumes use a 0.5 form factor (tapered cone-ish).
-export function standStats(world) {
+export function standStats(world, ox = 0, oz = 0) {
   const areaHa = (WORLD * WORLD) / 1e4;
   const s = { areaHa, stems: 0, saplings: 0, ba: 0, snags: 0, logs: 0, logVol: 0, snagVol: 0, uprooted: 0, bySpeciesBA: SPECIES.map(() => 0) };
   const dbhBins = new Array(20).fill(0); // 5 cm bins, live stems >= 5 cm
@@ -587,7 +712,7 @@ export function standStats(world) {
   const dr = 1, rmax = 25, nb = rmax / dr, cnt = new Float64Array(nb);
   const lam = pts.length / (WORLD * WORLD);
   const GC = 25, NG = Math.ceil(WORLD / GC), grid = Array.from({ length: NG * NG }, () => []);
-  for (const p of pts) grid[clamp(Math.floor((p.z + HALF) / GC), 0, NG - 1) * NG + clamp(Math.floor((p.x + HALF) / GC), 0, NG - 1)].push(p);
+  for (const p of pts) grid[clamp(Math.floor((p.z - oz + HALF) / GC), 0, NG - 1) * NG + clamp(Math.floor((p.x - ox + HALF) / GC), 0, NG - 1)].push(p);
   for (let cj = 0; cj < NG; cj++) for (let ci = 0; ci < NG; ci++) for (const p of grid[cj * NG + ci]) {
     for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
       for (const q of grid[((cj + dj + NG) % NG) * NG + ((ci + di + NG) % NG)]) {
