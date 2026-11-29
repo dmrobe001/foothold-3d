@@ -168,8 +168,14 @@ terrain before erosion, drawn at 16 m only where no patch is installed.
 
 **What is kept in memory.**
 - **Installed:** a patch is installed (meshes, collision, plant records) when its nearest edge is within 330 m of you, and taken out past 430 m. The fog hides everything past about 290 m.
-- **Full generator record:** kept for patches within one of yours.
-- **Further away:** only the 2 m fields a successor is fitted to (about 3.5 MB). If you come back, the patch is made again, identically.
+- **Generation:** a patch is made in the worker when its nearest edge is within 450 m (with its predecessors first). That leaves time to make it before it is installed at 330 m.
+- **Reduced past 500 m:** only the 2 m fields a successor is fitted to are kept (about 3.5 MB). If you come back, the patch is made again, identically.
+- **Smoothing out the arrival:**
+  - The worker sends a patch's stems packed into one array; they are unpacked a slice at a time.
+  - Its share of the ground textures is filled a strip at a time and uploaded once.
+  - Its tiles appear four per frame, so their first GPU uploads are spread.
+  - The distant skirt keeps its heights until you change patch.
+  - Ground cover is refilled only if the new patch is within its 110 m reach.
 - **Near you only:** log collision is built only within 100 m (dropped past 170 m). Static meshes are excluded from the renderer's per-frame matrix update. Tiles share their base meshes' vertex data instead of copying it.
 
 | Measured (headless, desktop, at rest at the spawn point) | Version 71 (one square) | Before these fixes | Now |

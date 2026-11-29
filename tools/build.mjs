@@ -9,7 +9,7 @@ const captured = read('src/captured.js').replace(/^export (const|function) /gm, 
 const gym = read('src/gym.js').replace(/^import \{[^}]*\} from '\.\/(worldgen|deadfall|captured)\.js';\n/gm, '').replace(/^export (const|function) /gm, '$1 ');
 const deadfall = read('src/deadfall.js').replace(/^import \{[^}]*\} from '\.\/worldgen\.js';\n/m, '').replace(/^export (const|function\*?) /gm, '$1 ');
 // the patch worker: the generator's text and its handler (it makes patches beyond the origin off the main thread)
-const genWorkerSrc = `${worldgen}\nconst KEYS = ['H', 'HF', 'slope', 'wet', 'stream', 'moist', 'rock', 'north', 'soil', 'light', 'conShare', 'acc'];\nonmessage = async (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const w = await generatePatch(e.data.opt, e.data.at); postMessage({ id: e.data.id, w }, KEYS.map((k) => w[k].buffer)); };`;
+const genWorkerSrc = `${worldgen}\nconst KEYS = ['H', 'HF', 'slope', 'wet', 'stream', 'moist', 'rock', 'north', 'soil', 'light', 'conShare', 'acc'];\nonmessage = async (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const w = await generatePatch(e.data.opt, e.data.at); w.stems = predRecord(w).stems; w.treePack = packTrees(w.trees); w.trees = null; postMessage({ id: e.data.id, w }, [...KEYS, 'treePack'].map((k) => w[k].buffer)); };`;
 // the skeleton module keeps its short helper names (add, dot, ...) private: it becomes one namespace object, SK
 const skelSrc = read('src/skeleton.js'), skelNames = [...skelSrc.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
 const skeleton = `const SK = (() => {\n${skelSrc.replace(/^export (const|function) /gm, '$1 ')}\nreturn { ${skelNames.join(', ')} };\n})();`;

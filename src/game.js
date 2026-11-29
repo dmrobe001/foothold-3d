@@ -1,6 +1,6 @@
 // Foothold renderer, controls and UI. World data comes from ./worldgen.js.
 import * as THREE from 'three';
-import { generateWorld, generatePatch, rawTerrain, predRecord, predecessors, patchRank, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
+import { generateWorld, generatePatch, rawTerrain, predRecord, predecessors, patchRank, unpackTrees, TREE_STRIDE, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
 import { settleDeadfallSteps, trunkProfile } from './deadfall.js';
 import { buildGymWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
 import * as SK from './skeleton.js';
@@ -2746,9 +2746,11 @@ class FieldWindow {
     const S = this.S, c = this.comps;
     a0 = Math.max(a0, this.I0); a1 = Math.min(a1, this.I0 + S); b0 = Math.max(b0, this.J0); b1 = Math.min(b1, this.J0 + S);
     for (let J = b0; J < b1; J++) { const row = (((J % S) + S) % S) * S; for (let I = a0; I < a1; I++) this.fill(I, J, this.data, (row + ((I % S) + S) % S) * c); }
-    this.tex.needsUpdate = true;
-  }
-  fillPatch(P) { const n = WORLD / this.step; this.fillRect(P.pi * n + HALF / this.step - n / 2, P.pi * n + HALF / this.step + n / 2 + 1, P.pj * n + HALF / this.step - n / 2, P.pj * n + HALF / this.step + n / 2 + 1); }
+  } // (the caller uploads: one texture upload per change, not per strip)
+  *fillPatchSteps(P) { const n = WORLD / this.step, a0 = P.pi * n + HALF / this.step - n / 2, b0 = P.pj * n + HALF / this.step - n / 2, rows = Math.max(16, (1 << 17) / n | 0);
+    for (let b = b0; b <= b0 + n; b += rows) { this.fillRect(a0, a0 + n + 1, b, Math.min(b + rows, b0 + n + 1)); yield; }
+    this.tex.needsUpdate = true; }
+  fillPatch(P) { this.tex.needsUpdate = true; const n = WORLD / this.step; this.fillRect(P.pi * n + HALF / this.step - n / 2, P.pi * n + HALF / this.step + n / 2 + 1, P.pj * n + HALF / this.step - n / 2, P.pj * n + HALF / this.step + n / 2 + 1); }
 }
 // the patch holding world vertex I of a grid with nPer vertices per patch side, and the vertex's index in it
 const vertPatch = (I, J, nPer) => { const pi = Math.floor(I / nPer), pj = Math.floor(J / nPer); return [patchData.get(pkey(pi, pj)), I - pi * nPer, J - pj * nPer]; };
@@ -2781,7 +2783,7 @@ function buildWorld() {
   if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
   tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null; solidTiles.clear();
-  patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; genReset();
+  patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; revealQueue.length = 0; genReset();
   Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
   patchData.set(pkey(W.pi, W.pj), W);
   rawH = W.gym || !W.datum ? null : rawTerrain(W.seed);
@@ -2796,7 +2798,7 @@ function buildWorld() {
   for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
   if (!plantGroup) { plantGroup = new THREE.Group(); scene.add(plantGroup); }
   W.rockStyle = [lith.kind, rounding];
-  const it = installPatch(W); while (!it.next().done); // the origin, all at once
+  const it = installPatch(W, false); while (!it.next().done); // the origin, all at once
   buildSkirt();
   applyCollide(); // a new world keeps the collision settings
   setFoliage(foliageOn); // and the foliage setting (the impostor material is new)
@@ -2824,8 +2826,9 @@ function buildWorld() {
 
 // One patch's meshes, solids and plant records. A generator: it yields every few milliseconds' work, so a patch made
 // during play goes in between frames (the origin runs it straight through at load).
-function* installPatch(P) {
+function* installPatch(P, staged = true) { // staged: its tiles are shown a few a frame afterwards (not at load)
   const tStart = performance.now(), group = new THREE.Group(), rocks = worldRocks, lith = LITH[W.opt.geology] || LITH.granite, ox = P.ox, oz = P.oz;
+  if (!P.trees && P.treePack) { const T = [], n = P.treePack.length / TREE_STRIDE; for (let i = 0; i < n; i += 2000) { unpackTrees(P.treePack, i, Math.min(n, i + 2000), T); yield; } P.trees = T; P.treePack = null; } // (the worker's reply, unpacked a slice at a time)
   const live = { P, group, tiles: [], ms: 0, cells: [], solids: [], pieces: [], logs: [] }; // (what it put where: uninstallPatch takes it out again)
   const addS = (o, r) => { addSolid(o, r); live.solids.push(o); }; installPhase = 'terrain';
   // far terrain (2 m), in 128 m pieces so each can be culled; normals from the heights across piece and patch edges
@@ -2897,7 +2900,7 @@ function* installPatch(P) {
   installPhase = 'trees';
   let nTree = 0;
   for (const t of P.trees) {
-    if (++nTree % 150 === 0) yield;
+    if (++nTree % 80 === 0) yield;
     if (t.crushed) continue;
     const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 77)), b = B[tileOf(t.x, t.z)], P0 = SPECIES[t.sp];
     const gy = ground(t.x, t.z), kind = P0.kind, rad = t.d / 100, f0 = t.form;
@@ -3037,11 +3040,13 @@ function* installPatch(P) {
   // nothing in a patch's meshes moves (logs that come alive hide their instance and draw elsewhere): their world matrices are
   // set once here, and the renderer's walk over the scene skips the whole patch (it was a quarter of the frame with nine)
   group.updateMatrixWorld(true); group.traverse((o) => { o.matrixAutoUpdate = false; o.matrixWorldAutoUpdate = false; });
+  installPhase = 'fields';
+  for (const w of Object.values(fieldWins)) { for (const _ of w.fillPatchSteps(P)) yield; } // (the textures' copy of this patch's ground, a strip a slice)
+  if (staged) { for (const L of group.children) L.userData.hold = true; revealQueue.push(...group.children); } // shown a few a frame (each first draw uploads its buffers)
   worldGroup.add(group);
-  for (const w of Object.values(fieldWins)) w.fillPatch(P);
   patchLive.set(pkey(P.pi, P.pj), live);
   live.ms = Math.round(performance.now() - tStart);
-  if (near) near.cx = Infinity; // the near field refills, now with this patch's ground cover
+  if (near && Math.hypot(Math.max(0, Math.abs(player.x - ox) - HALF), Math.max(0, Math.abs(player.z - oz) - HALF)) < 130) near.cx = Infinity; // ground cover reaches 110 m: refilled if this patch is within it
   if (skirtMesh) buildSkirt();
 }
 
@@ -3056,7 +3061,7 @@ function uninstallPatch(k) {
   patchLive.delete(k); worldGroup.remove(L.group);
   const meshes = new Set(), baseGeo = new Set([...Object.values(geos), ...Object.values(rockGeos).flatMap((r) => Object.values(r))]);
   L.group.traverse((o) => { if (!o.isMesh) return; meshes.add(o); if (o.isInstancedMesh) o.dispose(); if (o.geometry && !o.geometry.userData.shared && !baseGeo.has(o.geometry)) o.geometry.dispose(); });
-  const gs = new Set(L.group.children); tiles = tiles.filter((t) => !gs.has(t)); impMeshes = impMeshes.filter((m) => !meshes.has(m));
+  const gs = new Set(L.group.children); tiles = tiles.filter((t) => !gs.has(t)); for (let i = revealQueue.length - 1; i >= 0; i--) if (gs.has(revealQueue[i])) revealQueue.splice(i, 1); impMeshes = impMeshes.filter((m) => !meshes.has(m));
   const drop = new Map(); // map -> key -> items of this patch
   for (let i = 0; i < L.cells.length; i += 3) { const [M, key, it] = [L.cells[i], L.cells[i + 1], L.cells[i + 2]]; let m = drop.get(M); if (!m) drop.set(M, (m = new Map())); let st = m.get(key); if (!st) m.set(key, (st = new Set())); st.add(it); }
   for (const [M, m] of drop) for (const [key, st] of m) { const a = M.get(key); if (!a) continue; const b = a.filter((it) => !st.has(it)); if (b.length) M.set(key, b); else M.delete(key); }
@@ -3077,15 +3082,20 @@ function reducePatch(P) {
 }
 
 function buildSkirt() {
-  if (skirtMesh) { skirtMesh.parent?.remove(skirtMesh); skirtMesh.geometry.dispose(); }
+  if (skirtMesh) { skirtMesh.parent?.remove(skirtMesh); }
   const c = 16, ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD), n = (5 * WORLD) / c, x0 = (ci - 2) * WORLD - HALF, z0 = (cj - 2) * WORLD - HALF;
-  const pos = new Float32Array((n + 1) * (n + 1) * 3), idx = [];
-  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) { const x = x0 + i * c, z = z0 + j * c, k = (j * (n + 1) + i) * 3; pos[k] = x; pos[k + 1] = (rawH ? farGround(x, z) : 0) - 0.4; pos[k + 2] = z; }
+  if (!buildSkirt.pos || buildSkirt.at !== `${ci},${cj}`) { // heights (the terrain before erosion) only when the centre patch changes
+    const pos = new Float32Array((n + 1) * (n + 1) * 3);
+    for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) { const x = x0 + i * c, z = z0 + j * c, k = (j * (n + 1) + i) * 3; pos[k] = x; pos[k + 1] = (rawH ? farGround(x, z) : 0) - 0.4; pos[k + 2] = z; }
+    buildSkirt.pos = pos; buildSkirt.at = `${ci},${cj}`;
+  }
+  const pos = buildSkirt.pos, idx = [];
   for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
     if (liveAt(x0 + (i + 0.5) * c, z0 + (j + 0.5) * c)) continue;
     const a = j * (n + 1) + i, b = a + 1, cc = a + n + 1, d = cc + 1; idx.push(a, cc, b, b, cc, d);
   }
-  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setIndex(idx); g.computeVertexNormals();
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setIndex(idx);
+  if (!buildSkirt.nor || buildSkirt.norAt !== buildSkirt.at) { g.computeVertexNormals(); buildSkirt.nor = g.attributes.normal; buildSkirt.norAt = buildSkirt.at; } else g.setAttribute('normal', buildSkirt.nor);
   skirtMesh = new THREE.Mesh(g, terrainMat); skirtMesh.userData.at = [ci, cj]; worldGroup.add(skirtMesh);
 }
 
@@ -5534,7 +5544,7 @@ document.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('c
 const SPECIES_COLOR = ['#4f9fc0', '#d4ad3a', '#d0674a', '#e6e1d3', '#5a7fd6', '#8f6a3c', '#a8d05a', '#b7d36b', '#5f8f80', '#e05a7a', '#f08a30', '#c8c08a', '#9aa6a0', '#b4835a', '#3f8a4a', '#d0402a', '#e8c040', '#f0ece0']; // map identity colours, in SPECIES order
 let mapP = null; // the map shows the patch you are in
 function mapLegend() { // the species this patch grows
-  const has = SPECIES.map(() => false); for (const t of mapP.trees) if (t.st === 0 && t.d >= 10) has[t.sp] = true;
+  const has = SPECIES.map(() => false); for (const t of mapP.trees || []) if (t.st === 0 && t.d >= 10) has[t.sp] = true;
   $('mapLegend').innerHTML = SPECIES.map((s, i) => has[i] ? `<span><i style="background:${SPECIES_COLOR[i]}"></i>${s.name}</span>` : '').join('') +
     '<span><i class="line" style="background:#a0784e"></i>Log</span><span><i style="background:#8d8a84"></i>Snag</span><span><i class="line" style="background:#6fa3c9"></i>Stream</span>';
 }
@@ -5561,14 +5571,14 @@ function drawMapBase() {
     const x = px / k - HALF + ox, z = py / k - HALF + oz, h = Math.floor(ground(x, z) / 5);
     if (Math.floor(ground(x + 1 / k, z) / 5) !== h || Math.floor(ground(x, z + 1 / k) / 5) !== h) g.fillRect(px, py, 1, 1);
   }
-  for (const t of mapP.trees) {
+  for (const t of mapP.trees || []) {
     const x = (t.x - ox + HALF) * k, y = (t.z - oz + HALF) * k;
     if (t.st === 2 && t.d >= 10) {
       g.strokeStyle = 'rgba(160,120,78,0.95)'; g.lineWidth = Math.max(1, (t.d / 100) * k * 2.5);
       for (const p of t.rest?.pieces || []) { g.beginPath(); g.moveTo(x + (p.x0 - t.x) * k, y + (p.z0 - t.z) * k); g.lineTo(x + (p.x1 - t.x) * k, y + (p.z1 - t.z) * k); g.stroke(); }
     }
   }
-  for (const t of mapP.trees) {
+  for (const t of mapP.trees || []) {
     const x = (t.x - ox + HALF) * k, y = (t.z - oz + HALF) * k;
     if (t.crushed) continue;
     if (t.st === 0 && t.d >= 10) { g.fillStyle = SPECIES_COLOR[t.sp] + '90'; g.beginPath(); g.arc(x, y, Math.max(1.1, crownRadius(t.sp, t.d) * k * 0.32), 0, 6.283); g.fill(); }
@@ -5698,7 +5708,7 @@ let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false
 // predecessors are wanted before it (src/worldgen.js: a patch is made from them). A worker makes one patch at a time; a
 // made patch is installed a few milliseconds per frame (more when you are close to its edge).
 const gen = { worker: null, ready: false, busy: null, queue: [], id: 0, t: 0, made: 0, ms: 0 }, installQueue = [];
-const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 330, UNINSTALL_R = 430; // a patch is installed when its nearest edge is this close (the fog hides all past about 290 m), and goes out again past the second
+const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 330, UNINSTALL_R = 430, GEN_R = 450, REDUCE_R = 500; // and made (in the worker) within GEN_R, so it is ready in time; reduced to its 2 m fields past REDUCE_R // a patch is installed when its nearest edge is this close (the fog hides all past about 290 m), and goes out again past the second
 let installPhase = '';
 function genReset() { gen.queue.length = 0; gen.busy = null; gen.id++; } // a reply for an older world is dropped by its id
 function genWorker() {
@@ -5729,10 +5739,10 @@ function patchTick(dt) {
     const around = [];
     for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) around.push([ci + di, cj + dj, Math.hypot(clamp(player.x, (ci + di) * WORLD - HALF, (ci + di) * WORLD + HALF) - player.x, clamp(player.z, (cj + dj) * WORLD - HALF, (cj + dj) * WORLD + HALF) - player.z)]);
     around.sort((a, b) => a[2] - b[2]);
-    for (const [a, b] of around) wantPatch(a, b);
+    for (const [a, b, d] of around) if (d < GEN_R) wantPatch(a, b);
     for (const [a, b, d] of around) { const k = pkey(a, b), P = patchData.get(k); if (P && !P.reduced && d < INSTALL_R && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) installQueue.push({ k, it: installPatch(P), d: 0 }); }
     for (const [k, L] of patchLive) { const d = Math.hypot(Math.max(0, Math.abs(player.x - L.P.ox) - HALF), Math.max(0, Math.abs(player.z - L.P.oz) - HALF)); if (d > UNINSTALL_R && !installQueue.some((q) => q.k === k)) uninstallPatch(k); }
-    for (const [k, P] of patchData) if (!P.reduced && !P.gym && Math.max(Math.abs(P.pi - ci), Math.abs(P.pj - cj)) >= 2 && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) reducePatch(P);
+    for (const [k, P] of patchData) if (!P.reduced && !P.gym && Math.hypot(Math.max(0, Math.abs(player.x - P.ox) - HALF), Math.max(0, Math.abs(player.z - P.oz) - HALF)) > REDUCE_R && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) reducePatch(P);
     logSolidsNear();
     if (skirtMesh && (skirtMesh.userData.at[0] !== ci || skirtMesh.userData.at[1] !== cj)) { buildSkirt(); if (patchAt(player.x, player.z) !== mapP) drawMapBase(); }
   }
@@ -5941,12 +5951,14 @@ renderer.shadowMap.autoUpdate = false;
 // Past this distance the fog leaves under 1/10 000 of anything's colour (FogExp2, density 0.0105): tiles and terrain pieces
 // whose nearest edge is further are not drawn.
 const FOG_CULL = 290;
+const revealQueue = []; // a new patch's tiles and terrain pieces, shown a few a frame
 function updateTiles() {
-  for (const L of patchLive.values()) for (const m of L.tiles) { const h = m.userData.half, dx = Math.max(0, Math.abs(m.userData.cx - player.x) - h), dz = Math.max(0, Math.abs(m.userData.cz - player.z) - h); m.visible = Math.hypot(dx, dz) < FOG_CULL; }
+  for (let k = 0; k < 4 && revealQueue.length; k++) revealQueue.shift().userData.hold = false;
+  for (const L of patchLive.values()) for (const m of L.tiles) { const h = m.userData.half, dx = Math.max(0, Math.abs(m.userData.cx - player.x) - h), dz = Math.max(0, Math.abs(m.userData.cz - player.z) - h); m.visible = Math.hypot(dx, dz) < FOG_CULL && !m.userData.hold; }
   for (const t of tiles) {
     const dx = Math.max(0, Math.abs(t.userData.cx - player.x) - 32), dz = Math.max(0, Math.abs(t.userData.cz - player.z) - 32);
     const d = Math.hypot(dx, dz);
-    t.visible = d < FOG_CULL;
+    t.visible = d < FOG_CULL && !t.userData.hold;
     const nearTile = d < 30;
     if (t.userData.wasNear !== nearTile) { t.userData.wasNear = nearTile; shadowDirty = true; }
     for (const m of t.userData.hi) m.visible = nearTile;

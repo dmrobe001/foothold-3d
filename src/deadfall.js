@@ -148,7 +148,7 @@ export function* settleDeadfallSteps(W, support) {
 
   const logs = trees.filter((t) => t.st === 2).sort((a, b) => fallYear(a) - fallYear(b));
   for (const t of logs) {
-    if (++stats.logs % 12 === 0) yield;
+    if (++stats.logs % 6 === 0) yield;
     const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 91)), yr = fallYear(t);
     const T = DECAY_T(t), fd = clamp(t.t / T, 0, 1), rad = t.d / 100;
     const sxL = rad * (1 - 0.15 * fd), szL = rad * (1 - 0.35 * fd), rr = (t.d / 200) * (1 - 0.15 * fd), sink = rr * (0.1 + 0.9 * fd);

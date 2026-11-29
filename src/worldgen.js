@@ -292,8 +292,33 @@ export function rawTerrain(seed) {
 // and its stems near the edges (x, z, dbh triples).
 export function predRecord(w) {
   const stems = [];
+  if (w.stems) return { pi: w.pi, pj: w.pj, H: w.H, acc: w.acc, slope: w.slope, north: w.north, wet: w.wet, stream: w.stream, light: w.light, conShare: w.conShare, pits: w.pits, predOff: w.predOff, stems: w.stems };
   for (const t of w.trees) if (t.st <= 1 && (Math.abs(t.x - w.ox) > HALF - 5 || Math.abs(t.z - w.oz) > HALF - 5)) stems.push(t.x, t.z, t.d);
   return { pi: w.pi, pj: w.pj, H: w.H, acc: w.acc, slope: w.slope, north: w.north, wet: w.wet, stream: w.stream, light: w.light, conShare: w.conShare, pits: w.pits, predOff: w.predOff, stems };
+}
+
+// Stem records packed into one Float64Array (for the worker's reply: one transferred buffer instead of 20 000 objects to
+// rebuild on the main thread in one go). A field a record lacks is NaN; up is 0/1. unpackTrees rebuilds records [i0, i1).
+const TREE_KEYS = ['x', 'z', 'sp', 'd', 'h', 'hf', 'ba', 'st', 't', 'ang', 'up', 'sh', 'len', 's', 'soil', 'ex', 'bornAt', 'L', 'diedAt', 'snapBase'];
+const FORM_KEYS = ['lx', 'lz', 'sx', 'sz', 'A', 'k', 'ph', 'gx', 'gz', 'pull'];
+export const TREE_STRIDE = TREE_KEYS.length + FORM_KEYS.length + 1; // (+1: has a form)
+export function packTrees(trees) {
+  const S = TREE_STRIDE, B = new Float64Array(trees.length * S).fill(NaN);
+  trees.forEach((t, n) => {
+    const o = n * S; TREE_KEYS.forEach((k, j) => { const v = t[k]; if (v !== undefined) B[o + j] = typeof v === 'boolean' ? +v : v; });
+    if (t.form) { B[o + S - 1] = 1; FORM_KEYS.forEach((k, j) => { const v = t.form[k]; if (v !== undefined) B[o + TREE_KEYS.length + j] = v; }); }
+  });
+  return B;
+}
+export function unpackTrees(B, i0, i1, out) {
+  const S = TREE_STRIDE, nT = TREE_KEYS.length;
+  for (let n = i0; n < i1; n++) {
+    const o = n * S, t = {};
+    for (let j = 0; j < nT; j++) { const v = B[o + j]; if (v === v) t[TREE_KEYS[j]] = TREE_KEYS[j] === 'up' ? v === 1 : v; }
+    if (B[o + S - 1] === 1) { const f = {}; for (let j = 0; j < FORM_KEYS.length; j++) { const v = B[o + nT + j]; if (v === v) f[FORM_KEYS[j]] = v; } t.form = f; }
+    out.push(t);
+  }
+  return out;
 }
 
 // The origin patch (and the only patch, for the gym and tests): generatePatch with no position.
