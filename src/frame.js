@@ -277,16 +277,17 @@ export function modes(Fa, Mb, p, { tol = 1e-4, block = 4, m = Math.max(4 * p, 40
       cur = next;
     }
     for (let j = 0; j < Q.length; j++) if (!W[j]) W[j] = solve(Fa, MQ[j]);
-    const q = Q.length, A = new Float64Array(q * q); // A = Qᵀ M K⁻¹ M Q: eigenvalues 1/ω²
-    for (let i = 0; i < q; i++) for (let j = i; j < q; j++) A[i * q + j] = A[j * q + i] = dotv(MQ[i], W[j]);
-    const { val, vec } = jacobi(A, q), ord = val.map((v, i) => i).sort((a, b) => val[b] - val[a]); // largest 1/ω² first
+    const q = Q.length, A = new Float64Array(q * q); // Rayleigh–Ritz on (K, M): A = Qᵀ K Q with Qᵀ M Q = I, eigenvalues ω²
+    const KQ = Q.map((v) => kmul(Fa, v, Mb)); // (not Qᵀ M K⁻¹ M Q: its unconverged pairs can hide stiff components behind a low frequency)
+    for (let i = 0; i < q; i++) for (let j = i; j < q; j++) A[i * q + j] = A[j * q + i] = (dotv(Q[i], KQ[j]) + dotv(Q[j], KQ[i])) / 2;
+    const { val, vec } = jacobi(A, q), ord = val.map((v, i) => i).sort((a, b) => val[a] - val[b]); // smallest ω² first
     const want = Math.min(p, q), phi = new Float64Array(p * N6), w = new Float64Array(p), ritz = [];
     let conv = true, nconv = 0;
     for (let c = 0; c < want; c++) {
       const z = ord[c], v = new Float64Array(N6); for (let i = 0; i < q; i++) { const zi = vec[i * q + z]; if (zi) for (let k = 0; k < N6; k++) v[k] += zi * Q[i][k]; }
       const Mx = mulBlocks(Mb, v), nn = Math.sqrt(dotv(v, Mx)); for (let k = 0; k < N6; k++) { v[k] /= nn; Mx[k] /= nn; }
-      const lam = 1 / val[z], Kx = mulK(Fa.F, Fa.S, v); let rn = 0, mn = 0;
-      for (let k = 0; k < N6; k++) { if (Fa.held[k]) continue; const sp = Fa.F.sup[k]; const kx = Kx[k] + (sp && sp !== Infinity ? sp * v[k] : 0) + (Fa.M ? Fa.c * Mx[k] : 0); rn += (kx - lam * Mx[k]) ** 2; mn += (lam * Mx[k]) ** 2; }
+      const lam = val[z], Kx = kmul(Fa, v, Mb); let rn = 0, mn = 0;
+      for (let k = 0; k < N6; k++) { if (Fa.held[k]) continue; rn += (Kx[k] - lam * Mx[k]) ** 2; mn += (lam * Mx[k]) ** 2; }
       if (!(rn <= tol * tol * mn)) conv = false; else if (conv) nconv++;
       phi.set(v, c * N6); w[c] = Math.sqrt(Math.max(0, lam)); ritz.push(v);
     }
@@ -295,6 +296,14 @@ export function modes(Fa, Mb, p, { tol = 1e-4, block = 4, m = Math.max(4 * p, 40
     start = ritz.slice(0, Math.max(block, Math.min(ritz.length, block * 2)));
   }
   return out;
+}
+
+// K x as factored: the assembled blocks, the support springs and any shift c·M (held dofs are not used)
+function kmul(Fa, x, Mb) {
+  const y = mulK(Fa.F, Fa.S, x);
+  for (let k = 0; k < y.length; k++) { const sp = Fa.F.sup[k]; if (sp && sp !== Infinity) y[k] += sp * x[k]; }
+  if (Fa.M) { const Mx = mulBlocks(Fa.M, x); for (let k = 0; k < y.length; k++) y[k] += Fa.c * Mx[k]; }
+  return y;
 }
 
 // the static response the modes leave out (residual flexibility): K⁻¹ b − Σ φ_j φ_jᵀ b / ω_j². Added to the modal
@@ -351,6 +360,23 @@ function ratioAt(F, fg, fu, i, s) {
     const N = fg[o + e] + s * fu[o + e], T = fg[o + e + 3] + s * fu[o + e + 3], My = fg[o + e + 4] + s * fu[o + e + 4], Mz = fg[o + e + 5] + s * fu[o + e + 5];
     const sb = Math.hypot(My, Mz) * r / I + Math.abs(N) / A, st = Math.abs(T) * r / (2 * I);
     worst = Math.max(worst, sb / F.MOR[i], st / F.tau[i]);
+  }
+  return worst;
+}
+
+// the stress ratio of element i under gravity's stresses (T.fg) plus those of a displacement field x (6n), against its
+// strength (the larger of bending + axial over MOR and twist over tau, at either end)
+const _k12 = new Float64Array(144), _u12 = new Float64Array(12);
+export function elementRatio(F, T, x, i, fu = new Float64Array(12)) {
+  const p = F.par[i]; if (p < 0 || !(F.MOR[i] < Infinity)) return 0;
+  const R = T.S.R.subarray(i * 9, i * 9 + 9), L = T.S.L[i];
+  for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; _u12[e * 3 + a] = s; } }
+  localK(L, F.E[i], F.G[i], F.r[i], _k12);
+  for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += _k12[a * 12 + b] * _u12[b]; fu[a] = s; }
+  const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, g = T.fg, o = i * 12; let worst = 0;
+  for (const e of [0, 6]) {
+    const N = g[o + e] + fu[e], Tq = g[o + e + 3] + fu[e + 3], My = g[o + e + 4] + fu[e + 4], Mz = g[o + e + 5] + fu[e + 5];
+    worst = Math.max(worst, (Math.hypot(My, Mz) * r / I + Math.abs(N) / A) / F.MOR[i], Math.abs(Tq) * r / (2 * I) / F.tau[i]);
   }
   return worst;
 }

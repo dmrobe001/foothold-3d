@@ -172,7 +172,8 @@ Added to `src/frame.js`:
 - Geometric stiffness (`assemble(F, { N })`): each element's axial force (tension positive; from `memberForces` under
   gravity) stiffens or softens its bending.
 - `modes`: block Lanczos on K⁻¹M (blocks of 4, so both bending planes of a round stem are found), full
-  M-orthogonalization, Rayleigh–Ritz on the whole basis (48 vectors by default). It reports how many of the returned
+  M-orthogonalization, Rayleigh–Ritz on (K, M) over the whole basis (48 vectors by default). (Corrected in step 4:
+  see "A bug found by stresses" there.) It reports how many of the returned
   pairs are converged modes (residual |Kφ − ω²Mφ| / |ω²Mφ| < 1e-4).
 - `residual`: the static response the modes leave out, K⁻¹f − Σ φφᵀf / ω².
 - `modalStep`, `modalForces`: the exact damped-oscillator update per mode for a force held over the step.
@@ -328,3 +329,59 @@ Not yet, and where it would go:
 - **A dry twig crumbling in the hand** (breaking again while still loaded) is not modelled.
 - **The query visits every element.** In a tree only the elements between the load and the support carry a point
   load, so it could walk that path instead: tens of elements, not thousands.
+
+## Step 4: live structures (`src/structures.js`), first part
+
+**What it does.** It has no three.js and no labels. An owner hands over its segment graph in world coordinates
+(parents, segments, end radii, a wood function per segment, foliage mass, whether graph roots are welded, the ground
+height, what is gone). It gets back a turn and a drawn base per segment, in the layout the game's per-segment turn
+texture already uses, and what the body feels. The game wiring is the second part, not yet done.
+- **`build`**: the frame via `fromSegments`, the generation-boundary rules (`finishFrame`: forks, soil wherever an
+  element's underside is at the ground, growing to carry itself), and `prepare`. A structure nothing holds is marked
+  rigid for now (rolling and sliding come with step 5).
+- **Modes**: `modeJob` and `runModeJob` are what a worker runs. Until they arrive, the structure answers
+  quasi-statically.
+- **`findContacts`**: body capsules against the drawn segments. A contact still held from the last frame but now
+  apart is kept with a negative depth, so its force lets go through the solve instead of vanishing.
+- **`step`**, each frame:
+  1. **Contact forces.** Projected Gauss–Seidel finds the forces that move each touched point out of the body by the
+     end of the frame. It uses the one-step compliance between contacts: static compliance minus the modes' static
+     share, plus each mode's (1 − cos ωΔt)/ω². The body part's own give is in series: the per-part stiffnesses the
+     body feedback already uses, 650–2600 N/m. Each force is capped by what that part would push with.
+  2. **Motion.** The modes advance exactly with the forces held; the displacement is modes plus residual.
+  3. **Breaks.** Stresses with gravity's are checked along each contact's path to the support.
+  4. **Pose.** Each segment is drawn as a rigid piece from its first node's displaced position, turned toward its last
+     node's. Contacts are found against the same pose, so drawing, contact and solve agree.
+
+**Two corrections the walk-through test forced:**
+- **The pose** first chained rotations from the root outward, while the solve used translations. At large bends the
+  two disagreed by up to 3 m. Now the pose comes from the translations.
+- **Without the body's give**, the first frame of a contact demanded whatever force cleared the overlap against a
+  rigid body. Stems then snapped at the base on first touch.
+
+**A bug found by stresses.** Step 2's Rayleigh–Ritz used Qᵀ M K⁻¹ M Q, the projection for the operator K⁻¹M. Its
+unconverged pairs can carry a large stiff component (here, stretching of the stem) behind a falsely low frequency.
+The displacement checks of step 2 barely see such components; the stresses they carry are enormous. A 2 cm birch
+"broke" at the stem under 17 N, with 26 kN of axial force in one element. Now the projection is Qᵀ K Q with Qᵀ M Q = I.
+Its Ritz values are true Rayleigh quotients, so contamination pushes a vector's frequency up and out of the lowest set.
+Step 2's checks still pass, with the same response errors, and more pairs converge (fir 4 cm: 3 of 12; maple: 7 of
+12; 24 pairs on the fir: 14).
+
+**Walk-through test** (`node tools/structures-test.mjs`). A capsule 0.2 m in radius and 0.3–1.6 m up walks at
+1.3 m/s, at 60 frames per second, 0.15–0.3 m off the stem of each plant. It is kinematic: it does not give way, so
+any overlap the plant does not clear is "left". Whatever breaks is removed and the structure rebuilt. A dangling piece
+is not yet hung; it is removed too.
+
+| plant | nodes | modes | model | max force | overlap left: max / mean | step | breaks |
+|---|---|---|---|---|---|---|---|
+| fir 1 cm | 82 | — | quasi-static | 38 N | 9.5 / 0.22 cm | 0.21 ms | 7, twigs 1.5–1.6 mm radius |
+| birch 2 cm | 147 | — | quasi-static | 17 N | 61 / 0.83 cm | 0.08 ms | 5, twigs 2.4–3.2 mm |
+| fir 4 cm | 311 | — | quasi-static | 127 N | 32 / 0.38 cm | 0.26 ms | 19, twigs 2.4–3.5 mm |
+| fir 1 cm | 78 | 36 ms | modes + residual | 66 N | 15 / 0.47 cm | 0.22 ms | 10, twigs 1.5–1.8 mm |
+| birch 2 cm | 182 | 11 ms | modes + residual | 24 N | 18 / 0.29 cm | 0.12 ms | 1, at a fork, 2.4 mm |
+| fir 4 cm | 315 | 24 ms | modes + residual | 250 N (cap) | 16 / 0.27 cm | 0.41 ms | 18, twigs 2.4–3.0 mm |
+| fir 30 cm, walked into the trunk | 1,574 | 99 ms | modes + residual | 250 N (cap) | 25 / 15 cm | 0.53 ms | none |
+
+Stems no longer break. Twigs do, as they would if you pushed straight through a small fir rather than round it. The
+large maxima of "left" are brief: a stem wedged against the capsule, or the cap reached. In the game the body would
+give way or be stopped there. Into the trunk, the body takes everything (it is the body that must stop).

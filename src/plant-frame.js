@@ -30,26 +30,32 @@ import { mulberry32 } from './worldgen.js';
 // The stem's base is clamped (the root plate holds it; how the plate itself rotates is for windthrow, later).
 const SOIL_K = 3e6, SPREAD = 0.18;
 
+// one segment's material from its species' wood row (W: { E GPa, MOR MPa, sg }), whether it is dead, its mean radius,
+// and a random source for the strength spread
+export function woodProps(W, dry, rm, rnd) {
+  let g = 0; for (let k = 0; k < 6; k++) g += rnd(); g = (g - 3) * Math.SQRT2; // ≈ unit normal
+  const E = W.E * 1e9 * (dry ? 1.25 : 1), thin = dry ? 0.8 : 1 + 4 * Math.min(1, Math.max(0, (0.025 - rm) / 0.02)), MOR = W.MOR * 1e6 * thin * Math.exp(SPREAD * g);
+  return { E, G: E / 15, rho: W.sg * 1000 * (dry ? 1.1 : 2), MOR, tau: 0.15 * MOR, brittle: dry ? 1 : 0 };
+}
+const seg0 = (n) => ({ n, par: new Int32Array(n), p0: new Float32Array(n * 3), p1: new Float32Array(n * 3), r0: new Float32Array(n), r1: new Float32Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), MOR: new Float64Array(n), tau: new Float64Array(n), brittle: new Uint8Array(n) });
+export function setWood(segs, s, w) { segs.E[s] = w.E; segs.G[s] = w.G; segs.rho[s] = w.rho; segs.MOR[s] = w.MOR; segs.tau[s] = w.tau; segs.brittle[s] = w.brittle; }
+export { seg0 as emptySegments };
+
 export function plantSegments(P, R = null, seed = 1) {
-  const W = PL.ARCH[P.sp].wood, nP = P.n, nR = R ? R.n : 0, n = nP + nR, rnd = mulberry32((seed ^ 0x2545f491) >>> 0 || 1);
-  const gauss = () => { let s = 0; for (let k = 0; k < 6; k++) s += rnd(); return (s - 3) * Math.SQRT2; }; // ≈ unit normal
-  const segs = { n, par: new Int32Array(n), p0: new Float32Array(n * 3), p1: new Float32Array(n * 3), r0: new Float32Array(n), r1: new Float32Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), MOR: new Float64Array(n), tau: new Float64Array(n), brittle: new Uint8Array(n) };
+  const W = PL.ARCH[P.sp].wood, nP = P.n, nR = R ? R.n : 0, n = nP + nR, rnd = mulberry32((seed ^ 0x2545f491) >>> 0 || 1), segs = seg0(n);
   for (let s = 0; s < n; s++) {
     const isR = s >= nP, k = isR ? s - nP : s, Q = isR ? R : P;
     segs.par[s] = isR ? (R.par[k] < 0 ? 0 : R.par[k] + nP) : P.par[k]; // a root's first segment joins the stem's first (at its base)
     for (let d = 0; d < 3; d++) { segs.p0[s * 3 + d] = Q.p0[k * 3 + d]; segs.p1[s * 3 + d] = Q.p1[k * 3 + d]; }
     segs.r0[s] = Q.r0[k]; segs.r1[s] = Q.r1[k];
-    const dry = !isR && P.st[k] !== PL.LIVE;
-    segs.E[s] = W.E * 1e9 * (dry ? 1.25 : 1); segs.G[s] = segs.E[s] / 15; segs.rho[s] = W.sg * 1000 * (dry ? 1.1 : 2);
-    const rm = (Q.r0[k] + Q.r1[k]) / 2, thin = dry ? 0.8 : 1 + 4 * Math.min(1, Math.max(0, (0.025 - rm) / 0.02));
-    segs.MOR[s] = W.MOR * 1e6 * thin * Math.exp(SPREAD * gauss()); segs.tau[s] = 0.15 * segs.MOR[s]; segs.brittle[s] = dry ? 1 : 0;
+    setWood(segs, s, woodProps(W, !isR && P.st[k] !== PL.LIVE, (Q.r0[k] + Q.r1[k]) / 2, rnd));
   }
   return segs;
 }
 
-export function plantFrame(P, { roots = null, maxEl = 0.25, foliage = true, seed = 1 } = {}) {
-  const segs = plantSegments(P, roots, seed), { F, nodesOf } = FR.fromSegments(segs, { maxEl });
-  for (let d = 0; d < 6; d++) F.sup[d] = Infinity; // welded into the soil at the collar
+// the rules applied once the frame is built: forks (weak crotches, collars), soil under the ground surface (ground(x, z):
+// its height; plant-local flat ground by default), and growing to carry itself. Returns how many elements were thickened.
+export function finishFrame(F, extra, { seed = 1, ground = () => 0 } = {}) {
   const kids = new Array(F.n).fill(0), big = new Float64Array(F.n); // forks: a node with more than one element leaving it
   for (let i = 0; i < F.n; i++) { const p = F.par[i]; if (p >= 0) { kids[p]++; big[p] = Math.max(big[p], F.r[i]); } }
   const rnd = mulberry32((seed ^ 0x6a09e667) >>> 0 || 1);
@@ -59,11 +65,18 @@ export function plantFrame(P, { roots = null, maxEl = 0.25, foliage = true, seed
       if (F.r[i] > 0.7 * big[p]) { F.crotch[i] = 1; const f = 0.5 + 0.4 * rnd(); F.MOR[i] *= f; F.tau[i] *= f; } // near-equal partners: included bark
       else { F.MOR[i] *= 1.3; F.tau[i] *= 1.3; F.collar[i] = 1; } // a branch collar
     }
-    const ym = (F.X[p * 3 + 1] + F.X[i * 3 + 1]) / 2; if (ym < -F.r[i]) F.fnd[i] = SOIL_K * 2 * F.r[i];
+    const xm = (F.X[p * 3] + F.X[i * 3]) / 2, ym = (F.X[p * 3 + 1] + F.X[i * 3 + 1]) / 2, zm = (F.X[p * 3 + 2] + F.X[i * 3 + 2]) / 2;
+    if (ym - F.r[i] <= ground(xm, zm) + 0.01) F.fnd[i] = SOIL_K * 2 * F.r[i]; // resting on or in the soil
   }
+  return carryItself(F, extra);
+}
+
+export function plantFrame(P, { roots = null, maxEl = 0.25, foliage = true, seed = 1 } = {}) {
+  const segs = plantSegments(P, roots, seed), { F, nodesOf } = FR.fromSegments(segs, { maxEl });
+  for (let d = 0; d < 6; d++) F.sup[d] = Infinity; // welded into the soil at the collar
   const extra = new Float64Array(F.n);
   if (foliage) for (const lf of P.leaves) { const N = nodesOf[lf.node]; let k = 0; for (let j = 1; j < N.us.length; j++) if (Math.abs(N.us[j] - lf.u) < Math.abs(N.us[k] - lf.u)) k = j; extra[N.ids[k]] += 0.1 * lf.size * lf.size; }
-  const thickened = carryItself(F, extra);
+  const thickened = finishFrame(F, extra, { seed, ground: (x, z) => 0 });
   return { F, nodesOf, segs, extra, nPlant: P.n, thickened };
 }
 
