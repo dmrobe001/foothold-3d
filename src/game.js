@@ -2302,30 +2302,51 @@ function structSpec(o, kind) {
   const rnd = mulberry32(hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 91)), wood = Array.from({ length: n }, (_, i) => PF.woodProps(W, dry(i), (ws[i * 7 + 6] + r1[i]) / 2, rnd));
   return { n, par, ws, r1, wood: (i) => wood[i], extra, gone, clampRoots: kind !== 'log', ground: (x, z) => ground(x, z), seed: hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 3) };
 }
+// the structure builders: a small pool of workers. Jobs wait on this side and go out one per idle worker, nearest owner
+// first, so the plant in front of you is not stuck behind everything queued on the way in; a job whose owner has gone
+// quiet again is dropped. Finished builds are kept (the last 40 owners), so coming back to a plant costs nothing.
 function modeWorker() {
-  if (modal.worker !== null) return modal.worker;
-  try {
-    const src = typeof STRUCT_WORKER_SOURCE === 'string' ? STRUCT_WORKER_SOURCE : null; // the bundle's worker as text; in development, the module file
-    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))) : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
-    modal.ready = false; modal.queue = []; // (messages around the worker's start can be lost: jobs wait until it answers a ping)
-    modal.ping = setInterval(() => { if (modal.worker) modal.worker.postMessage({ ping: 1 }); else clearInterval(modal.ping); }, 100);
-    modal.worker.onmessage = (e) => {
-      if (e.data.ready) { if (modal.ready) return; modal.ready = true; clearInterval(modal.ping); for (const m of modal.queue) modal.worker.postMessage(m.msg, m.tr); modal.queue = []; return; }
-      const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id); if (o?.md && o.md.job === e.data.id) structReady(o, e.data.r);
-    };
-    modal.worker.onerror = () => { modal.worker = false; };
-  } catch (err) { modal.worker = false; }
-  return modal.worker;
+  if (modal.pool) return modal.pool.length ? modal.pool : null;
+  modal.pool = []; modal.wait = []; modal.cache = new Map();
+  const src = typeof STRUCT_WORKER_SOURCE === 'string' ? STRUCT_WORKER_SOURCE : null; // the bundle's worker as text; in development, the module file
+  const nW = Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 2) - 1));
+  for (let i = 0; i < nW; i++) {
+    try {
+      const w = src ? new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))) : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
+      const slot = { w, ready: false, busy: false }; modal.pool.push(slot);
+      slot.ping = setInterval(() => w.postMessage({ ping: 1 }), 100); // (messages around a worker's start can be lost: it is used once it answers a ping)
+      w.onmessage = (e) => {
+        if (e.data.ready) { if (!slot.ready) { slot.ready = true; clearInterval(slot.ping); dispatchBuilds(); } return; }
+        slot.busy = false; const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id);
+        if (o?.md && o.md.job === e.data.id) { structReady(o, e.data.r); modal.cache.delete(o); modal.cache.set(o, { R: e.data.r, key: buildKey(o) }); if (modal.cache.size > 40) modal.cache.delete(modal.cache.keys().next().value); }
+        dispatchBuilds();
+      };
+      w.onerror = () => { clearInterval(slot.ping); modal.pool = modal.pool.filter((x) => x !== slot); };
+    } catch (err) { /* no worker: built here */ }
+  }
+  return modal.pool.length ? modal.pool : null;
 }
-// an owner becomes live: its spec is sent to the worker, which builds the structure (frame, factorization, modes); until
-// it comes back the owner is drawn at rest and does not push back. Owners come live 3 m before the body reaches them.
+const buildKey = (o) => `${o.md?.kind}:${o.gone ? o.gone.reduce((a, b) => a + b, 0) : 0}`; // a build stays good until something breaks off
+function dispatchBuilds() {
+  for (const slot of modal.pool || []) {
+    if (!slot.ready || slot.busy) continue;
+    modal.wait = modal.wait.filter((j) => j.o.md && j.o.md.job === j.id); if (!modal.wait.length) return;
+    let bi = 0, bd = Infinity; modal.wait.forEach((j, i) => { const ws = j.o.md.ws, d = (ws[0] - player.x) ** 2 + (ws[2] - player.z) ** 2; if (d < bd) { bd = d; bi = i; } });
+    const j = modal.wait.splice(bi, 1)[0], tr = [...new Set(Object.values(j.job).filter((v) => v && v.buffer).map((v) => v.buffer))];
+    slot.busy = true; modal.jobs.set(j.id, j.o); slot.w.postMessage({ id: j.id, job: j.job }, tr);
+  }
+}
+// an owner becomes live: its spec goes to a builder (frame, factorization, modes); until it comes back the owner is drawn
+// at rest and does not push back. Owners come live 3 m before the body reaches them.
 function modalOn(o, kind) {
   if (o.md) return o.md;
-  const spec = structSpec(o, kind), job = ST.makeJob(spec, 12);
+  const spec = structSpec(o, kind);
   physOwnerOn(o, kind);
   o.md = { S: null, kind, X: null, near: 0, job: 0, ws: spec.ws }; modal.owners.add(o);
-  const w = modeWorker();
-  if (w) { const id = ++modal.id, tr = [...new Set(Object.values(job).filter((v) => v && v.buffer).map((v) => v.buffer))], msg = { id, job }; o.md.job = id; modal.jobs.set(id, o); if (modal.ready) w.postMessage(msg, tr); else modal.queue.push({ msg, tr }); }
+  const pool = modeWorker(), c = modal.cache?.get(o);
+  if (c && c.key === buildKey(o)) { structReady(o, c.R); return o.md; } // built before, nothing broken since
+  const job = ST.makeJob(spec, 12);
+  if (pool) { const id = ++modal.id; o.md.job = id; modal.wait.push({ o, id, job }); dispatchBuilds(); }
   else structReady(o, ST.runJob(job)); // (no worker: here, at once)
   return o.md;
 }
@@ -5519,7 +5540,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
 // are kept apart, since shadows update every other frame by default and an uneven pair of frames reads as judder.
 // Note: a 60 Hz display rounds frame intervals to 16.7 ms steps, so the CPU and GPU times say more than fps does.
 const perfOpt = { shadow: 2, roots: true, ground: true, pr: 'auto' };
-const perf = { n: 600, i: 0, count: 0, spikes: [], label: 'live', rows: new Float32Array(600 * 10), gpuQ: [], gpuPool: [], gpu: null };
+const perf = { n: 600, i: 0, count: 0, plants: new Float32Array(600), spikes: [], label: 'live', rows: new Float32Array(600 * 10), gpuQ: [], gpuPool: [], gpu: null };
 {
   const gl = renderer.getContext();
   const ext = gl.getExtension && gl.getExtension('EXT_disjoint_timer_query_webgl2');
@@ -5544,7 +5565,7 @@ function gpuEnd(shadow) {
 }
 function perfFrame(interval, move, nearT, setup, submit, shadow) {
   const r = perf.rows, k = perf.i * 10, info = renderer.info.render;
-  r[k] = interval; r[k + 1] = move; r[k + 2] = nearT; r[k + 3] = setup; r[k + 4] = submit; r[k + 5] = shadow ? 1 : 0;
+  perf.plants[perf.i] = modal.ms; r[k] = interval; r[k + 1] = move; r[k + 2] = nearT; r[k + 3] = setup; r[k + 4] = submit; r[k + 5] = shadow ? 1 : 0;
   r[k + 6] = info.calls; r[k + 7] = info.triangles; r[k + 8] = lastGpu; r[k + 9] = lastGpuShadow; lastGpu = NaN; // GPU results arrive late: col 9 says whether that frame drew shadows
   perf.i = (perf.i + 1) % perf.n; perf.count++;
   if (interval > 24 && perf.count > 30) { // a dropped frame: keep what the CPU was doing in it and the frame before
@@ -5559,7 +5580,8 @@ function perfStats(frames) { // over the last `frames` frames
   const q = (a, p) => { const b = a.filter((v) => !Number.isNaN(v)).sort((x, y) => x - y); return b.length ? b[Math.min(b.length - 1, Math.floor(p * b.length))] : NaN; };
   const sh = (c, want) => cols[c].filter((_, j) => cols[5][j] === want);
   const gS = cols[8].filter((_, j) => cols[9][j] === 1), gN = cols[8].filter((_, j) => cols[9][j] === 0);
-  return { m, med: q(cols[0], 0.5), p95: q(cols[0], 0.95), max: q(cols[0], 1), move: q(cols[1], 0.5), moveMax: q(cols[1], 1), near: q(cols[2], 0.5), nearMax: q(cols[2], 1), setup: q(cols[3], 0.5),
+  const pl = []; for (let j = 1; j <= m; j++) pl.push(perf.plants[(perf.i - j + perf.n) % perf.n]);
+  return { plants: q(pl, 0.5), plantsMax: q(pl, 1), m, med: q(cols[0], 0.5), p95: q(cols[0], 0.95), max: q(cols[0], 1), move: q(cols[1], 0.5), moveMax: q(cols[1], 1), near: q(cols[2], 0.5), nearMax: q(cols[2], 1), setup: q(cols[3], 0.5),
     submit: q(cols[4], 0.5), submitShadow: q(sh(4, 1), 0.5), submitPlain: q(sh(4, 0), 0.5), calls: q(cols[6], 0.5), tris: q(cols[7], 0.5),
     gpu: q(cols[8], 0.5), gpuShadow: q(gS, 0.5), gpuPlain: q(gN, 0.5) };
 }
@@ -5567,10 +5589,10 @@ const f1 = (v) => (Number.isNaN(v) ? '—' : v.toFixed(1));
 function perfSummary(frames) {
   const s = perfStats(frames);
   return `frame   median ${f1(s.med)} ms (${Math.round(1000 / s.med)} fps) · 95% ${f1(s.p95)} · worst ${f1(s.max)}
-cpu     body ${f1(s.move)} · near refresh ${f1(s.near)} (worst ${f1(s.nearMax)}) · set-up ${f1(s.setup)} · render submit ${f1(s.submit)} (shadow frames ${f1(s.submitShadow)}, others ${f1(s.submitPlain)})
+cpu     body ${f1(s.move)} (of it plants ${f1(s.plants)}, worst ${f1(s.plantsMax)}) · near refresh ${f1(s.near)} (worst ${f1(s.nearMax)}) · set-up ${f1(s.setup)} · render submit ${f1(s.submit)} (shadow frames ${f1(s.submitShadow)}, others ${f1(s.submitPlain)})
 gpu     ${perf.gpu ? `${f1(s.gpu)} ms (shadow frames ${f1(s.gpuShadow)}, others ${f1(s.gpuPlain)})` : 'no timer in this browser'}
 scene   ${Math.round(s.calls)} draw calls · ${(s.tris / 1e6).toFixed(2)} M triangles (shadow pass included)
-physics ${f1(phys.ms)} ms on the ${phys.worker ? 'worker thread' : 'main thread'} · ${phys.nodes} branch segments in ${phys.groups.size} groups · push-back ${Math.round(Math.hypot(...phys.force))} N`;
+plants  ${modal.owners.size} live · ${[...modal.owners].filter((o) => o.md?.S).length} built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
@@ -5702,7 +5724,7 @@ window.foothold = {
   probe: () => { const bx = player.x, bz = player.z, ci = Math.floor((bx + HALF) / 16), cj = Math.floor((bz + HALF) / 16); let cells = 0; for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) cells += (plantCells.get((ci + di) * 4096 + cj + dj) || []).length; return { plantsOn, bend: PHYS.bend, foliageOn, items: plantItemsNear(bx, bz, 2.5).length, cells, logs: logPick.length, modalT: modal.t }; },
   physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modeWorker, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
-  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.S).length, pending: modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.worker, nodes: [...modal.owners].reduce((a, o) => a + (o.md?.S?.F.n || 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind), hidden: [...modal.owners].filter((o) => o.md?.S).map((o) => { const D = o.ph.data; let h = 0, n = 0; for (let i = 3; i < D.length; i += 4) { n++; if (D[i] === 2) h++; } return o.md.kind + ' ' + h + '/' + n; }) }),
+  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.S).length, pending: (modal.wait?.length || 0) + modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.pool?.length, nodes: [...modal.owners].reduce((a, o) => a + (o.md?.S?.F.n || 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind), hidden: [...modal.owners].filter((o) => o.md?.S).map((o) => { const D = o.ph.data; let h = 0, n = 0; for (let i = 3; i < D.length; i += 4) { n++; if (D[i] === 2) h++; } return o.md.kind + ' ' + h + '/' + n; }) }),
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },
   debug: { branchSolids: () => [...new Set([...solids.values()].flat())].filter((o) => o.limb || o.branch), overTrack: (mode, side = -1, n = 120) => { // a way over, solved pose by pose, as joint positions in the barrier's frame [a along its normal from the near face, y up, s to the right] (for sim/)
       const B = body.barrier || ledgeAhead(player.x, player.z, -Math.sin(player.yaw), -Math.cos(player.yaw)); if (!B) return null; const sc = overScript('mantle', B), keys = overWorld(B, sc, side, bodyPose());

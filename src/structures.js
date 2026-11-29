@@ -46,6 +46,8 @@ export function fromResult(R, ws) {
     a2: new Float32Array(n * 3), qt: new Float32Array(n * 4), D: new Float32Array(n * 4), u: null, broken: [] };
   for (let s = 0; s < n; s++) { S.qt[s * 4 + 3] = 1; for (let d = 0; d < 3; d++) S.a2[s * 3 + d] = ws[s * 7 + d]; }
   S.leaf = new Float64Array(F.n); if (R.extra) S.leaf.set(R.extra);
+  S.bb = [Infinity, -Infinity, Infinity, -Infinity, Infinity, -Infinity]; // where its segments are at rest, for a quick "nowhere near" test
+  for (const s2 of R.keep) for (const e of [0, 3]) { const r = ws[s2 * 7 + 6]; S.bb[0] = Math.min(S.bb[0], ws[s2 * 7 + e] - r); S.bb[1] = Math.max(S.bb[1], ws[s2 * 7 + e] + r); S.bb[2] = Math.min(S.bb[2], ws[s2 * 7 + e + 1] - r); S.bb[3] = Math.max(S.bb[3], ws[s2 * 7 + e + 1] + r); S.bb[4] = Math.min(S.bb[4], ws[s2 * 7 + e + 2] - r); S.bb[5] = Math.max(S.bb[5], ws[s2 * 7 + e + 2] + r); }
   if (!R.rigid) {
     if (R.Md) { const N6 = F.n * 6; for (let j = 0; j < R.Md.p; j++) if (R.Md.w[j] > 1e-3) addVec(S, R.Md.phi.subarray(j * N6, (j + 1) * N6), R.Md.w[j], false); }
     S.u = new Float64Array(F.n * 6); pose(S);
@@ -190,6 +192,8 @@ export function findContacts(S, caps, Fcap, Cb = () => 0, pad = 0.05) {
   const out = []; if (S.rigid) return out;
   const seg = new Float64Array(7), nc = caps.length / 7, box = [Infinity, -Infinity, Infinity, -Infinity, Infinity, -Infinity];
   for (let c = 0; c < nc; c++) { const R = caps[c * 7 + 6] + pad; for (const e of [0, 3]) { box[0] = Math.min(box[0], caps[c * 7 + e] - R); box[1] = Math.max(box[1], caps[c * 7 + e] + R); box[2] = Math.min(box[2], caps[c * 7 + e + 1] - R); box[3] = Math.max(box[3], caps[c * 7 + e + 1] + R); box[4] = Math.min(box[4], caps[c * 7 + e + 2] - R); box[5] = Math.max(box[5], caps[c * 7 + e + 2] + R); } }
+  const g = 1.0; // (how far a bent segment can be from its rest box: a metre)
+  if (!S.force.size && S.bb && (box[1] < S.bb[0] - g || box[0] > S.bb[1] + g || box[3] < S.bb[2] - g || box[2] > S.bb[3] + g || box[5] < S.bb[4] - g || box[4] > S.bb[5] + g)) return out; // nowhere near
   for (const s of S.keep) {
     drawnSeg(S, s, seg); const r = seg[6];
     if (Math.max(seg[0], seg[3]) + r < box[0] || Math.min(seg[0], seg[3]) - r > box[1] || Math.max(seg[1], seg[4]) + r < box[2] || Math.min(seg[1], seg[4]) - r > box[3] || Math.max(seg[2], seg[5]) + r < box[4] || Math.min(seg[2], seg[5]) - r > box[5]) continue;
