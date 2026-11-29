@@ -431,3 +431,63 @@ for a 1,574-node fir in Node), the tree's own mesh being made (as before), and s
 - the planner choosing to push a branch up or down by its slant (the affordances of the design, section 5);
 - building structures in the worker too;
 - the gym stations re-run against v2.
+
+## Step 4, third part: from play (release, lag, the planner)
+
+**Release looked like a whack** (a twig let go snapped back in one frame). The static residual of step 2 follows the
+force instantly, so when the force drops to zero the touched twig, which is nearly all residual, jumps back in one
+frame and kicks the bush. Now each touched point gets an **attachment vector**:
+- what it is: its static shape under a unit push there, made M-orthogonal to the modes (and so K-orthogonal to them);
+- how attachments combine: they are re-diagonalised among themselves, their state carried over;
+- the effect: the twig has its own mass and stiffness, and all motion is inertial.
+
+Damping per vector is 0.04 + 0.45 × its foliage share of mass [rough].
+
+`tools/release-test.mjs` holds a 2 mm birch twig with 0.5 N, then lets go at once. It compares three models,
+undamped, all at 60 frames per second. The reference steps every degree of freedom implicitly, 80 substeps a frame.
+
+| frame after release | 0 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|---|
+| reference (cm) | 29.5 | 24.5 | 17.4 | 12.9 | 7.3 |
+| modes + attachment | 26.9 | 25.8 | 21.4 | 14.7 | 6.9 |
+| modes + static residual (before) | 30.4 | 12.0 | 11.6 | 10.9 | 9.9 |
+
+The phase drifts later in the swing: 30 % RMS over 0.5 s, undamped, for both models.
+
+**Lag.**
+- Building now runs entirely in workers (`src/structure-core.js`). There are up to two, with a few jobs in flight
+  each, and the nearest part goes first.
+- Owners come live 3 m ahead of the body.
+- Removing a solid now touches only the cells it was added to. It used to search every cell, which caused a 240 ms
+  spike when a crown's soft branches left the planner.
+- A point the body part could hardly move (under 5 mm at its full push) is rigid to it: no solve, no attachment.
+- Attachments within 0.25 m of each other are shared.
+- A frame time could be negative at start-up. It left plant activation dead for the first 4 s; fixed.
+
+**Parts.** A welded joint passes nothing on, so an owner is split at its welds into parts that are mechanically
+independent, each its own structure:
+- a fallen crown splits into the branch systems welded to its trunk;
+- a root system into its laterals.
+
+A part is built when the body comes within 3 m of it and stepped only while touched or moving.
+
+**The planner.** Plant matter is a solid for the planner only where its structure says it is stiff: where a leg's
+40 N moves it less than 6 cm (`SOFT_D`). Softer matter leaves the planner's solids and is walked through and bent.
+The same rule applies to stems the planner steers round (saplings, tall shrubs, seedlings).
+
+The compliance comes from the factor in one pass: every node's 6×6 block of K⁻¹, by selected inversion on the tree
+(`FR.diagInverse`). Given its parent, a node is Gaussian with precision D_i and mean −Lm_i x_p, so
+Z_ii = D_i⁻¹ + Lm_i Z_pp Lm_iᵀ. Against direct solves on a fir with roots in soil it agrees to 4e-16. All 411 nodes take
+0.9 ms.
+
+**Measured: a walk through the densest fallen crown near the start** (seed 1, (−4.1, 58.2), 261 branch solids; plant
+collisions on; headless, software GL):
+
+| | plants' share of frame CPU | plants, median per frame | body, median per frame |
+|---|---|---|---|
+| before this part | 26–28 % | 0.5–3.4 ms | 3.1–6.1 ms |
+| now | 8.6 % | 0.5–1.0 ms | 2.4–4.5 ms |
+
+What remains of body time is the planner's foothold and obstacle searches against the stiff branch solids:
+`movePlayer` 34 % of frame CPU, of it `supportAt` 15 % and `topOf` 11 %. In this crown 79 of the 261 branch solids
+are soft by the rule above; the rest are 2 cm and thicker, welded to the trunk, and are genuine obstacles.
