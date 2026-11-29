@@ -67,6 +67,7 @@
   #knob { position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%; background: rgba(236, 230, 216, 0.32); border: 1px solid rgba(236, 230, 216, 0.45); }
   #bBreak { position: fixed; right: calc(12px + env(safe-area-inset-right, 0px)); bottom: calc(110px + env(safe-area-inset-bottom, 0px)); }
   #hint { position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); padding: 7px 12px; font-size: 13px; color: var(--ink-2); pointer-events: none; transition: opacity 1.2s; white-space: nowrap; }
+  #patchNote { position: fixed; right: calc(10px + env(safe-area-inset-right, 0px)); bottom: calc(30px + env(safe-area-inset-bottom, 0px)); font-family: var(--mono); font-size: 10px; color: rgba(236, 230, 216, 0.6); pointer-events: none; padding: 0 4px; white-space: nowrap; }
   #fps { position: fixed; right: calc(10px + env(safe-area-inset-right, 0px)); bottom: calc(8px + env(safe-area-inset-bottom, 0px)); font-family: var(--mono); font-size: 10px; color: rgba(236, 230, 216, 0.6); pointer-events: auto; cursor: pointer; padding: 6px 4px; }
   #perfLive { font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; margin: 8px 0; }
   #perfOut { width: 100%; min-height: 140px; font-family: var(--mono); font-size: 10px; background: rgba(0,0,0,0.25); color: inherit; border: 1px solid var(--line); border-radius: 6px; }
@@ -156,6 +157,7 @@
 <button class="btn" id="bBreak" hidden>Push</button>
 <div id="hint" class="chip">Drag to look · WASD to walk · Shift to run · Q to step carefully</div>
 <div id="fps" role="button" aria-label="Performance" title="Performance (P)"></div>
+<div id="patchNote" aria-live="polite" hidden></div>
 
 <section class="panel" id="pPerf" hidden>
   <button class="btn close" id="perfClose">Close</button>
@@ -9585,6 +9587,9 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   frameNo++; frames++; fpsT += dt;
   if (fpsT > 0.5) {
     $('fps').textContent = `${Math.round(frames / fpsT)} fps`; frames = 0; fpsT = 0;
+    { // a line above the counter while patches are being made or installed (see "patch scheduling")
+      const n = $('patchNote'), q = gen.queue.length + (gen.busy ? 1 : 0), msg = gen.busy ? `making land ahead · ${q} to go` : installQueue.length ? `placing land ahead · ${installQueue.length} to go` : q ? `land ahead queued · ${q}` : '';
+      n.hidden = !msg; if (msg) n.textContent = msg; }
     const f = fieldAt(player.x, player.z);
     if (W.gym) $('hudHere').textContent = gymStatus(); else $('hudHere').textContent = `elev ${ground(player.x, player.z).toFixed(0)} m · slope ${Math.round(Math.atan(f.sl) * 57.3)}° · sky ${Math.round(f.L * 100)}% · wet ${f.wet.toFixed(2)}`;
     if (!$('pMap').hidden) drawMapTop();

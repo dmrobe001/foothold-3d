@@ -5784,6 +5784,9 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   frameNo++; frames++; fpsT += dt;
   if (fpsT > 0.5) {
     $('fps').textContent = `${Math.round(frames / fpsT)} fps`; frames = 0; fpsT = 0;
+    { // a line above the counter while patches are being made or installed (see "patch scheduling")
+      const n = $('patchNote'), q = gen.queue.length + (gen.busy ? 1 : 0), msg = gen.busy ? `making land ahead · ${q} to go` : installQueue.length ? `placing land ahead · ${installQueue.length} to go` : q ? `land ahead queued · ${q}` : '';
+      n.hidden = !msg; if (msg) n.textContent = msg; }
     const f = fieldAt(player.x, player.z);
     if (W.gym) $('hudHere').textContent = gymStatus(); else $('hudHere').textContent = `elev ${ground(player.x, player.z).toFixed(0)} m · slope ${Math.round(Math.atan(f.sl) * 57.3)}° · sky ${Math.round(f.L * 100)}% · wet ${f.wet.toFixed(2)}`;
     if (!$('pMap').hidden) drawMapTop();
