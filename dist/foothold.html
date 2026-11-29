@@ -5947,7 +5947,7 @@ function modeWorker() {
 }
 const buildKey = (o) => `${o.md?.kind}:${o.gone ? o.gone.reduce((a, b) => a + b, 0) : 0}`; // a build stays good until something breaks off
 function dispatchBuilds() {
-  for (const slot of modal.pool || []) while (slot.ready && slot.busy < 2) { // (two in flight each: a worker never waits a round trip for its next job)
+  for (const slot of modal.pool || []) while (slot.ready && slot.busy < 4) { // (a few in flight each: a worker never waits a round trip for its next job)
     modal.wait = modal.wait.filter((j) => j.o.md && j.o.md.job === j.id); if (!modal.wait.length) return;
     let bi = 0, bd = Infinity; modal.wait.forEach((j, i) => { const ws = j.o.md.ws, d = (ws[0] - player.x) ** 2 + (ws[2] - player.z) ** 2; if (d < bd) { bd = d; bi = i; } });
     const j = modal.wait.splice(bi, 1)[0], tr = [...new Set(Object.values(j.job).filter((v) => v && v.buffer).map((v) => v.buffer))];
