@@ -5860,11 +5860,12 @@ function modeWorker() {
   if (modal.worker !== null) return modal.worker;
   try {
     const src = typeof FR_SOURCE === 'string' ? FR_SOURCE : null; // the bundle's frame module as text; in development, the module file
-    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src + '\nonmessage = (e) => { const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };\npostMessage({ ready: 1 });'], { type: 'text/javascript' })))
+    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src + '\nonmessage = (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };'], { type: 'text/javascript' })))
       : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
-    modal.ready = false; modal.queue = []; // (a message sent before the worker's script has run can be lost: jobs wait for its hello)
+    modal.ready = false; modal.queue = []; // (messages around the worker's start can be lost: jobs wait until it answers a ping)
+    modal.ping = setInterval(() => { if (modal.worker) modal.worker.postMessage({ ping: 1 }); else clearInterval(modal.ping); }, 100);
     modal.worker.onmessage = (e) => {
-      if (e.data.ready) { modal.ready = true; for (const m of modal.queue) modal.worker.postMessage(m); modal.queue = []; return; }
+      if (e.data.ready) { if (modal.ready) return; modal.ready = true; clearInterval(modal.ping); for (const m of modal.queue) modal.worker.postMessage(m); modal.queue = []; return; }
       const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id); if (o?.md && o.md.job === e.data.id) ST.attachModes(o.md.S, e.data.r);
     };
     modal.worker.onerror = () => { modal.worker = false; };
