@@ -5932,11 +5932,11 @@ function modeWorker() {
   for (let i = 0; i < nW; i++) {
     try {
       const w = src ? new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))) : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
-      const slot = { w, ready: false, busy: false }; modal.pool.push(slot);
+      const slot = { w, ready: false, busy: 0 }; modal.pool.push(slot);
       slot.ping = setInterval(() => w.postMessage({ ping: 1 }), 100); // (messages around a worker's start can be lost: it is used once it answers a ping)
       w.onmessage = (e) => {
         if (e.data.ready) { if (!slot.ready) { slot.ready = true; clearInterval(slot.ping); dispatchBuilds(); } return; }
-        slot.busy = false; const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id);
+        slot.busy--; const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id);
         if (o?.md && o.md.job === e.data.id) { structReady(o, e.data.r); modal.cache.delete(o); modal.cache.set(o, { R: e.data.r, key: buildKey(o) }); if (modal.cache.size > 40) modal.cache.delete(modal.cache.keys().next().value); }
         dispatchBuilds();
       };
@@ -5947,12 +5947,11 @@ function modeWorker() {
 }
 const buildKey = (o) => `${o.md?.kind}:${o.gone ? o.gone.reduce((a, b) => a + b, 0) : 0}`; // a build stays good until something breaks off
 function dispatchBuilds() {
-  for (const slot of modal.pool || []) {
-    if (!slot.ready || slot.busy) continue;
+  for (const slot of modal.pool || []) while (slot.ready && slot.busy < 2) { // (two in flight each: a worker never waits a round trip for its next job)
     modal.wait = modal.wait.filter((j) => j.o.md && j.o.md.job === j.id); if (!modal.wait.length) return;
     let bi = 0, bd = Infinity; modal.wait.forEach((j, i) => { const ws = j.o.md.ws, d = (ws[0] - player.x) ** 2 + (ws[2] - player.z) ** 2; if (d < bd) { bd = d; bi = i; } });
     const j = modal.wait.splice(bi, 1)[0], tr = [...new Set(Object.values(j.job).filter((v) => v && v.buffer).map((v) => v.buffer))];
-    slot.busy = true; modal.jobs.set(j.id, j.o); slot.w.postMessage({ id: j.id, job: j.job }, tr);
+    slot.busy++; modal.jobs.set(j.id, j.o); slot.w.postMessage({ id: j.id, job: j.job }, tr);
   }
 }
 // an owner becomes live: its spec goes to a builder (frame, factorization, modes); until it comes back the owner is drawn
