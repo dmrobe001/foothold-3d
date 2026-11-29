@@ -2237,7 +2237,7 @@ function clipScan(depth = 0.01) {
   for (const G of phys.groups.values()) { let s = simulated.get(G.owner); if (!s) simulated.set(G.owner, (s = new Set())); for (const i of G.nodes) s.add(i); }
   const close = (ws, k) => Math.min((ws[k] - bx) ** 2 + (ws[k + 2] - bz) ** 2, (ws[k + 3] - bx) ** 2 + (ws[k + 5] - bz) ** 2) < 9 || ((ws[k] + ws[k + 3]) / 2 - bx) ** 2 + ((ws[k + 2] + ws[k + 5]) / 2 - bz) ** 2 < 9;
   const seg = (o, ws, P, i) => { // current segment: rest plus the solver's displacement where simulated
-    if (o.md?.X && o.ph) { const k = i * 7, X = o.md.X, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], o.md.S.map[i] >= 0]; } // modal: where it is drawn
+    if (o.md?.X && o.ph) { const k = i * 7, X = o.md.X, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], !!partOf(o, i)]; } // modal: where it is drawn
     const k = i * 7, D = o.ph?.data, sim = simulated.get(o)?.has(i), p = P.par[i];
     const e = D ? [D[i * 4], D[i * 4 + 1], D[i * 4 + 2]] : [0, 0, 0], b = D && p >= 0 ? [D[p * 4], D[p * 4 + 1], D[p * 4 + 2]] : [0, 0, 0]; // simulated, or carried by a simulated parent
     return [[ws[k] + b[0], ws[k + 1] + b[1], ws[k + 2] + b[2]], [ws[k + 3] + e[0], ws[k + 4] + e[1], ws[k + 5] + e[2]], sim];
@@ -2302,12 +2302,25 @@ function structSpec(o, kind) {
   const rnd = mulberry32(hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 91)), wood = Array.from({ length: n }, (_, i) => PF.woodProps(W, dry(i), (ws[i * 7 + 6] + r1[i]) / 2, rnd));
   return { n, par, ws, r1, wood: (i) => wood[i], extra, gone, clampRoots: kind !== 'log', ground: (x, z) => ground(x, z), seed: hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 3) };
 }
-// the structure builders: a small pool of workers. Jobs wait on this side and go out one per idle worker, nearest owner
-// first, so the plant in front of you is not stuck behind everything queued on the way in; a job whose owner has gone
-// quiet again is dropped. Finished builds are kept (the last 40 owners), so coming back to a plant costs nothing.
+// An owner's structure is built and stepped in parts. A welded joint passes nothing on, so whatever is on either side
+// of one is mechanically independent: a fallen crown is dozens of branch systems welded to a trunk that does not move,
+// a root system its laterals welded at the collar. Each part is its own structure, built when the body comes within 3 m
+// of it and stepped only while touched or still moving. (A standing plant welded only at its base is one part.)
+function partsOf(o, spec) {
+  const n = spec.n, comp = new Int32Array(n).fill(-1), groups = new Map();
+  for (let s = 0; s < n; s++) { if (spec.gone[s]) continue; const p = spec.par[s]; comp[s] = p < 0 || p >= n || spec.gone[p] ? s : comp[p]; if (comp[s] < 0) comp[s] = s; let g = groups.get(comp[s]); if (!g) groups.set(comp[s], (g = [])); g.push(s); }
+  return [...groups.values()].map((segs) => {
+    const bb = [Infinity, -Infinity, Infinity, -Infinity, Infinity, -Infinity], ws = spec.ws;
+    for (const s2 of segs) for (const e of [0, 3]) { const r = ws[s2 * 7 + 6]; bb[0] = Math.min(bb[0], ws[s2 * 7 + e] - r); bb[1] = Math.max(bb[1], ws[s2 * 7 + e] + r); bb[2] = Math.min(bb[2], ws[s2 * 7 + e + 1] - r); bb[3] = Math.max(bb[3], ws[s2 * 7 + e + 1] + r); bb[4] = Math.min(bb[4], ws[s2 * 7 + e + 2] - r); bb[5] = Math.max(bb[5], ws[s2 * 7 + e + 2] + r); }
+    return { o, segs: Int32Array.from(segs), bb, S: null, R: null, job: 0 };
+  });
+}
+// the builders: a small pool of workers. Jobs wait on this side and go out a few per worker, nearest part first, so the
+// branch in front of you is not stuck behind everything queued on the way in; a job whose part is no longer wanted is
+// dropped. Finished parts keep their build (the last 200), so coming back costs nothing.
 function modeWorker() {
   if (modal.pool) return modal.pool.length ? modal.pool : null;
-  modal.pool = []; modal.wait = []; modal.cache = new Map();
+  modal.pool = []; modal.wait = []; modal.built = [];
   const src = typeof STRUCT_WORKER_SOURCE === 'string' ? STRUCT_WORKER_SOURCE : null; // the bundle's worker as text; in development, the module file
   const nW = Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 2) - 1));
   for (let i = 0; i < nW; i++) {
@@ -2317,8 +2330,8 @@ function modeWorker() {
       slot.ping = setInterval(() => w.postMessage({ ping: 1 }), 100); // (messages around a worker's start can be lost: it is used once it answers a ping)
       w.onmessage = (e) => {
         if (e.data.ready) { if (!slot.ready) { slot.ready = true; clearInterval(slot.ping); dispatchBuilds(); } return; }
-        slot.busy--; const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id);
-        if (o?.md && o.md.job === e.data.id) { structReady(o, e.data.r); modal.cache.delete(o); modal.cache.set(o, { R: e.data.r, key: buildKey(o) }); if (modal.cache.size > 40) modal.cache.delete(modal.cache.keys().next().value); }
+        slot.busy--; const pt = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id);
+        if (pt && pt.job === e.data.id) { pt.job = 0; pt.R = e.data.r; modal.built.push(pt); if (modal.built.length > 200) { const old = modal.built.shift(); if (old !== pt && !old.S) old.R = null; } partReady(pt); }
         dispatchBuilds();
       };
       w.onerror = () => { clearInterval(slot.ping); modal.pool = modal.pool.filter((x) => x !== slot); };
@@ -2326,56 +2339,68 @@ function modeWorker() {
   }
   return modal.pool.length ? modal.pool : null;
 }
-const buildKey = (o) => `${o.md?.kind}:${o.gone ? o.gone.reduce((a, b) => a + b, 0) : 0}`; // a build stays good until something breaks off
+const buildKey = (o) => `${o.gone ? o.gone.reduce((a, b) => a + b, 0) : 0}`; // a build stays good until something breaks off
 function dispatchBuilds() {
   for (const slot of modal.pool || []) while (slot.ready && slot.busy < 4) { // (a few in flight each: a worker never waits a round trip for its next job)
-    modal.wait = modal.wait.filter((j) => j.o.md && j.o.md.job === j.id); if (!modal.wait.length) return;
-    let bi = 0, bd = Infinity; modal.wait.forEach((j, i) => { const ws = j.o.md.ws, d = (ws[0] - player.x) ** 2 + (ws[2] - player.z) ** 2; if (d < bd) { bd = d; bi = i; } });
+    modal.wait = modal.wait.filter((j) => j.pt.o.md && j.pt.job === j.id); if (!modal.wait.length) return;
+    let bi = 0, bd = Infinity; modal.wait.forEach((j, i) => { const b2 = j.pt.bb, d = ((b2[0] + b2[1]) / 2 - player.x) ** 2 + ((b2[4] + b2[5]) / 2 - player.z) ** 2; if (d < bd) { bd = d; bi = i; } });
     const j = modal.wait.splice(bi, 1)[0], tr = [...new Set(Object.values(j.job).filter((v) => v && v.buffer).map((v) => v.buffer))];
-    slot.busy++; modal.jobs.set(j.id, j.o); slot.w.postMessage({ id: j.id, job: j.job }, tr);
+    slot.busy++; modal.jobs.set(j.id, j.pt); slot.w.postMessage({ id: j.id, job: j.job }, tr);
   }
 }
-// an owner becomes live: its spec goes to a builder (frame, factorization, modes); until it comes back the owner is drawn
-// at rest and does not push back. Owners come live 3 m before the body reaches them.
+// an owner becomes live: drawn through its own turn texture, its parts listed. Parts are built as the body nears them.
 function modalOn(o, kind) {
   if (o.md) return o.md;
   const spec = structSpec(o, kind);
   physOwnerOn(o, kind);
-  o.md = { S: null, kind, X: null, near: 0, job: 0, ws: spec.ws }; modal.owners.add(o);
-  const pool = modeWorker(), c = modal.cache?.get(o);
-  if (c && c.key === buildKey(o)) { structReady(o, c.R); return o.md; } // built before, nothing broken since
-  const job = ST.makeJob(spec, 12);
-  if (pool) { const id = ++modal.id; o.md.job = id; modal.wait.push({ o, id, job }); dispatchBuilds(); }
-  else structReady(o, ST.runJob(job)); // (no worker: here, at once)
+  if (!o._parts || o._parts.key !== buildKey(o) || o._parts.kind !== kind) o._parts = { key: buildKey(o), kind, list: partsOf(o, spec) };
+  const n = spec.n, X = { a2: new Float32Array(n * 3), q: new Float32Array(n * 4), D: new Float32Array(n * 4) };
+  for (let s2 = 0; s2 < n; s2++) { X.q[s2 * 4 + 3] = 1; for (let d = 0; d < 3; d++) X.a2[s2 * 3 + d] = spec.ws[s2 * 7 + d]; if (spec.gone[s2]) X.D[s2 * 4 + 3] = 2; }
+  o.md = { kind, spec, ws: spec.ws, X, parts: o._parts.list, near: 0 }; o.ph.xf = { a2: X.a2, q: X.q }; modal.owners.add(o); // (xf: where its segments are, for a piece that breaks off)
+  o.ph.data.set(X.D.subarray(0, Math.min(X.D.length, o.ph.data.length))); modalUpload(o);
   return o.md;
+}
+function wantPart(pt, box) { // build (or bring back) a part the body is near
+  if (pt.S || pt.job) return; const b2 = pt.bb, g = 0.5;
+  if (box[1] < b2[0] - g || box[0] > b2[1] + g || box[3] < b2[2] - g || box[2] > b2[3] + g || box[5] < b2[4] - g || box[4] > b2[5] + g) return;
+  if (pt.R) { partReady(pt); return; }
+  const md = pt.o.md, keep = new Uint8Array(md.spec.n); for (const s2 of pt.segs) keep[s2] = 1;
+  const job = ST.makeJob({ ...md.spec, gone: Uint8Array.from(keep, (k) => (k ? 0 : 1)) }, 12), pool = modeWorker();
+  if (pool) { const id = ++modal.id; pt.job = id; modal.wait.push({ pt, id, job }); dispatchBuilds(); }
+  else { pt.R = ST.runJob(job); partReady(pt); } // (no worker: here, at once)
 }
 // plant matter is a solid for the movement planner only where its structure says it is stiff: where a leg's push
 // (PART_F, 40 N) moves it less than SOFT_D. What is softer leaves the planner's solids (it is walked through, and bends);
-// what is stiffer stays something to step on, over or round. Until a plant is built, all its solids stand (as before).
+// what is stiffer stays something to step on, over or round. Until a part is built, its solids stand (as before).
 const SOFT_D = 0.06;
 function plannerSolids(o, R) {
   if (!R.cLat) return;
   if (o.md?.kind === 'tree' || o.md?.kind === 'plant') { // a stem to walk round (a sapling, a tall shrub, a seedling) is one only if stiff at body height
     const ws = o.md.ws, y0 = Math.min(ws[1], ws[4]); let best = -1, br = 0;
     for (let i = 0; i < R.n; i++) { if (!(R.map[i] >= 0)) continue; const ym = (ws[i * 7 + 1] + ws[i * 7 + 4]) / 2 - y0; if (ym >= 0.5 && ym <= 1.2 && ws[i * 7 + 6] > br) { br = ws[i * 7 + 6]; best = i; } }
-    const soft = best >= 0 && R.cLat[best] * PART_F[1] > SOFT_D;
-    if (o.md.kind === 'plant') o._soft = soft;
-    else if (o.t && o.t.d < 8) for (const a of saplingAll.values()) for (const sp of a) if (sp.tx === o.t.x && sp.tz === o.t.z) sp.soft = soft;
+    if (best >= 0) { const soft = R.cLat[best] * PART_F[1] > SOFT_D;
+      if (o.md.kind === 'plant') o._soft = soft;
+      else if (o.t && o.t.d < 8) for (const a of saplingAll.values()) for (const sp of a) if (sp.tx === o.t.x && sp.tz === o.t.z) sp.soft = soft; }
   }
   const list = o.md?.kind === 'tree' ? o.solids : o.md?.kind === 'log' ? o.m?.solids : null; if (!list) return;
   for (const so of list) {
-    if (so.node === undefined) continue; const c = R.cLat[so.node], soft = c * PART_F[1] > SOFT_D;
+    if (so.node === undefined) continue; const c = R.cLat[so.node]; if (!(c >= 0)) continue; // (not in this part)
+    const soft = c * PART_F[1] > SOFT_D;
     if (soft && !so._soft) { removeSolid(so); so._soft = true; }
     else if (!soft && so._soft) { so._soft = false; addSolid(so, so.reach ?? Math.hypot(so.x1 - so.x0, so.z1 - so.z0) / 2 + so.r); }
   }
 }
-function structReady(o, R) {
-  if (!o.md || !o.ph) return; const S = ST.fromResult(R, o.md.ws); plannerSolids(o, R);
-  o.md.S = S; o.md.X = { a2: S.a2, q: S.qt, D: S.D }; o.ph.xf = { a2: S.a2, q: S.qt }; // (xf: where its segments are, for a piece that breaks off)
-  o.ph.data.set(S.D.subarray(0, Math.min(S.D.length, o.ph.data.length))); modalUpload(o);
+function partReady(pt) {
+  const o = pt.o; if (!o.md || !o.ph) return;
+  pt.S = ST.fromResult(pt.R, o.md.ws); plannerSolids(o, pt.R); partCopy(pt); modalUpload(o);
 }
-function modalOff(o) { modal.owners.delete(o); o.md = null; if (o.ph) physOwnerOff(o); }
-function modalLost(o) { modal.owners.delete(o); o.md = null; }
+function partCopy(pt) { // a part's pose into its owner's (each part writes only its own segments)
+  const X = pt.o.md.X, S = pt.S, D = pt.o.ph.data;
+  for (const s2 of S.keep) { for (let d = 0; d < 3; d++) X.a2[s2 * 3 + d] = S.a2[s2 * 3 + d]; for (let d = 0; d < 4; d++) { X.q[s2 * 4 + d] = S.qt[s2 * 4 + d]; X.D[s2 * 4 + d] = S.D[s2 * 4 + d]; if (s2 * 4 + d < D.length) D[s2 * 4 + d] = S.D[s2 * 4 + d]; } }
+}
+const partOf = (o, seg) => o.md?.parts.find((pt) => pt.S && pt.S.map[seg] >= 0);
+function modalOff(o) { for (const pt of o.md?.parts || []) { pt.S = null; pt.job = 0; } modal.owners.delete(o); o.md = null; if (o.ph) physOwnerOff(o); }
+function modalLost(o) { for (const pt of o.md?.parts || []) { pt.S = null; pt.job = 0; } modal.owners.delete(o); o.md = null; }
 function modalUpload(o) { // the per-segment turn texture (layout as in rodPatch: base, flag; carried base; turn)
   const ph = o.ph, X = o.md.X, G = ph.gdata, ws = ownerWs(o), P = ownerP(o), n = Math.min(P.n, ws.length / 7);
   for (let i = 0; i < ph.n; i++) { const g = (Math.floor(i / ph.W) * ph.W * 3 + (i % ph.W) * 3) * 4;
@@ -2385,7 +2410,7 @@ function modalUpload(o) { // the per-segment turn texture (layout as in rodPatch
     G[g + 8] = X.q[i * 4]; G[g + 9] = X.q[i * 4 + 1]; G[g + 10] = X.q[i * 4 + 2]; G[g + 11] = X.q[i * 4 + 3]; }
   ph.tex.needsUpdate = true;
 }
-function modalActivate(dt) { // every plant with a segment within reach of the body (or of a falling piece) becomes modal; quiet ones far off stop
+function modalActivate(dt) { // every plant with a segment within reach of the body (or of a falling piece) becomes live; its parts near the body are built; quiet ones far off stop
   if ((modal.t += Math.max(0, dt)) < 0.2) return; modal.t = 0;
   const C = bodyCapsules(), box = capBox(C, 3.0), bx = player.x, bz = player.z, now = performance.now();
   const near = (ws) => { for (let k = 0; k < ws.length; k += 7) { const r = ws[k + 6]; if (Math.max(ws[k], ws[k + 3]) + r >= box[0] && Math.min(ws[k], ws[k + 3]) - r <= box[1] && Math.max(ws[k + 1], ws[k + 4]) + r >= box[2] && Math.min(ws[k + 1], ws[k + 4]) - r <= box[3] && Math.max(ws[k + 2], ws[k + 5]) + r >= box[4] && Math.min(ws[k + 2], ws[k + 5]) - r <= box[5]) return true; } return false; };
@@ -2399,7 +2424,8 @@ function modalActivate(dt) { // every plant with a segment within reach of the b
   for (const it of plantItemsNear(bx, bz, 2.5)) want(it, 'plant', plantProxy(it).ws);
   if (PHYS.roots) for (const r of rootPick) { const M = r.m; if (!M || (r.x - bx) ** 2 + (r.z - bz) ** 2 > (M.P.rp * 2.5 + 4) ** 2) continue; want(r, 'root', M.ws); }
   if (pushState.on && pushState.rod) modalOn(pushState.rod.owner, pushState.rod.kind).near = now; // held by the hands: kept live (it was switched off again in the same pass before)
-  for (const o of [...modal.owners]) { if (now - o.md.near < 3000 || o.md.S?.awake || !o.md.S || o.gone) continue; modalOff(o); }
+  for (const o of modal.owners) for (const pt of o.md.parts) wantPart(pt, box);
+  for (const o of [...modal.owners]) { if (now - o.md.near < 3000 || o.md.parts.some((pt) => pt.S?.awake || pt.job) || o.gone) continue; modalOff(o); }
 }
 // how hard each body part pushes a plant aside before it is the body that gives (N), and its own give (m/N): the legs
 // hardly push at all (you step on, over or round what stops them), the arms and trunk more [rough]
@@ -2409,23 +2435,28 @@ function modalStep(dt, caps) {
   const on = plantsOn && PHYS.bend; let awake = 0, hits = 0;
   for (const o of [...modal.owners]) {
     if (!o.md || !o.ph) { modalLost(o); continue; }
-    const md = o.md, S = md.S, loads = []; if (!S) continue;
-    if (pushState.on && pushState.rod && pushState.rod.owner === o) loads.push({ seg: pushState.rod.node, t: 1, F: pushState.F });
-    const cs = on ? ST.findContacts(S, caps, (c) => PART_F[c] ?? 120, (c) => PART_C[c] ?? 1 / 2600) : [];
-    if (!cs.length && !loads.length && !S.awake) continue;
-    const res = ST.step(S, dt, cs, loads); awake++;
-    for (const r of res) {
-      const c = r.c, ci = c.cap, f = r.f; if (c.depth <= 0) continue; hits++;
-      CF[ci * 3] -= c.n[0] * f; CF[ci * 3 + 1] -= c.n[1] * f; CF[ci * 3 + 2] -= c.n[2] * f;
-      if (f >= CP[ci * 7 + 6]) CP.set([c.at[0] + c.n[0] * c.R, c.at[1] + c.n[1] * c.R, c.at[2] + c.n[2] * c.R, -c.n[0], -c.n[1], -c.n[2], f], ci * 7);
-      if (r.left > 1e-5) { CD[ci * 4] -= c.n[0] * r.left; CD[ci * 4 + 1] -= c.n[1] * r.left; CD[ci * 4 + 2] -= c.n[2] * r.left; CD[ci * 4 + 3] = Math.hypot(CD[ci * 4], CD[ci * 4 + 1], CD[ci * 4 + 2]); }
+    const md = o.md; let changed = false, broke = null;
+    for (const pt of md.parts) {
+      const S = pt.S; if (!S) continue; const loads = [];
+      if (pushState.on && pushState.rod && pushState.rod.owner === o && S.map[pushState.rod.node] >= 0) loads.push({ seg: pushState.rod.node, t: 1, F: pushState.F });
+      const cs = on ? ST.findContacts(S, caps, (c) => PART_F[c] ?? 120, (c) => PART_C[c] ?? 1 / 2600) : [];
+      if (!cs.length && !loads.length && !S.awake) continue;
+      const res = ST.step(S, dt, cs, loads); awake++; changed = true;
+      for (const r of res) {
+        const c = r.c, ci = c.cap, f = r.f; if (c.depth <= 0) continue; hits++;
+        CF[ci * 3] -= c.n[0] * f; CF[ci * 3 + 1] -= c.n[1] * f; CF[ci * 3 + 2] -= c.n[2] * f;
+        if (f >= CP[ci * 7 + 6]) CP.set([c.at[0] + c.n[0] * c.R, c.at[1] + c.n[1] * c.R, c.at[2] + c.n[2] * c.R, -c.n[0], -c.n[1], -c.n[2], f], ci * 7);
+        if (r.left > 1e-5) { CD[ci * 4] -= c.n[0] * r.left; CD[ci * 4 + 1] -= c.n[1] * r.left; CD[ci * 4 + 2] -= c.n[2] * r.left; CD[ci * 4 + 3] = Math.hypot(CD[ci * 4], CD[ci * 4 + 1], CD[ci * 4 + 2]); }
+      }
+      partCopy(pt);
+      if (PHYS.breaks && S.broken.length) { broke = S.broken[0]; break; }
     }
-    if (PHYS.breaks && S.broken.length) { // what broke comes away; the rest is built again (with new modes)
-      const b = S.broken[0]; modalLost(o);
-      if (md.kind === 'tree') breakBranch(o, b.seg); else if (md.kind === 'log') logBreak(o, b.seg, true); else breakOff(o, md.kind, b.seg);
+    if (broke) { // what broke comes away; the owner's parts are made again (with new builds)
+      modalLost(o); o._parts = null;
+      if (md.kind === 'tree') breakBranch(o, broke.seg); else if (md.kind === 'log') logBreak(o, broke.seg, true); else breakOff(o, md.kind, broke.seg);
       if (o.ph) modalOn(o, md.kind); continue;
     }
-    o.ph.data.set(S.D.subarray(0, Math.min(S.D.length, o.ph.data.length))); modalUpload(o);
+    if (changed) modalUpload(o);
   }
   for (let c = 0; c < n; c++) { F[0] += CF[c * 3]; F[1] += CF[c * 3 + 1]; F[2] += CF[c * 3 + 2]; }
   modal.out = { force: F, capF: CF, capP: CP, capD: CD }; modal.awake = awake; modal.hits = hits; phys.nodes = awake;
@@ -3600,8 +3631,9 @@ function planScan(px, pz, ux, uz) {
   const bx0 = Math.min(px, px + ex) - 0.6, bx1 = Math.max(px, px + ex) + 0.6, bz0 = Math.min(pz, pz + ez) - 0.6, bz1 = Math.max(pz, pz + ez) + 0.6, y0 = feet + 0.1, y1 = feet + 2.0;
   const q = new THREE.Quaternion(), v = new THREE.Vector3();
   const seg = new Float64Array(7), dir = [-uz, 0, ux]; // the push to clear the body is across the way (either side: the softer)
-  for (const o of modal.owners) {
-    const md = o.md; if (!md || !o.ph || !md.S) continue; const S = md.S;
+  for (const o of modal.owners) for (const pt of o.md?.parts || []) {
+    const md = o.md, S = pt.S; if (!S || !o.ph || S.rigid) continue;
+    if (S.bb && (bx1 < S.bb[0] - 1 || bx0 > S.bb[1] + 1 || bz1 < S.bb[4] - 1 || bz0 > S.bb[5] + 1)) continue; // (nowhere near the way ahead)
     for (const i of S.keep) {
       ST.drawnSeg(S, i, seg); const r = seg[6], A = [seg[0], seg[1], seg[2]], B = [seg[3], seg[4], seg[5]];
       if (Math.max(A[0], B[0]) < bx0 || Math.min(A[0], B[0]) > bx1 || Math.max(A[2], B[2]) < bz0 || Math.min(A[2], B[2]) > bz1 || Math.max(A[1], B[1]) < y0 || Math.min(A[1], B[1]) > y1) continue;
@@ -5613,7 +5645,7 @@ function perfSummary(frames) {
 cpu     body ${f1(s.move)} (of it plants ${f1(s.plants)}, worst ${f1(s.plantsMax)}) · near refresh ${f1(s.near)} (worst ${f1(s.nearMax)}) · set-up ${f1(s.setup)} · render submit ${f1(s.submit)} (shadow frames ${f1(s.submitShadow)}, others ${f1(s.submitPlain)})
 gpu     ${perf.gpu ? `${f1(s.gpu)} ms (shadow frames ${f1(s.gpuShadow)}, others ${f1(s.gpuPlain)})` : 'no timer in this browser'}
 scene   ${Math.round(s.calls)} draw calls · ${(s.tris / 1e6).toFixed(2)} M triangles (shadow pass included)
-plants  ${modal.owners.size} live · ${[...modal.owners].filter((o) => o.md?.S).length} built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
+plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0)} of ${[...modal.owners].reduce((a, o) => a + o.md.parts.length, 0)} parts built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
@@ -5742,11 +5774,11 @@ start();
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
   get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
-  crowns: () => logPick.filter((r) => r.m && r.m.solids.length).map((r) => ({ x: +((r.m.box[0] + r.m.box[1]) / 2).toFixed(2), z: +((r.m.box[2] + r.m.box[3]) / 2).toFixed(2), solids: r.m.solids.length, soft: r.m.solids.filter((so) => so._soft).length, live: !!r.md?.S })),
+  crowns: () => logPick.filter((r) => r.m && r.m.solids.length).map((r) => ({ x: +((r.m.box[0] + r.m.box[1]) / 2).toFixed(2), z: +((r.m.box[2] + r.m.box[3]) / 2).toFixed(2), solids: r.m.solids.length, soft: r.m.solids.filter((so) => so._soft).length, live: !!r.md?.parts.some((pt) => pt.S), parts: r.md?.parts.length, built: r.md?.parts.filter((pt) => pt.S).length })),
   probe: () => { const bx = player.x, bz = player.z, ci = Math.floor((bx + HALF) / 16), cj = Math.floor((bz + HALF) / 16); let cells = 0; for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) cells += (plantCells.get((ci + di) * 4096 + cj + dj) || []).length; return { plantsOn, bend: PHYS.bend, foliageOn, items: plantItemsNear(bx, bz, 2.5).length, cells, logs: logPick.length, modalT: modal.t }; },
   physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modeWorker, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
-  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.S).length, pending: (modal.wait?.length || 0) + modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.pool?.length, nodes: [...modal.owners].reduce((a, o) => a + (o.md?.S?.F.n || 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind), hidden: [...modal.owners].filter((o) => o.md?.S).map((o) => { const D = o.ph.data; let h = 0, n = 0; for (let i = 3; i < D.length; i += 4) { n++; if (D[i] === 2) h++; } return o.md.kind + ' ' + h + '/' + n; }) }),
+  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.parts.some((pt) => pt.S)).length, parts: [...modal.owners].reduce((a, o) => a + o.md.parts.length, 0), partsBuilt: [...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0), pending: (modal.wait?.length || 0) + modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.pool?.length, nodes: [...modal.owners].reduce((a, o) => a + o.md.parts.reduce((b2, pt) => b2 + (pt.S?.F.n || 0), 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind), hidden: [...modal.owners].filter((o) => o.md).map((o) => { const D = o.ph.data; let h = 0, n = 0; for (let i = 3; i < D.length; i += 4) { n++; if (D[i] === 2) h++; } return o.md.kind + ' ' + h + '/' + n; }) }),
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },
   debug: { branchSolids: () => [...new Set([...solids.values()].flat())].filter((o) => o.limb || o.branch), overTrack: (mode, side = -1, n = 120) => { // a way over, solved pose by pose, as joint positions in the barrier's frame [a along its normal from the near face, y up, s to the right] (for sim/)
       const B = body.barrier || ledgeAhead(player.x, player.z, -Math.sin(player.yaw), -Math.cos(player.yaw)); if (!B) return null; const sc = overScript('mantle', B), keys = overWorld(B, sc, side, bodyPose());

@@ -171,7 +171,7 @@ export function compliance(S, s, t, dir) {
 // node's displaced position (the shortest turn; twist about its own axis is left out). Contacts are found against the
 // same pose, so drawing, contact and solve agree.
 function pose(S) {
-  const { n, ws, u, keep } = S, Q = S.qt, A2 = S.a2, D = S.D, t = [0, 0, 0], done = new Uint8Array(n);
+  const { ws, u, keep } = S, Q = S.qt, A2 = S.a2, D = S.D, t = [0, 0, 0]; // (only this structure's own segments: an owner built in parts merges them)
   for (let j = 0; j < keep.length; j++) {
     const s = keep[j], ids = S.nodesOf[j].ids, b0 = ids[0], e = ids[ids.length - 1], o = s * 7;
     const ax = ws[o] + u[b0 * 6], ay = ws[o + 1] + u[b0 * 6 + 1], az = ws[o + 2] + u[b0 * 6 + 2];
@@ -182,9 +182,8 @@ function pose(S) {
     A2[s * 3] = ax; A2[s * 3 + 1] = ay; A2[s * 3 + 2] = az;
     rot(Q, s * 4, ws[o + 3] - ws[o], ws[o + 4] - ws[o + 1], ws[o + 5] - ws[o + 2], t);
     for (let d = 0; d < 3; d++) D[s * 4 + d] = A2[s * 3 + d] + t[d] - ws[o + 3 + d];
-    D[s * 4 + 3] = Math.abs(D[s * 4]) + Math.abs(D[s * 4 + 1]) + Math.abs(D[s * 4 + 2]) > 1e-5 ? 1 : 0; done[s] = 1;
+    D[s * 4 + 3] = Math.abs(D[s * 4]) + Math.abs(D[s * 4 + 1]) + Math.abs(D[s * 4 + 2]) > 1e-5 ? 1 : 0;
   }
-  for (let s = 0; s < n; s++) if (!done[s]) D[s * 4 + 3] = 2; // gone
 }
 function rot(q, j, x, y, z, out) { const qx = q[j], qy = q[j + 1], qz = q[j + 2], qw = q[j + 3], tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x); out[0] = x + qw * tx + qy * tz - qz * ty; out[1] = y + qw * ty + qz * tx - qx * tz; out[2] = z + qw * tz + qx * ty - qy * tx; return out; }
 
