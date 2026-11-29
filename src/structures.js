@@ -20,7 +20,8 @@
 import * as FR from './frame.js';
 import * as SC from './structure-core.js';
 
-export const DAMP = { wood: 0.04, leaf: 0.45 }, MAX_ATT = 8; // damping ratio: wood's own, plus leaf times the foliage share of a vector's mass [rough]
+export const DAMP = { wood: 0.04, leaf: 0.45 }, MAX_ATT = 8, STIFF_D = 0.005; // (STIFF_D: a point the body part's full push would move less than this is rigid to it)
+export const _ = 0; // damping ratio: wood's own, plus leaf times the foliage share of a vector's mass [rough]
 export function setDamping(wood, leaf) { DAMP.wood = wood; DAMP.leaf = leaf; } // (for tests against undamped references)
 
 // the job a worker runs, from an owner's spec: { n, par, ws (Float32 7n, world), r1, wood(s) → { E G rho MOR tau
@@ -43,7 +44,7 @@ export function fromResult(R, ws) {
   const Fa = R.rigid ? { ok: false } : { ok: true, n: F.n, par: F.par, D: R.Fa.D, Lm: R.Fa.Lm, held: R.Fa.held };
   const S = { n, m, keep: R.keep, map: R.map, segPar: R.segPar, ws, F, nodesOf, T: { S: { R: R.R, L: R.L, Kd: R.Kd, Ko: R.Ko }, Fa, fg: R.fg }, Mb: R.Mb, rigid: R.rigid,
     vec: [], Mv: [], w: [], z: [], q: [], v: [], att: [], cols: new Map(), force: new Map(), loads: [], awake: true, quiet: 0,
-    a2: new Float32Array(n * 3), qt: new Float32Array(n * 4), D: new Float32Array(n * 4), u: null, broken: [] };
+    a2: new Float32Array(n * 3), qt: new Float32Array(n * 4), D: new Float32Array(n * 4), u: null, broken: [], C3: R.C3, KA: [] };
   for (let s = 0; s < n; s++) { S.qt[s * 4 + 3] = 1; for (let d = 0; d < 3; d++) S.a2[s * 3 + d] = ws[s * 7 + d]; }
   S.leaf = new Float64Array(F.n); if (R.extra) S.leaf.set(R.extra);
   S.bb = [Infinity, -Infinity, Infinity, -Infinity, Infinity, -Infinity]; // where its segments are at rest, for a quick "nowhere near" test
@@ -59,9 +60,9 @@ export function build(spec, p = 12) { return fromResult(SC.buildJob(makeJob(spec
 // a vector into the basis: its M-product, frequency, damping by its foliage share
 function leafShare(S, v) { let lf = 0; for (let i = 0; i < S.F.n; i++) if (S.leaf[i]) lf += S.leaf[i] * (v[i * 6] ** 2 + v[i * 6 + 1] ** 2 + v[i * 6 + 2] ** 2); return lf; }
 function addVec(S, v, w, att, node = -1) {
-  S.vec.push(v); S.Mv.push(FR.mulBlocks(S.Mb, v)); S.w.push(w); S.z.push(Math.min(0.9, DAMP.wood + DAMP.leaf * leafShare(S, v))); S.q.push(0); S.v.push(0); S.att.push(att ? { node } : null);
+  S.vec.push(v); S.KA.push(null); S.Mv.push(FR.mulBlocks(S.Mb, v)); S.w.push(w); S.z.push(Math.min(0.9, DAMP.wood + DAMP.leaf * leafShare(S, v))); S.q.push(0); S.v.push(0); S.att.push(att ? { node } : null);
 }
-function dropVec(S, i) { for (const k of ['vec', 'Mv', 'w', 'z', 'q', 'v', 'att']) S[k].splice(i, 1); }
+function dropVec(S, i) { for (const k of ['vec', 'KA', 'Mv', 'w', 'z', 'q', 'v', 'att']) S[k].splice(i, 1); }
 const dot = (a, b) => { let s = 0; for (let k = 0; k < a.length; k++) s += a[k] * b[k]; return s; };
 
 // unit-load solutions at a node (3 solves, cached): displacement fields for unit forces along x, y, z
@@ -76,22 +77,24 @@ function kmul(S, x) { const y = FR.mulK(S.F, S.T.S, x), sup = S.F.sup; for (let 
 
 // an attachment vector at a node being pushed along n: the static shape there, less what the basis already holds;
 // then the attachment vectors re-diagonalised among themselves, their state carried over
+const REUSE = 0.25; // a contact within this of an attachment uses it (m)
 function attach(S, node, n) {
-  if (S.att.some((a) => a && a.node === node)) return;
+  const X = S.F.X; if (S.att.some((a) => a && (a.node === node || Math.hypot(X[a.node * 3] - X[node * 3], X[a.node * 3 + 1] - X[node * 3 + 1], X[a.node * 3 + 2] - X[node * 3 + 2]) < REUSE))) return;
   const N6 = S.F.n * 6, C = col(S, node), r = new Float64Array(N6);
   for (let d = 0; d < 3; d++) if (n[d]) for (let k = 0; k < N6; k++) r[k] += n[d] * C[d * N6 + k];
   const n0 = Math.sqrt(dot(r, FR.mulBlocks(S.Mb, r)));
   for (let pass = 0; pass < 2; pass++) for (let a = 0; a < S.vec.length; a++) { const c = dot(r, S.Mv[a]); if (c) for (let k = 0; k < N6; k++) r[k] -= c * S.vec[a][k]; }
   const nn = Math.sqrt(dot(r, FR.mulBlocks(S.Mb, r))); if (!(nn > 1e-6 * n0)) return; for (let k = 0; k < N6; k++) r[k] /= nn;
   if (S.att.filter(Boolean).length >= MAX_ATT) { let worst = -1, we = Infinity; S.att.forEach((a, i) => { if (!a) return; const e = S.v[i] ** 2 + (S.w[i] * S.q[i]) ** 2; if (e < we) { we = e; worst = i; } }); if (worst >= 0) dropVec(S, worst); }
-  addVec(S, r, 0, true, node);
+  addVec(S, r, 0, true, node); S.KA[S.KA.length - 1] = kmul(S, r);
   // re-diagonalise the attachment block: A_ij = a_iᵀ K a_j (they are M-orthonormal and K-orthogonal to the modes)
-  const ids = S.att.map((a, i) => (a ? i : -1)).filter((i) => i >= 0), k = ids.length, KA = ids.map((i) => kmul(S, S.vec[i])), A = new Float64Array(k * k);
+  const ids = S.att.map((a, i) => (a ? i : -1)).filter((i) => i >= 0), k = ids.length, KA = ids.map((i) => S.KA[i] || (S.KA[i] = kmul(S, S.vec[i]))), A = new Float64Array(k * k);
   for (let a = 0; a < k; a++) for (let b = a; b < k; b++) A[a * k + b] = A[b * k + a] = (dot(S.vec[ids[a]], KA[b]) + dot(S.vec[ids[b]], KA[a])) / 2;
   const { val, vec } = FR.jacobi(A, k), old = ids.map((i) => S.vec[i]), q0 = ids.map((i) => S.q[i]), v0 = ids.map((i) => S.v[i]), nodes = ids.map((i) => S.att[i].node);
   ids.forEach((i, c) => {
-    const v = new Float64Array(N6); let qa = 0, va = 0, best = -1, bn = nodes[0];
-    for (let a = 0; a < k; a++) { const t = vec[a * k + c]; if (t) for (let e = 0; e < N6; e++) v[e] += t * old[a][e]; qa += t * q0[a]; va += t * v0[a]; if (Math.abs(t) > best) { best = Math.abs(t); bn = nodes[a]; } }
+    const v = new Float64Array(N6), kv = new Float64Array(N6); let qa = 0, va = 0, best = -1, bn = nodes[0];
+    for (let a = 0; a < k; a++) { const t = vec[a * k + c]; if (t) for (let e = 0; e < N6; e++) { v[e] += t * old[a][e]; kv[e] += t * KA[a][e]; } qa += t * q0[a]; va += t * v0[a]; if (Math.abs(t) > best) { best = Math.abs(t); bn = nodes[a]; } }
+    S.KA[i] = kv; // (K of a combination is the combination of the Ks)
     S.vec[i] = v; S.Mv[i] = FR.mulBlocks(S.Mb, v); S.w[i] = Math.sqrt(Math.max(1e-6, val[c])); S.z[i] = Math.min(0.9, DAMP.wood + DAMP.leaf * leafShare(S, v)); S.q[i] = qa; S.v[i] = va; S.att[i] = { node: bn };
   });
 }
@@ -103,9 +106,10 @@ function attach(S, node, n) {
 export function step(S, dt, contacts, loads = []) {
   S.broken.length = 0;
   if (S.rigid) return contacts.map((c) => ({ c, f: 0, left: Math.max(0, c.depth) })); // nothing holds it: not simulated (rolling and sliding are for later)
-  const F = S.F, N6 = F.n * 6, live = new Map(), cs = [];
+  const F = S.F, N6 = F.n * 6, live = new Map(), cs = [], rigidHits = [];
   for (const c of contacts) {
     const j = S.map[c.seg]; if (j < 0) continue; const node = nodeAt(S, j, c.t), old = S.force.get(c.key);
+    if (S.C3 && !old) { const C = S.C3, o = node * 9, nn = c.n; let cc = 0; for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) cc += nn[a] * C[o + a * 3 + b] * nn[b]; if (cc * c.Fcap < STIFF_D) { rigidHits.push({ c, f: 0, node, left: Math.max(0, c.depth) }); continue; } } // it would hardly move: rigid to this push
     if (c.depth > 0) attach(S, node, c.n);
     const e = { key: c.key, node, n: c.n, depth: c.depth, Fcap: c.Fcap, Cb: c.Cb ?? 0, cap: c.cap, f: old ? old.f : 0, f0: old ? old.f : 0, c, u0: moved(S, node, c.n) };
     cs.push(e); live.set(c.key, e);
@@ -144,7 +148,7 @@ export function step(S, dt, contacts, loads = []) {
   let en = 0; for (let b = 0; b < S.vec.length; b++) en += 0.5 * (S.v[b] ** 2 + (S.w[b] * S.q[b]) ** 2);
   S.quiet = k || S.loads.length || en > 1e-7 ? 0 : S.quiet + dt; S.awake = S.quiet < 0.5;
   pose(S);
-  return cs.map((e) => ({ c: e.c, f: e.f, node: e.node, left: Math.max(0, e.depth - moved(S, e.node, e.n) + e.u0) }));
+  return [...cs.map((e) => ({ c: e.c, f: e.f, node: e.node, left: Math.max(0, e.depth - moved(S, e.node, e.n) + e.u0) })), ...rigidHits];
 }
 
 // how far a node has moved along n from rest (current state)
