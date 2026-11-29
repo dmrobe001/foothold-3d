@@ -1,0 +1,188 @@
+// Frame structures (docs/physics-v2.md): every piece of plant matter is a chain of 3D beam elements meeting at welded
+// nodes, each node with 6 degrees of freedom (3 displacements, 3 small rotations). Nothing here knows what a root, a
+// trunk or a twig is: an element has a length, a radius and a material, and a node may have springs to the ground.
+//
+// The graph is a forest (every node but a root has one parent element), so the stiffness matrix has the forest's own
+// sparsity. Eliminating nodes from the tips toward the roots (children before parents) creates no fill: the factor
+// needs one 6×6 block per node, and a factorization or a solve costs time linear in the number of nodes.
+//
+// Units: SI throughout (m, N, Pa, kg/m³).
+//
+// Node arrays (index order must be parent-first: par[i] < i):
+//   X[3i..]   rest position
+//   par[i]    parent node, -1 for a root
+// Element arrays (the element from par[i] to i, stored on i):
+//   r[i]      radius (m) of the element's circular section
+//   E[i]      Young's modulus along the grain (Pa); G[i] shear modulus (Pa); rho[i] density (kg/m³)
+// Supports (springs from a node to the ground), per node 6 values [kx ky kz krx kry krz]; Infinity = clamped:
+//   sup[6i..]
+// Foundation (soil along an element, N/m per metre of element per metre of displacement), lumped to its two ends:
+//   fnd[i]
+
+export function create(n) {
+  return { n, X: new Float64Array(n * 3), par: new Int32Array(n).fill(-1), r: new Float64Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), sup: new Float64Array(n * 6), fnd: new Float64Array(n), seg: new Int32Array(n).fill(-1), u: new Float64Array(n) };
+}
+
+// local axes of the element a→b: rows e1 (along), e2, e3 (a right-handed frame; any e2 serves a circular section)
+function axes(ax, ay, az, bx, by, bz, R) {
+  let x = bx - ax, y = by - ay, z = bz - az; const L = Math.hypot(x, y, z); x /= L; y /= L; z /= L;
+  let px = 0, py = 1, pz = 0; if (Math.abs(y) > 0.9) { px = 1; py = 0; }
+  let e2x = py * z - pz * y, e2y = pz * x - px * z, e2z = px * y - py * x; const l2 = Math.hypot(e2x, e2y, e2z); e2x /= l2; e2y /= l2; e2z /= l2;
+  const e3x = y * e2z - z * e2y, e3y = z * e2x - x * e2z, e3z = x * e2y - y * e2x;
+  R[0] = x; R[1] = y; R[2] = z; R[3] = e2x; R[4] = e2y; R[5] = e2z; R[6] = e3x; R[7] = e3y; R[8] = e3z;
+  return L;
+}
+
+// the 12×12 stiffness of an Euler–Bernoulli beam in local axes, dofs [u1 v1 w1 θx1 θy1 θz1  u2 v2 w2 θx2 θy2 θz2]
+function localK(L, E, G, r, k) {
+  k.fill(0);
+  const A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, J = 2 * I;
+  const a = E * A / L, t = G * J / L, b12 = 12 * E * I / L ** 3, b6 = 6 * E * I / L ** 2, b4 = 4 * E * I / L, b2 = 2 * E * I / L;
+  const s = (i, j, v) => { k[i * 12 + j] = v; k[j * 12 + i] = v; };
+  s(0, 0, a); s(0, 6, -a); s(6, 6, a);
+  s(3, 3, t); s(3, 9, -t); s(9, 9, t);
+  // bending in the local x–y plane (v, θz)
+  s(1, 1, b12); s(1, 5, b6); s(1, 7, -b12); s(1, 11, b6); s(5, 5, b4); s(5, 7, -b6); s(5, 11, b2); s(7, 7, b12); s(7, 11, -b6); s(11, 11, b4);
+  // bending in the local x–z plane (w, θy): the signs flip, since a positive θy turns x toward −z
+  s(2, 2, b12); s(2, 4, -b6); s(2, 8, -b12); s(2, 10, -b6); s(4, 4, b4); s(4, 8, b6); s(4, 10, b2); s(8, 8, b12); s(8, 10, b6); s(10, 10, b4);
+  return k;
+}
+
+// global block (6×6) of T^T k T, for local rows/cols starting at ra, ca (0 or 6); R is the 3×3 local←global rotation
+function globalBlock(k, R, ra, ca, out) {
+  for (let I = 0; I < 2; I++) for (let J = 0; J < 2; J++) { // 3×3 sub-blocks: Rᵀ k_sub R
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+      let s = 0; for (let p = 0; p < 3; p++) { const Rpi = R[p * 3 + i]; if (!Rpi) continue; for (let q = 0; q < 3; q++) s += Rpi * k[(ra + I * 3 + p) * 12 + ca + J * 3 + q] * R[q * 3 + j]; }
+      out[(I * 3 + i) * 6 + J * 3 + j] = s;
+    }
+  }
+  return out;
+}
+
+// assemble: per node the diagonal block Kd (6×6) and the coupling block Ko = K[i, par i] (rows i, cols parent)
+export function assemble(F) {
+  const n = F.n, Kd = new Float64Array(n * 36), Ko = new Float64Array(n * 36), Rs = new Float64Array(n * 9), Ls = new Float64Array(n);
+  const k = new Float64Array(144), B = new Float64Array(36), R = new Float64Array(9);
+  for (let i = 0; i < n; i++) {
+    const p = F.par[i]; if (p < 0) continue;
+    const L = axes(F.X[p * 3], F.X[p * 3 + 1], F.X[p * 3 + 2], F.X[i * 3], F.X[i * 3 + 1], F.X[i * 3 + 2], R); Rs.set(R, i * 9); Ls[i] = L;
+    localK(L, F.E[i], F.G[i], F.r[i], k);
+    globalBlock(k, R, 0, 0, B); for (let q = 0; q < 36; q++) Kd[p * 36 + q] += B[q];
+    globalBlock(k, R, 6, 6, B); for (let q = 0; q < 36; q++) Kd[i * 36 + q] += B[q];
+    globalBlock(k, R, 6, 0, B); Ko.set(B, i * 36);
+    const kf = F.fnd[i] * L / 2; if (kf > 0) for (let d = 0; d < 3; d++) { Kd[p * 36 + d * 7] += kf; Kd[i * 36 + d * 7] += kf; } // soil along it, lumped to its ends
+  }
+  return { Kd, Ko, R: Rs, L: Ls };
+}
+
+// 6×6 Cholesky in place (lower); false if not positive definite (an unsupported part: a mechanism)
+function chol6(A, o) {
+  for (let j = 0; j < 6; j++) {
+    let d = A[o + j * 6 + j]; for (let p = 0; p < j; p++) d -= A[o + j * 6 + p] ** 2;
+    if (!(d > 0)) return false; d = Math.sqrt(d); A[o + j * 6 + j] = d;
+    for (let i = j + 1; i < 6; i++) { let s = A[o + i * 6 + j]; for (let p = 0; p < j; p++) s -= A[o + i * 6 + p] * A[o + j * 6 + p]; A[o + i * 6 + j] = s / d; }
+  }
+  return true;
+}
+function cholSolve(A, o, b, bo) { // b ← A⁻¹ b with A's Cholesky factor at o
+  for (let i = 0; i < 6; i++) { let s = b[bo + i]; for (let p = 0; p < i; p++) s -= A[o + i * 6 + p] * b[bo + p]; b[bo + i] = s / A[o + i * 6 + i]; }
+  for (let i = 5; i >= 0; i--) { let s = b[bo + i]; for (let p = i + 1; p < 6; p++) s -= A[o + p * 6 + i] * b[bo + p]; b[bo + i] = s / A[o + i * 6 + i]; }
+}
+
+// factor: block elimination from the tips (highest index) toward the roots. Returns null and the first node that is not
+// held (no path to a support) when the structure is a mechanism. A clamped dof (sup = Infinity) is removed exactly, not
+// by a penalty spring, so clamps cost no accuracy.
+export function factor(F, S = assemble(F)) {
+  const n = F.n, D = Float64Array.from(S.Kd), Ko = Float64Array.from(S.Ko), Lm = new Float64Array(n * 36), col = new Float64Array(6), held = new Uint8Array(n * 6);
+  for (let i = 0; i < n; i++) for (let d = 0; d < 6; d++) { const ks = F.sup[i * 6 + d]; if (ks === Infinity) held[i * 6 + d] = 1; else if (ks) D[i * 36 + d * 7] += ks; }
+  for (let i = n - 1; i >= 0; i--) {
+    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) { // clamped exactly: this dof is 0, its row and column drop out
+      for (let e = 0; e < 6; e++) { D[i * 36 + d * 6 + e] = 0; D[i * 36 + e * 6 + d] = 0; Ko[i * 36 + d * 6 + e] = 0; } D[i * 36 + d * 7] = 1;
+    }
+    if (!chol6(D, i * 36)) return { ok: false, free: i };
+    const p = F.par[i]; if (p < 0) continue;
+    for (let c = 0; c < 6; c++) { for (let r = 0; r < 6; r++) col[r] = Ko[i * 36 + r * 6 + c]; cholSolve(D, i * 36, col, 0); for (let r = 0; r < 6; r++) Lm[i * 36 + r * 6 + c] = col[r]; } // Lm = D_i⁻¹ K_ip
+    for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) { let s = 0; for (let r = 0; r < 6; r++) s += Ko[i * 36 + r * 6 + a] * Lm[i * 36 + r * 6 + b]; D[p * 36 + a * 6 + b] -= s; } // D_p −= K_pi D_i⁻¹ K_ip
+  }
+  return { ok: true, n, par: F.par, D, Lm, S, held };
+}
+
+// solve K x = b (b: 6n loads [Fx Fy Fz Mx My Mz] per node); returns x (6n: displacements and rotations; 0 where held)
+export function solve(Fa, b) {
+  const { n, par, D, Lm, held } = Fa, y = Float64Array.from(b);
+  for (let i = n - 1; i >= 0; i--) { // forward, tips first: y_p −= (D_i⁻¹ K_ip)ᵀ y_i
+    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) y[i * 6 + d] = 0;
+    const p = par[i]; if (p < 0) continue;
+    for (let a = 0; a < 6; a++) { let s = 0; for (let r = 0; r < 6; r++) s += Lm[i * 36 + r * 6 + a] * y[i * 6 + r]; y[p * 6 + a] -= s; }
+  }
+  const x = y;
+  for (let i = 0; i < n; i++) { // back, roots first: x_i = D_i⁻¹ y_i − Lm_i x_p
+    cholSolve(D, i * 36, x, i * 6);
+    const p = par[i]; if (p < 0) continue;
+    for (let r = 0; r < 6; r++) { let s = 0; for (let c = 0; c < 6; c++) s += Lm[i * 36 + r * 6 + c] * x[p * 6 + c]; x[i * 6 + r] -= s; }
+  }
+  return x;
+}
+
+// internal forces of each element (local axes) from a solution x: per element (stored on its child node)
+// [N axial, T torsion, M at the parent end, M at the child end] and the largest stresses (Pa): bending + axial, shear
+export function memberForces(F, S, x) {
+  const n = F.n, out = new Float64Array(n * 6), k = new Float64Array(144), ul = new Float64Array(12), f = new Float64Array(12);
+  for (let i = 0; i < n; i++) {
+    const p = F.par[i]; if (p < 0) continue; const R = S.R.subarray(i * 9, i * 9 + 9), L = S.L[i];
+    for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; ul[e * 3 + a] = s; } }
+    localK(L, F.E[i], F.G[i], F.r[i], k);
+    for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += k[a * 12 + b] * ul[b]; f[a] = s; }
+    const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, N = -f[0], T = -f[3], Ma = Math.hypot(f[4], f[5]), Mb = Math.hypot(f[10], f[11]);
+    out[i * 6] = N; out[i * 6 + 1] = T; out[i * 6 + 2] = Ma; out[i * 6 + 3] = Mb;
+    out[i * 6 + 4] = Math.max(Ma, Mb) * r / I + Math.abs(N) / A; // largest normal stress in the element (bending peaks at an end: moments vary linearly between loaded nodes)
+    out[i * 6 + 5] = Math.abs(T) * r / (2 * I); // torsional shear stress at the surface
+  }
+  return out;
+}
+
+// gravity as loads: each element's weight split between its two ends (g along −y)
+export function gravity(F, S, g = 9.81, extra = null) {
+  const b = new Float64Array(F.n * 6);
+  for (let i = 0; i < F.n; i++) { const p = F.par[i]; if (p < 0) continue; const w = F.rho[i] * Math.PI * F.r[i] ** 2 * S.L[i] * g / 2; b[p * 6 + 1] -= w; b[i * 6 + 1] -= w; }
+  if (extra) for (let i = 0; i < F.n; i++) b[i * 6 + 1] -= extra[i] * g;
+  return b;
+}
+
+// ---- building a frame from a segment graph (the generation boundary: categories become numbers before this)
+// segs: { n, par (segment parent, parent-first), p0, p1 (3n), r0, r1, E, G, rho (per segment), fnd (per segment, optional) }
+// Each segment becomes ⌈L/maxEl⌉ or more elements; a child joins its parent at the node nearest where its base projects
+// onto the parent's axis (a node is placed there). Returns the frame and, per segment, its nodes and their positions u.
+export function fromSegments(segs, { maxEl = 0.25 } = {}) {
+  const n = segs.n, at = Array.from({ length: n }, () => [0, 1]), attach = new Float64Array(n).fill(0);
+  for (let s = 0; s < n; s++) {
+    const q = segs.par[s]; if (q < 0) continue;
+    const ax = segs.p0[q * 3], ay = segs.p0[q * 3 + 1], az = segs.p0[q * 3 + 2], dx = segs.p1[q * 3] - ax, dy = segs.p1[q * 3 + 1] - ay, dz = segs.p1[q * 3 + 2] - az, l2 = dx * dx + dy * dy + dz * dz || 1;
+    const u = Math.min(1, Math.max(0, ((segs.p0[s * 3] - ax) * dx + (segs.p0[s * 3 + 1] - ay) * dy + (segs.p0[s * 3 + 2] - az) * dz) / l2));
+    attach[s] = u; at[q].push(u);
+  }
+  const nodesOf = [], X = [], par = [], prop = [];
+  const lenOf = (s) => Math.hypot(segs.p1[s * 3] - segs.p0[s * 3], segs.p1[s * 3 + 1] - segs.p0[s * 3 + 1], segs.p1[s * 3 + 2] - segs.p0[s * 3 + 2]);
+  for (let s = 0; s < n; s++) {
+    const L = lenOf(s), m = Math.max(1, Math.ceil(L / maxEl));
+    for (let j = 1; j < m; j++) at[s].push(j / m);
+    const us = [...new Set(at[s].map((u) => Math.round(u * 1e6) / 1e6))].sort((a, b) => a - b), ids = [];
+    const pt = (u) => [0, 1, 2].map((d) => segs.p0[s * 3 + d] + (segs.p1[s * 3 + d] - segs.p0[s * 3 + d]) * u);
+    let prev;
+    const q = segs.par[s];
+    if (q < 0) { prev = X.length; X.push(pt(0)); par.push(-1); prop.push(null); }
+    else { const qa = nodesOf[q], u = Math.round(attach[s] * 1e6) / 1e6; prev = qa.ids[qa.us.indexOf(u)]; }
+    ids.push(prev);
+    for (let j = 1; j < us.length; j++) {
+      const id = X.length; X.push(pt(us[j])); par.push(prev); const um = (us[j - 1] + us[j]) / 2;
+      prop.push({ s, r: segs.r0[s] + (segs.r1[s] - segs.r0[s]) * um, u: us[j] }); ids.push(id); prev = id;
+    }
+    nodesOf.push({ us, ids });
+  }
+  const F = create(X.length);
+  for (let i = 0; i < F.n; i++) {
+    F.X.set(X[i], i * 3); F.par[i] = par[i]; const P = prop[i]; if (!P) continue;
+    F.r[i] = Math.max(P.r, 2e-4); F.E[i] = segs.E[P.s]; F.G[i] = segs.G[P.s]; F.rho[i] = segs.rho[P.s]; F.fnd[i] = segs.fnd ? segs.fnd[P.s] : 0; F.seg[i] = P.s; F.u[i] = P.u;
+  }
+  return { F, nodesOf };
+}
