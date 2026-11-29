@@ -1,3 +1,4 @@
-// Development only (the bundle builds its worker from frame.js's text): computes a live structure's modes off the main thread.
-import { runModeJob } from './frame.js';
-onmessage = (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };
+// Development only (the bundle builds its worker from the text of frame.js and structure-core.js): builds live
+// structures off the main thread (frame, factorization, gravity's stresses, modes).
+import { buildJob, transferList } from './structure-core.js';
+onmessage = (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const r = buildJob(e.data.job); postMessage({ id: e.data.id, r }, transferList(r)); };

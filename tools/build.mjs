@@ -17,15 +17,16 @@ const physics = `const PH = (() => {\n${phSrc.replace(/^export (const|function|c
 // the structure modules (docs/physics-v2.md): FR (frame solver; its text also goes to the mode worker), PF (the
 // generation boundary), ST (live structures). PF and ST import FR, PL and worldgen, which the bundle provides.
 const nsOf = (path, name, strip = []) => { let src = read(path); for (const re of strip) src = src.replace(re, ''); const names = [...src.matchAll(/^export (?:const|function|class) (\w+)/gm)].map((m) => m[1]); src = src.replace(/^export \{[^}]*\};?\n/gm, ''); const extra = [...read(path).matchAll(/^export \{ (\w+) as (\w+) \};?/gm)].map((m) => `${m[2]}: ${m[1]}`); return `const ${name} = (() => {\n${src.replace(/^export (const|function|class) /gm, '$1 ')}\nreturn { ${[...names, ...extra].join(', ')} };\n})();`; };
-const frSrc = read('src/frame.js').replace(/^export (const|function|class) /gm, '$1 ');
-const frame = nsOf('src/frame.js', 'FR') + `\nconst FR_SOURCE = ${JSON.stringify(frSrc)};`;
-const imp = [/^import \* as FR from '\.\/frame\.js';\n/m, /^import \* as PL from '\.\/plants\.js';\n/m, /^import \{[^}]*\} from '\.\/(worldgen|plant-frame)\.js';\n/gm];
-const plantFrame = nsOf('src/plant-frame.js', 'PF', imp), structures = nsOf('src/structures.js', 'ST', imp).replace(/\bfinishFrame\(/g, 'PF.finishFrame(').replace(/\bemptySegments\(/g, 'PF.emptySegments(').replace(/\bsetWood\(/g, 'PF.setWood(');
-const modal = `${frame}\n${plantFrame}\n${structures}`;
+const frame = nsOf('src/frame.js', 'FR');
+const imp = [/^import \* as (FR|PL|SC) from '\.\/(frame|plants|structure-core)\.js';\n/gm, /^import \{[^}]*\} from '\.\/(worldgen|plant-frame)\.js';\n/gm];
+const core = nsOf('src/structure-core.js', 'SC', imp), plantFrame = nsOf('src/plant-frame.js', 'PF', imp), structures = nsOf('src/structures.js', 'ST', imp);
+// the worker: the frame and core namespaces as text, and its handler (it builds structures off the main thread)
+const workerSrc = `${frame}\n${core}\nonmessage = (e) => { if (e.data.ping) return postMessage({ ready: 1 }); const r = SC.buildJob(e.data.job); postMessage({ id: e.data.id, r }, SC.transferList(r)); };`;
+const modal = `${frame}\n${core}\n${plantFrame}\n${structures}\nconst STRUCT_WORKER_SOURCE = ${JSON.stringify(workerSrc)};`;
 // the plants module likewise becomes a namespace, PL (its worldgen import is satisfied by the inlined worldgen)
 const plSrc = read('src/plants.js').replace(/^import \{[^}]*\} from '\.\/worldgen\.js';\n/m, ''), plNames = [...plSrc.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
 const plants = `const PL = (() => {\n${plSrc.replace(/^export (const|function) /gm, '$1 ')}\nreturn { ${plNames.join(', ')} };\n})();`;
-const game = read('src/game.js').replace(/^import \{[^}]*\} from '\.\/(worldgen|deadfall|gym)\.js';\n/gm, '').replace(/^import \* as SK from '\.\/skeleton\.js';\n/m, '').replace(/^import \* as PL from '\.\/plants\.js';\n/m, '').replace(/^import \* as PH from '\.\/physics\.js';\n/m, '').replace(/^import \* as (FR|PF|ST) from '\.\/(frame|plant-frame|structures)\.js';\n/gm, '');
+const game = read('src/game.js').replace(/^import \{[^}]*\} from '\.\/(worldgen|deadfall|gym)\.js';\n/gm, '').replace(/^import \* as SK from '\.\/skeleton\.js';\n/m, '').replace(/^import \* as PL from '\.\/plants\.js';\n/m, '').replace(/^import \* as PH from '\.\/physics\.js';\n/m, '').replace(/^import \* as (FR|PF|ST|SC) from '\.\/(frame|plant-frame|structures|structure-core)\.js';\n/gm, '');
 if (/^export /m.test(captured + worldgen + game + deadfall + gym + plants + skeleton + physics + modal)) throw new Error('an export line was not stripped');
 if (/from '\.\/(worldgen|deadfall|skeleton|gym|plants|captured)\.js'/.test(game + deadfall + gym + plants)) throw new Error('module import not stripped');
 let html = read('index.html')

@@ -232,7 +232,7 @@ export function mulBlocks(Mb, x, out = new Float64Array(x.length)) {
 }
 
 // symmetric eigen-decomposition of a small dense matrix (cyclic Jacobi); returns { val, vec (columns) }
-function jacobi(A, q) {
+export function jacobi(A, q) {
   A = Float64Array.from(A); const V = new Float64Array(q * q); for (let i = 0; i < q; i++) V[i * q + i] = 1;
   for (let sweep = 0; sweep < 60; sweep++) {
     let off = 0; for (let i = 0; i < q; i++) for (let j = i + 1; j < q; j++) off += A[i * q + j] ** 2;
