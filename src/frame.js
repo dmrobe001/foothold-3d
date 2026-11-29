@@ -48,6 +48,15 @@ function localK(L, E, G, r, k) {
   return k;
 }
 
+// the 12×12 geometric stiffness of a beam carrying axial force N (tension positive) in local axes: tension stiffens
+// bending, compression softens it (P-delta; a column buckles where K + K_G stops being positive definite)
+function localKG(L, N, k) {
+  k.fill(0); const c = N / (30 * L), s = (i, j, v) => { k[i * 12 + j] = v; k[j * 12 + i] = v; };
+  s(1, 1, 36 * c); s(1, 5, 3 * L * c); s(1, 7, -36 * c); s(1, 11, 3 * L * c); s(5, 5, 4 * L * L * c); s(5, 7, -3 * L * c); s(5, 11, -L * L * c); s(7, 7, 36 * c); s(7, 11, -3 * L * c); s(11, 11, 4 * L * L * c);
+  s(2, 2, 36 * c); s(2, 4, -3 * L * c); s(2, 8, -36 * c); s(2, 10, -3 * L * c); s(4, 4, 4 * L * L * c); s(4, 8, 3 * L * c); s(4, 10, -L * L * c); s(8, 8, 36 * c); s(8, 10, 3 * L * c); s(10, 10, 4 * L * L * c);
+  return k;
+}
+
 // global block (6×6) of T^T k T, for local rows/cols starting at ra, ca (0 or 6); R is the 3×3 local←global rotation
 function globalBlock(k, R, ra, ca, out) {
   for (let I = 0; I < 2; I++) for (let J = 0; J < 2; J++) { // 3×3 sub-blocks: Rᵀ k_sub R
@@ -60,17 +69,20 @@ function globalBlock(k, R, ra, ca, out) {
 }
 
 // assemble: per node the diagonal block Kd (6×6) and the coupling block Ko = K[i, par i] (rows i, cols parent)
-export function assemble(F) {
-  const n = F.n, Kd = new Float64Array(n * 36), Ko = new Float64Array(n * 36), Rs = new Float64Array(n * 9), Ls = new Float64Array(n);
+// opts.N: per element axial force (tension positive, e.g. memberForces under gravity), adding its geometric stiffness
+// opts.KG: true to return only the geometric stiffness (for buckling analysis)
+export function assemble(F, opts = {}) {
+  const N = opts.N, n = F.n, Kd = new Float64Array(n * 36), Ko = new Float64Array(n * 36), Rs = new Float64Array(n * 9), Ls = new Float64Array(n);
   const k = new Float64Array(144), B = new Float64Array(36), R = new Float64Array(9);
   for (let i = 0; i < n; i++) {
     const p = F.par[i]; if (p < 0) continue;
     const L = axes(F.X[p * 3], F.X[p * 3 + 1], F.X[p * 3 + 2], F.X[i * 3], F.X[i * 3 + 1], F.X[i * 3 + 2], R); Rs.set(R, i * 9); Ls[i] = L;
-    localK(L, F.E[i], F.G[i], F.r[i], k);
+    if (opts.KG) k.fill(0); else localK(L, F.E[i], F.G[i], F.r[i], k);
+    if (N && N[i]) { const kg = localKG(L, N[i], new Float64Array(144)); for (let q = 0; q < 144; q++) k[q] += kg[q]; }
     globalBlock(k, R, 0, 0, B); for (let q = 0; q < 36; q++) Kd[p * 36 + q] += B[q];
     globalBlock(k, R, 6, 6, B); for (let q = 0; q < 36; q++) Kd[i * 36 + q] += B[q];
     globalBlock(k, R, 6, 0, B); Ko.set(B, i * 36);
-    const kf = F.fnd[i] * L / 2; if (kf > 0) for (let d = 0; d < 3; d++) { Kd[p * 36 + d * 7] += kf; Kd[i * 36 + d * 7] += kf; } // soil along it, lumped to its ends
+    const kf = opts.KG ? 0 : F.fnd[i] * L / 2; if (kf > 0) for (let d = 0; d < 3; d++) { Kd[p * 36 + d * 7] += kf; Kd[i * 36 + d * 7] += kf; } // soil along it, lumped to its ends
   }
   return { Kd, Ko, R: Rs, L: Ls };
 }
@@ -92,8 +104,11 @@ function cholSolve(A, o, b, bo) { // b ← A⁻¹ b with A's Cholesky factor at 
 // factor: block elimination from the tips (highest index) toward the roots. Returns null and the first node that is not
 // held (no path to a support) when the structure is a mechanism. A clamped dof (sup = Infinity) is removed exactly, not
 // by a penalty spring, so clamps cost no accuracy.
-export function factor(F, S = assemble(F)) {
+// opts.M, opts.c: factor K + c·M instead (M block-diagonal per node, from massBlocks), for implicit time steps and
+// shifted eigen-solves
+export function factor(F, S = assemble(F), opts = {}) {
   const n = F.n, D = Float64Array.from(S.Kd), Ko = Float64Array.from(S.Ko), Lm = new Float64Array(n * 36), col = new Float64Array(6), held = new Uint8Array(n * 6);
+  if (opts.M) for (let q = 0; q < n * 36; q++) D[q] += opts.c * opts.M[q];
   for (let i = 0; i < n; i++) for (let d = 0; d < 6; d++) { const ks = F.sup[i * 6 + d]; if (ks === Infinity) held[i * 6 + d] = 1; else if (ks) D[i * 36 + d * 7] += ks; }
   for (let i = n - 1; i >= 0; i--) {
     for (let d = 0; d < 6; d++) if (held[i * 6 + d]) { // clamped exactly: this dof is 0, its row and column drop out
@@ -104,7 +119,7 @@ export function factor(F, S = assemble(F)) {
     for (let c = 0; c < 6; c++) { for (let r = 0; r < 6; r++) col[r] = Ko[i * 36 + r * 6 + c]; cholSolve(D, i * 36, col, 0); for (let r = 0; r < 6; r++) Lm[i * 36 + r * 6 + c] = col[r]; } // Lm = D_i⁻¹ K_ip
     for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) { let s = 0; for (let r = 0; r < 6; r++) s += Ko[i * 36 + r * 6 + a] * Lm[i * 36 + r * 6 + b]; D[p * 36 + a * 6 + b] -= s; } // D_p −= K_pi D_i⁻¹ K_ip
   }
-  return { ok: true, n, par: F.par, D, Lm, S, held };
+  return { ok: true, n, par: F.par, D, Lm, S, held, F, M: opts.M, c: opts.c || 0 };
 }
 
 // solve K x = b (b: 6n loads [Fx Fy Fz Mx My Mz] per node); returns x (6n: displacements and rotations; 0 where held)
@@ -185,4 +200,125 @@ export function fromSegments(segs, { maxEl = 0.25 } = {}) {
     F.r[i] = Math.max(P.r, 2e-4); F.E[i] = segs.E[P.s]; F.G[i] = segs.G[P.s]; F.rho[i] = segs.rho[P.s]; F.fnd[i] = segs.fnd ? segs.fnd[P.s] : 0; F.seg[i] = P.s; F.u[i] = P.u;
   }
   return { F, nodesOf };
+}
+
+// ---- mass, modes and the response to a force (step 2)
+
+// lumped mass as one 6×6 block per node: each element's mass split between its ends, with the rotary inertia of each
+// half (about its end, and of the section) and its polar inertia in twist. extra[i]: kg carried at node i (leaves, fruit).
+export function massBlocks(F, S, extra = null) {
+  const n = F.n, Mb = new Float64Array(n * 36), loc = [0, 0, 0];
+  const addRot = (nd, R, a, b) => { // Rᵀ diag(a, b, b) R into the rotational block of node nd
+    loc[0] = a; loc[1] = b; loc[2] = b;
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let p = 0; p < 3; p++) s += R[p * 3 + i] * loc[p] * R[p * 3 + j]; Mb[nd * 36 + (3 + i) * 6 + 3 + j] += s; }
+  };
+  for (let i = 0; i < n; i++) {
+    const p = F.par[i]; if (p < 0) continue; const L = S.L[i], r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, m = F.rho[i] * A * L, R = S.R.subarray(i * 9, i * 9 + 9);
+    for (const nd of [p, i]) { for (let d = 0; d < 3; d++) Mb[nd * 36 + d * 7] += m / 2; addRot(nd, R, F.rho[i] * 2 * I * L / 2, m * L * L / 24 + F.rho[i] * I * L / 2); }
+  }
+  if (extra) for (let i = 0; i < n; i++) for (let d = 0; d < 3; d++) Mb[i * 36 + d * 7] += extra[i];
+  return Mb;
+}
+export function mulBlocks(Mb, x, out = new Float64Array(x.length)) {
+  const n = x.length / 6;
+  for (let i = 0; i < n; i++) for (let a = 0; a < 6; a++) { let s = 0; for (let b = 0; b < 6; b++) s += Mb[i * 36 + a * 6 + b] * x[i * 6 + b]; out[i * 6 + a] = s; }
+  return out;
+}
+
+// symmetric eigen-decomposition of a small dense matrix (cyclic Jacobi); returns { val, vec (columns) }
+function jacobi(A, q) {
+  A = Float64Array.from(A); const V = new Float64Array(q * q); for (let i = 0; i < q; i++) V[i * q + i] = 1;
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0; for (let i = 0; i < q; i++) for (let j = i + 1; j < q; j++) off += A[i * q + j] ** 2;
+    if (off < 1e-30 * (1 + A.reduce((s, v, k) => (k % (q + 1) === 0 ? s + v * v : s), 0))) break;
+    for (let p = 0; p < q; p++) for (let r = p + 1; r < q; r++) {
+      const apr = A[p * q + r]; if (Math.abs(apr) < 1e-300) continue;
+      const th = (A[r * q + r] - A[p * q + p]) / (2 * apr), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), sn = t * c;
+      for (let k = 0; k < q; k++) { const akp = A[k * q + p], akr = A[k * q + r]; A[k * q + p] = c * akp - sn * akr; A[k * q + r] = sn * akp + c * akr; }
+      for (let k = 0; k < q; k++) { const apk = A[p * q + k], ark = A[r * q + k]; A[p * q + k] = c * apk - sn * ark; A[r * q + k] = sn * apk + c * ark; }
+      for (let k = 0; k < q; k++) { const vkp = V[k * q + p], vkr = V[k * q + r]; V[k * q + p] = c * vkp - sn * vkr; V[k * q + r] = sn * vkp + c * vkr; }
+    }
+  }
+  return { val: Array.from({ length: q }, (_, i) => A[i * q + i]), vec: V };
+}
+
+// the lowest p modes of K φ = ω² M φ by block Lanczos on K⁻¹M (one solve with the factorization per Krylov vector),
+// with full M-orthogonalization and Rayleigh–Ritz on the whole basis. Blocks of 4 vectors, so near-equal pairs (the
+// two bending planes of a round stem) are both found. The p lowest Ritz pairs are returned whether or not each has
+// converged: they are M- and K-orthogonal, so the modal equations decouple exactly within the basis, and Krylov
+// vectors carry the forced response well (Wilson's load-dependent Ritz vectors). nconv: how many leading pairs have a
+// residual |Kφ − ω²Mφ| / |ω²Mφ| under tol, i.e. are true modes. A tree's low spectrum is dense (one cluster per limb),
+// so the last few of p are usually Ritz vectors, not modes. maxRuns > 1 grows the basis until all p converge.
+// Returns ω (rad/s, ascending), φ (p × 6n, M-normalised: φᵀMφ = 1), nconv and the basis size. A structure without supports has rigid-body
+// modes: factor K + c·M then (the ω returned are then of K + cM; subtract c from ω²).
+export function modes(Fa, Mb, p, { tol = 1e-4, block = 4, m = Math.max(4 * p, 40), maxRuns = 1, seed = 1 } = {}) {
+  const N6 = Fa.n * 6; let rs = seed >>> 0 || 1; const rnd = () => ((rs = (Math.imul(rs, 1103515245) + 12345) >>> 0) / 4294967296 - 0.5);
+  const dotv = (a, b) => { let s = 0; for (let k = 0; k < N6; k++) s += a[k] * b[k]; return s; };
+  let start = Array.from({ length: block }, (_, j) => { const v = new Float64Array(N6); for (let k = 0; k < N6; k++) v[k] = Fa.held[k] ? 0 : j === 0 ? 1 : rnd(); return v; });
+  let out = null, basis = 0;
+  for (let run = 0; run < maxRuns; run++, m = Math.ceil(m * 1.5)) {
+    const Q = [], MQ = [], W = [];
+    const addVec = (v) => { // M-orthogonalize against the basis (twice), normalise; false if nothing new is left
+      for (let pass = 0; pass < 2; pass++) for (let j = 0; j < Q.length; j++) { const c = dotv(v, MQ[j]); if (c) for (let k = 0; k < N6; k++) v[k] -= c * Q[j][k]; }
+      const Mv = mulBlocks(Mb, v), nn = Math.sqrt(Math.max(0, dotv(v, Mv))); if (!(nn > 1e-300)) return false;
+      const before = Math.sqrt(Math.max(0, dotv(v, v))); if (before === 0) return false;
+      for (let k = 0; k < N6; k++) { v[k] /= nn; Mv[k] /= nn; } Q.push(v); MQ.push(Mv); return true;
+    };
+    let cur = []; for (const v of start) { const c = Float64Array.from(v); if (addVec(c)) cur.push(Q.length - 1); }
+    while (Q.length < m && cur.length) {
+      const next = [];
+      for (const j of cur) { const w = solve(Fa, MQ[j]); W[j] = Float64Array.from(w); if (Q.length >= m) continue; if (addVec(w)) next.push(Q.length - 1); else { const r = new Float64Array(N6); for (let k = 0; k < N6; k++) r[k] = Fa.held[k] ? 0 : rnd(); if (addVec(r)) next.push(Q.length - 1); } }
+      cur = next;
+    }
+    for (let j = 0; j < Q.length; j++) if (!W[j]) W[j] = solve(Fa, MQ[j]);
+    const q = Q.length, A = new Float64Array(q * q); // A = Qᵀ M K⁻¹ M Q: eigenvalues 1/ω²
+    for (let i = 0; i < q; i++) for (let j = i; j < q; j++) A[i * q + j] = A[j * q + i] = dotv(MQ[i], W[j]);
+    const { val, vec } = jacobi(A, q), ord = val.map((v, i) => i).sort((a, b) => val[b] - val[a]); // largest 1/ω² first
+    const want = Math.min(p, q), phi = new Float64Array(p * N6), w = new Float64Array(p), ritz = [];
+    let conv = true, nconv = 0;
+    for (let c = 0; c < want; c++) {
+      const z = ord[c], v = new Float64Array(N6); for (let i = 0; i < q; i++) { const zi = vec[i * q + z]; if (zi) for (let k = 0; k < N6; k++) v[k] += zi * Q[i][k]; }
+      const Mx = mulBlocks(Mb, v), nn = Math.sqrt(dotv(v, Mx)); for (let k = 0; k < N6; k++) { v[k] /= nn; Mx[k] /= nn; }
+      const lam = 1 / val[z], Kx = mulK(Fa.F, Fa.S, v); let rn = 0, mn = 0;
+      for (let k = 0; k < N6; k++) { if (Fa.held[k]) continue; const sp = Fa.F.sup[k]; const kx = Kx[k] + (sp && sp !== Infinity ? sp * v[k] : 0) + (Fa.M ? Fa.c * Mx[k] : 0); rn += (kx - lam * Mx[k]) ** 2; mn += (lam * Mx[k]) ** 2; }
+      if (!(rn <= tol * tol * mn)) conv = false; else if (conv) nconv++;
+      phi.set(v, c * N6); w[c] = Math.sqrt(Math.max(0, lam)); ritz.push(v);
+    }
+    out = { p, n6: N6, w, phi, basis: q, runs: run + 1, converged: conv, nconv }; basis = q;
+    if (conv) break;
+    start = ritz.slice(0, Math.max(block, Math.min(ritz.length, block * 2)));
+  }
+  return out;
+}
+
+// the static response the modes leave out (residual flexibility): K⁻¹ b − Σ φ_j φ_jᵀ b / ω_j². Added to the modal
+// motion it gives the exact static deflection under b, and the local give at a contact that a few modes miss.
+export function residual(Fa, Md, b) {
+  const x = solve(Fa, b), N6 = Md.n6;
+  for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < N6; k++) s += Md.phi[j * N6 + k] * b[k]; s /= Md.w[j] ** 2; for (let k = 0; k < N6; k++) x[k] -= s * Md.phi[j * N6 + k]; }
+  return x;
+}
+
+// modal state: q, q̇ per mode, advanced exactly over dt with the modal forces f held constant (damping ratio zeta)
+export function modalStep(Md, st, f, dt, zeta) {
+  for (let j = 0; j < Md.p; j++) {
+    const w = Md.w[j], z = typeof zeta === 'number' ? zeta : zeta[j], x0 = st.q[j] - f[j] / (w * w), v0 = st.v[j];
+    if (z < 1) {
+      const wd = w * Math.sqrt(1 - z * z), e = Math.exp(-z * w * dt), c = Math.cos(wd * dt), s = Math.sin(wd * dt);
+      st.q[j] = e * (x0 * (c + z * w / wd * s) + v0 * s / wd) + f[j] / (w * w);
+      st.v[j] = e * (v0 * (c - z * w / wd * s) - x0 * w * w / wd * s);
+    } else { const e = Math.exp(-w * dt); st.q[j] = e * (x0 + (v0 + w * x0) * dt) + f[j] / (w * w); st.v[j] = e * (v0 - w * (v0 + w * x0) * dt); } // critically damped (or over: treated as critical)
+  }
+}
+export function modalForces(Md, b, out = new Float64Array(Md.p)) { const N6 = Md.n6; for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < N6; k++) s += Md.phi[j * N6 + k] * b[k]; out[j] = s; } return out; }
+
+// y = K x with the assembled blocks (no supports): for checks and for buckling / geometric-stiffness products
+export function mulK(F, S, x, out = new Float64Array(x.length)) {
+  out.fill(0);
+  for (let i = 0; i < F.n; i++) {
+    for (let a = 0; a < 6; a++) { let s = 0; for (let b = 0; b < 6; b++) s += S.Kd[i * 36 + a * 6 + b] * x[i * 6 + b]; out[i * 6 + a] += s; }
+    const p = F.par[i]; if (p < 0) continue;
+    for (let a = 0; a < 6; a++) { let s = 0, t = 0; for (let b = 0; b < 6; b++) { s += S.Ko[i * 36 + a * 6 + b] * x[p * 6 + b]; t += S.Ko[i * 36 + b * 6 + a] * x[i * 6 + b]; } out[i * 6 + a] += s; out[p * 6 + a] += t; }
+  }
+  return out;
 }

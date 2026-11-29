@@ -1,8 +1,8 @@
 # Physics v2: one structural model, queried per contact
 
 This replaces the per-branch modal model (`src/modal.js`, docs/physics.md "Modal plants"), the label-specific
-break rules and the rigid-body worker, step by step. Status: **step 1 done** (the frame solver, tested in Node; not yet
-used by the game).
+break rules and the rigid-body worker, step by step. Status: **steps 1 and 2 done** (the frame solver; modes and the
+response to a force), tested in Node, not yet used by the game.
 
 ## Why the model in physics.md is replaced
 
@@ -103,7 +103,7 @@ Where breaks happen:
 
 ## Steps
 1. **Frame solver**, a standalone module tested in Node against textbook results and timed on generated trees. Done.
-2. **Modes and residual flexibility**, with gravity's geometric stiffness, checked against full dynamic solves.
+2. **Modes and residual flexibility**, with gravity's geometric stiffness, checked against full dynamic solves. Done.
 3. **The outcome query across a whole forest** under a standard push: a histogram of outcomes and break locations,
    before anything touches the game.
 4. **Into the game**, replacing `modal.js` and the label-specific paths; then the player's affordances.
@@ -163,3 +163,76 @@ small. Peak self-weight stresses at 5–8 % of MOR are plausible for trees (they
 their own weight); that is a sanity check, not a validation. Materials here are the generator's green-wood values with
 G = E/15 (wood's shear modulus along the grain is roughly 1/12–1/20 of E), and green wood's density taken as twice its
 specific gravity × 1000 for the water it holds. Both are rough and set at the generation boundary.
+
+## Step 2: modes and the response to a force
+
+Added to `src/frame.js`:
+- `massBlocks`: lumped mass, one 6×6 block per node. Each element's mass is split between its ends, with each half's
+  rotary inertia and its polar inertia in twist. Extra mass per node (foliage) is added.
+- Geometric stiffness (`assemble(F, { N })`): each element's axial force (tension positive; from `memberForces` under
+  gravity) stiffens or softens its bending.
+- `modes`: block Lanczos on K⁻¹M (blocks of 4, so both bending planes of a round stem are found), full
+  M-orthogonalization, Rayleigh–Ritz on the whole basis (48 vectors by default). It reports how many of the returned
+  pairs are converged modes (residual |Kφ − ω²Mφ| / |ω²Mφ| < 1e-4).
+- `residual`: the static response the modes leave out, K⁻¹f − Σ φφᵀf / ω².
+- `modalStep`, `modalForces`: the exact damped-oscillator update per mode for a force held over the step.
+
+`src/plant-frame.js` is the generation boundary: a grown plant becomes a frame of numbers, and it is the only place
+species and segment state are read. The material rules are in its header, all rough; foliage is 0.1·s² kg per leaf
+card of size s.
+
+**Checks** (`node tools/modes-test.mjs`):
+
+| check | relative error | tolerance |
+|---|---|---|
+| cantilever bending modes 1–6 (each plane), Euler–Bernoulli βL = 1.8751, 4.6941, 7.8548 (60 elements) | 2.5e-4, 1.3e-3, 2.8e-3 | 3e-3 |
+| cantilever first twist, (π/2L)√(G/ρ) | 2.9e-5 | 3e-3 |
+| modes M-orthonormal | 7e-16 | 1e-8 |
+| column buckling load π²EI/4L² (from the geometric stiffness) | 3.3e-9 | 1e-3 |
+
+The bending error grows with mode number as expected for lumped mass at fixed element length. A column at 60 % of its
+buckling load sways at 0.647 of its unloaded frequency (√0.4 = 0.632 would be exact for a pinned column).
+
+**A finding: a tree's low spectrum is dense.** A 4 cm fir has 12 modes between 1.29 and 3.31 Hz, roughly one cluster
+per limb. The first few converge in a 48-vector basis; the rest need hundreds. Converged modes turn out not to matter
+for the motion. Any Rayleigh–Ritz basis decouples the equations exactly within itself, and Krylov vectors are known to
+carry a forced response well (Wilson's load-dependent Ritz vectors, 1982). So the game uses the lowest Ritz pairs of
+the basis whether or not each is a converged mode, and the test below judges them by the response.
+
+**The response to a push against a full solve.** A 4 cm fir with foliage; 20 N across a twig end high in the crown,
+ramped on over 0.1 s, held to 0.8 s, let go over 0.05 s, free to 1.6 s. Undamped. Reference: implicit time stepping of
+every degree of freedom (Newmark average acceleration, dt = 0.2 ms). Error: root-mean-square difference over the run,
+divided by the reference's peak.
+
+| Ritz pairs | model | contact point | stem top | cost per tree per frame |
+|---|---|---|---|---|
+| 6 | modes only | 19.8 % | 8.5 % | under 1 µs |
+| 6 | modes + residual | 1.8 % | 2.3 % | under 1 µs |
+| 12 | modes only | 19.6 % | 8.2 % | under 1 µs |
+| 12 | modes + residual | 1.8 % | 2.4 % | under 1 µs |
+| 24 | modes only | 18.3 % | 6.4 % | under 1 µs |
+| 24 | modes + residual | 1.5 % | 2.0 % | under 1 µs |
+| full solve | all DOF | peak 81.8 cm | peak 69.3 cm | 83 µs per 0.2 ms step |
+
+The static deflection under the same 20 N is 52.9 cm at the twig and 39.0 cm at the stem top, so the push overshoots
+by about half when it comes on. Without the residual a few modes miss a fifth of the motion at the contact. With it,
+even 6 pairs are within 2 % everywhere. The per-frame cost is the modal update alone; drawing the pose (p × 6 numbers
+per node) is not yet measured.
+
+**Grown trees** (with foliage; modes from a 48-vector basis):
+
+| tree | nodes | mass | foliage | first 4 modes | with gravity's stiffness | 12th pair | modes |
+|---|---|---|---|---|---|---|---|
+| fir, 4 cm dbh | 310 | 5.1 kg | 2.5 kg | 1.29, 1.30, 2.09, 2.62 Hz | 1.25, 1.25, 2.08, 2.59 Hz | 3.3 Hz | 53 ms |
+| maple, 12 cm | 366 | 64.6 kg | 2.1 kg | 1.45, 1.49, 2.34, 2.44 Hz | 1.42, 1.46, 2.31, 2.42 Hz | 5.2 Hz | 61 ms |
+| fir, 30 cm | 1,844 | 567 kg | 22 kg | 0.88, 0.88, 2.07, 2.16 Hz | 0.86, 0.86, 2.05, 2.16 Hz | 2.4 Hz | 193 ms |
+
+- Gravity's geometric stiffness lowers these frequencies by 1–3 %: small for trees this shape, but cheap, so it stays.
+- Conjecture: the foliage mass is low (22 kg on a 30 cm fir), and sway frequencies would come down with more. To be
+  checked against published crown masses and field sway frequencies before any tuning.
+- 50–200 ms per tree is fine in a worker as trees come within range, not on the main thread.
+
+**Open for step 4:** on a large tree, a touched twig's own motion is almost all in the residual, which is
+quasi-static: the twig follows the push and springs back with no ringing of its own. If that looks dead, the remedy
+within this design is a few load-dependent Ritz vectors started from the contact force itself (K⁻¹f, then K⁻¹MK⁻¹f,
+...; about one solve each) added to that tree's basis while the contact lasts.

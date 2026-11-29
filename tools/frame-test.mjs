@@ -2,6 +2,7 @@
 // Each check prints measured, expected and the relative error; the run fails if any is off by more than its tolerance.
 import * as FR from '../src/frame.js';
 import * as PL from '../src/plants.js';
+import { plantFrame as plantFrame0 } from '../src/plant-frame.js';
 
 let fails = 0;
 const rows = [];
@@ -129,14 +130,7 @@ function randomTree(n) {
 }
 
 // 8. a grown tree from the game's generator: built, solved under its own weight and a push, and timed
-const wood = (sp) => PL.ARCH[sp].wood;
-function plantFrame(P, maxEl) {
-  const W = wood(P.sp), n = P.n, segs = { n, par: P.par, p0: P.p0, p1: P.p1, r0: P.r0, r1: P.r1, E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n) };
-  for (let s = 0; s < n; s++) { const dry = P.st[s] !== PL.LIVE; segs.E[s] = W.E * 1e9 * (dry ? 1.25 : 1); segs.G[s] = segs.E[s] / 15; segs.rho[s] = W.sg * 1000 * (dry ? 1.1 : 2); }
-  const { F, nodesOf } = FR.fromSegments(segs, { maxEl });
-  for (let d = 0; d < 6; d++) F.sup[d] = Infinity; // welded into the soil at the collar
-  return { F, nodesOf };
-}
+const wood = (sp) => PL.ARCH[sp].wood, plantFrame = (P, maxEl) => plantFrame0(P, { maxEl, foliage: false });
 const timing = [];
 for (const [sp, d] of [[0, 4], [2, 12], [0, 30]]) {
   const h = 1.3 + d * 0.55, P = PL.growPlant({ sp, d, h, crownLen: h * 0.6, cr: 0.4 + d * 0.06, seed: 7 });
