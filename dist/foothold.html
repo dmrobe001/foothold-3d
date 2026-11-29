@@ -3477,7 +3477,7 @@ function fromResult(R, ws) {
   for (let j = 0; j < m; j++) nodesOf.push({ ids: R.nodeIds.subarray(R.nodeStart[j], R.nodeStart[j + 1]), us: R.nodeUs.subarray(R.nodeStart[j], R.nodeStart[j + 1]) });
   const Fa = R.rigid ? { ok: false } : { ok: true, n: F.n, par: F.par, D: R.Fa.D, Lm: R.Fa.Lm, held: R.Fa.held };
   const S = { n, m, keep: R.keep, map: R.map, segPar: R.segPar, ws, F, nodesOf, T: { S: { R: R.R, L: R.L, Kd: R.Kd, Ko: R.Ko }, Fa, fg: R.fg }, Mb: R.Mb, rigid: R.rigid,
-    vec: [], Mv: [], w: [], z: [], q: [], v: [], att: [], cols: new Map(), force: new Map(), loads: [], awake: true, quiet: 0,
+    vec: [], vmax: [], Mv: [], w: [], z: [], q: [], v: [], att: [], cols: new Map(), force: new Map(), loads: [], awake: true, quiet: 0,
     a2: new Float32Array(n * 3), qt: new Float32Array(n * 4), D: new Float32Array(n * 4), u: null, broken: [], C3: R.C3, KA: [] };
   for (let s = 0; s < n; s++) { S.qt[s * 4 + 3] = 1; for (let d = 0; d < 3; d++) S.a2[s * 3 + d] = ws[s * 7 + d]; }
   S.leaf = new Float64Array(F.n); if (R.extra) S.leaf.set(R.extra);
@@ -3494,9 +3494,10 @@ function build(spec, p = 12) { return fromResult(SC.buildJob(makeJob(spec, p)), 
 // a vector into the basis: its M-product, frequency, damping by its foliage share
 function leafShare(S, v) { let lf = 0; for (let i = 0; i < S.F.n; i++) if (S.leaf[i]) lf += S.leaf[i] * (v[i * 6] ** 2 + v[i * 6 + 1] ** 2 + v[i * 6 + 2] ** 2); return lf; }
 function addVec(S, v, w, att, node = -1) {
+  let vm = 0; for (let k = 0; k < v.length; k++) vm = Math.max(vm, Math.abs(v[k])); S.vmax.push(vm);
   S.vec.push(v); S.KA.push(null); S.Mv.push(FR.mulBlocks(S.Mb, v)); S.w.push(w); S.z.push(Math.min(0.9, DAMP.wood + DAMP.leaf * leafShare(S, v))); S.q.push(0); S.v.push(0); S.att.push(att ? { node } : null);
 }
-function dropVec(S, i) { for (const k of ['vec', 'KA', 'Mv', 'w', 'z', 'q', 'v', 'att']) S[k].splice(i, 1); }
+function dropVec(S, i) { for (const k of ['vec', 'vmax', 'KA', 'Mv', 'w', 'z', 'q', 'v', 'att']) S[k].splice(i, 1); }
 const dot = (a, b) => { let s = 0; for (let k = 0; k < a.length; k++) s += a[k] * b[k]; return s; };
 
 // unit-load solutions at a node (3 solves, cached): displacement fields for unit forces along x, y, z
@@ -3529,6 +3530,7 @@ function attach(S, node, n) {
     const v = new Float64Array(N6), kv = new Float64Array(N6); let qa = 0, va = 0, best = -1, bn = nodes[0];
     for (let a = 0; a < k; a++) { const t = vec[a * k + c]; if (t) for (let e = 0; e < N6; e++) { v[e] += t * old[a][e]; kv[e] += t * KA[a][e]; } qa += t * q0[a]; va += t * v0[a]; if (Math.abs(t) > best) { best = Math.abs(t); bn = nodes[a]; } }
     S.KA[i] = kv; // (K of a combination is the combination of the Ks)
+    { let vm = 0; for (let e = 0; e < N6; e++) vm = Math.max(vm, Math.abs(v[e])); S.vmax[i] = vm; }
     S.vec[i] = v; S.Mv[i] = FR.mulBlocks(S.Mb, v); S.w[i] = Math.sqrt(Math.max(1e-6, val[c])); S.z[i] = Math.min(0.9, DAMP.wood + DAMP.leaf * leafShare(S, v)); S.q[i] = qa; S.v[i] = va; S.att[i] = { node: bn };
   });
 }
@@ -3566,8 +3568,11 @@ function step(S, dt, contacts, loads = []) {
   const fm = new Float64Array(nb);
   for (const e of cs) if (e.f > 0) { const a = proj(e.node, e.n); for (let b = 0; b < nb; b++) fm[b] += a[b] * e.f; }
   for (const l of S.loads) for (let b = 0; b < nb; b++) { const v = S.vec[b], o = l.node * 6; fm[b] += v[o] * l.F[0] + v[o + 1] * l.F[1] + v[o + 2] * l.F[2]; }
-  for (let b = 0; b < nb; b++) { const st = { q: [S.q[b]], v: [S.v[b]] }; FR.modalStep({ p: 1, w: [S.w[b]] }, st, [fm[b]], dt, S.z[b]); S.q[b] = st.q[0]; S.v[b] = st.v[0]; }
-  const u = S.u; u.fill(0); for (let b = 0; b < nb; b++) { const a = S.q[b], v = S.vec[b]; if (a) for (let e = 0; e < N6; e++) u[e] += a * v[e]; }
+  for (let b = 0; b < nb; b++) { // the exact damped update with the force held (as FR.modalStep), inline
+    const w = S.w[b], z = Math.min(S.z[b], 0.999), x0 = S.q[b] - fm[b] / (w * w), v0 = S.v[b], wd = w * Math.sqrt(1 - z * z), e = Math.exp(-z * w * dt), c = Math.cos(wd * dt), sn = Math.sin(wd * dt);
+    S.q[b] = e * (x0 * (c + z * w / wd * sn) + v0 * sn / wd) + fm[b] / (w * w); S.v[b] = e * (v0 * (c - z * w / wd * sn) - x0 * w * w / wd * sn);
+  }
+  const u = S.u; u.fill(0); for (let b = 0; b < nb; b++) { const a = S.q[b], v = S.vec[b]; if (Math.abs(a) * S.vmax[b] > 1e-5) for (let e = 0; e < N6; e++) u[e] += a * v[e]; } // (a vector moving nothing by a hundredth of a millimetre is left out)
   // stresses along each contact's (or load's) path to the support
   if (k || S.loads.length) {
     const seen = new Uint8Array(F.n), fu = new Float64Array(12);
@@ -4917,8 +4922,8 @@ function treeSegs(rec) { // world segments of the tree's graph, cached: [x0,y0,z
   }
   return (rec.ws = ws);
 }
-function removeSolid(o) {
-  for (const M of [solidsAll, solidsRock]) if (M) for (const a of M.values()) { const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); }
+function removeSolid(o) { // (from the cells it was added to; before addSolid kept them, every cell was searched)
+  for (const M of [solidsAll, solidsRock]) if (M) { if (o._ck) { for (const key of o._ck) { const a = M.get(key); if (!a) continue; const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); } } else for (const a of M.values()) { const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); } }
   for (const F of [fineAll, fineRock]) if (F) for (const key of o._fk || []) { const a = F.get(key); if (!a) continue; const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); }
 }
 // thick low limbs become solids, tapered like logs, so the body ducks under, steps over or stands on them
@@ -6980,16 +6985,17 @@ function addSolid(o, r) {
   if (solidSink) solidSink.push(o);
   const maps = isPlantSolid(o) ? [solidsAll] : [solidsAll, solidsRock]; // the rock-only map leaves plant matter out
   o._fk = fineKeys(o); for (const F of isPlantSolid(o) ? [fineAll] : [fineAll, fineRock]) for (const k of o._fk) { let a = F.get(k); if (!a) F.set(k, (a = [])); a.push(o); }
+  o._ck = [];
   if (o.kind === 'mesh' || o.kind === 'box') { // every 8 m cell the world box touches
     for (let ci = Math.floor((o.x0 + HALF) / 8); ci <= Math.floor((o.x1 + HALF) / 8); ci++)
       for (let cj = Math.floor((o.z0 + HALF) / 8); cj <= Math.floor((o.z1 + HALF) / 8); cj++) {
-        const k = ci * 4096 + cj; for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
+        const k = ci * 4096 + cj; o._ck.push(k); for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
       }
     return;
   }
   const seen = new Set();
   for (const [ox, oz] of [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, -r], [r, -r], [-r, r]]) {
-    const k = ckey8(o.x + ox, o.z + oz); if (seen.has(k)) continue; seen.add(k);
+    const k = ckey8(o.x + ox, o.z + oz); if (seen.has(k)) continue; seen.add(k); o._ck.push(k);
     for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
   }
 }

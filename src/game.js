@@ -1263,8 +1263,8 @@ function treeSegs(rec) { // world segments of the tree's graph, cached: [x0,y0,z
   }
   return (rec.ws = ws);
 }
-function removeSolid(o) {
-  for (const M of [solidsAll, solidsRock]) if (M) for (const a of M.values()) { const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); }
+function removeSolid(o) { // (from the cells it was added to; before addSolid kept them, every cell was searched)
+  for (const M of [solidsAll, solidsRock]) if (M) { if (o._ck) { for (const key of o._ck) { const a = M.get(key); if (!a) continue; const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); } } else for (const a of M.values()) { const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); } }
   for (const F of [fineAll, fineRock]) if (F) for (const key of o._fk || []) { const a = F.get(key); if (!a) continue; const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); }
 }
 // thick low limbs become solids, tapered like logs, so the body ducks under, steps over or stands on them
@@ -3326,16 +3326,17 @@ function addSolid(o, r) {
   if (solidSink) solidSink.push(o);
   const maps = isPlantSolid(o) ? [solidsAll] : [solidsAll, solidsRock]; // the rock-only map leaves plant matter out
   o._fk = fineKeys(o); for (const F of isPlantSolid(o) ? [fineAll] : [fineAll, fineRock]) for (const k of o._fk) { let a = F.get(k); if (!a) F.set(k, (a = [])); a.push(o); }
+  o._ck = [];
   if (o.kind === 'mesh' || o.kind === 'box') { // every 8 m cell the world box touches
     for (let ci = Math.floor((o.x0 + HALF) / 8); ci <= Math.floor((o.x1 + HALF) / 8); ci++)
       for (let cj = Math.floor((o.z0 + HALF) / 8); cj <= Math.floor((o.z1 + HALF) / 8); cj++) {
-        const k = ci * 4096 + cj; for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
+        const k = ci * 4096 + cj; o._ck.push(k); for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
       }
     return;
   }
   const seen = new Set();
   for (const [ox, oz] of [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, -r], [r, -r], [-r, r]]) {
-    const k = ckey8(o.x + ox, o.z + oz); if (seen.has(k)) continue; seen.add(k);
+    const k = ckey8(o.x + ox, o.z + oz); if (seen.has(k)) continue; seen.add(k); o._ck.push(k);
     for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
   }
 }
