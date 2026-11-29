@@ -2835,259 +2835,726 @@ onmessage = (e) => {
 
 return { PhysicsCore, K_RIGID_F, makeFree, workerSource };
 })();
-// ---- modal ----
-const MD = (() => {
-// Modal plants: every branch of a plant is a cantilever beam with one bending mode, a damped oscillator with an exact
-// update (it cannot blow up, and it cannot gain energy on its own). A branch is a chain of segments of one branching
-// order; its children ride on it (carried by its turn) and pull on it (a deflected child's spring force loads its
-// parent), so pushing a twig shakes the bough it grows from. The pose is a rotation of each segment: the slope of the
-// beam's deflection curve where the segment sits, so large bends turn segments rather than stretch them.
+// ---- structures ----
+const FR = (() => {
+// Frame structures (docs/physics-v2.md): every piece of plant matter is a chain of 3D beam elements meeting at welded
+// nodes, each node with 6 degrees of freedom (3 displacements, 3 small rotations). Nothing here knows what a root, a
+// trunk or a twig is: an element has a length, a radius and a material, and a node may have springs to the ground.
 //
-// Deflection shape (a cantilever under a tip load, normalised to 1 at the tip, s = arc position / length):
-//   φ(s) = s²(3 − s)/2,  slope φ'(s)/L with φ'(s) = 3s(2 − s)/2.
-// Tip stiffness k = 3EI/L³; effective mass m = Σ (segment and carried mass) · φ(s)²; ω = √(k/m).
-// A point force F at s acts on the mode as F·φ(s); the stiffness felt at s is k/φ(s)².
-const phi = (s) => s * s * (3 - s) / 2, dphi = (s) => 1.5 * s * (2 - s);
+// The graph is a forest (every node but a root has one parent element), so the stiffness matrix has the forest's own
+// sparsity. Eliminating nodes from the tips toward the roots (children before parents) creates no fill: the factor
+// needs one 6×6 block per node, and a factorization or a solve costs time linear in the number of nodes.
+//
+// Units: SI throughout (m, N, Pa, kg/m³).
+//
+// Node arrays (index order must be parent-first: par[i] < i):
+//   X[3i..]   rest position
+//   par[i]    parent node, -1 for a root
+// Element arrays (the element from par[i] to i, stored on i):
+//   r[i]      radius (m) of the element's circular section
+//   E[i]      Young's modulus along the grain (Pa); G[i] shear modulus (Pa); rho[i] density (kg/m³)
+// Supports (springs from a node to the ground), per node 6 values [kx ky kz krx kry krz]; Infinity = clamped:
+//   sup[6i..]
+// Foundation (soil along an element, N/m per metre of element per metre of displacement), lumped to its two ends:
+//   fnd[i]
+// Strength (for the outcome query): MOR[i] bending strength (Pa), tau[i] shear strength in twist (Pa), brittle[i] 1 if it
+// separates cleanly when it fails (dry wood), 0 if fibres hold it on as a hinge (green wood), crotch[i] 1 if the element
+// leaves a fork as a weak near-equal partner (its failure is at the fork), collar[i] 1 if it is a branch's strengthened
+// first element (a failure just beyond it leaves a stub)
 
-function parentsFirst(P) {
-  if (P._pf) return P._pf;
-  const kids = Array.from({ length: P.n }, () => []); for (let i = 0; i < P.n; i++) if (P.par[i] >= 0) kids[P.par[i]].push(i);
-  const out = [], st = []; for (let i = 0; i < P.n; i++) if (!(P.par[i] >= 0)) st.push(i);
-  while (st.length) { const i = st.pop(); out.push(i); for (const c of kids[i]) st.push(c); }
-  return (P._pf = Int32Array.from(out));
+function create(n) {
+  return { n, X: new Float64Array(n * 3), par: new Int32Array(n).fill(-1), r: new Float64Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), sup: new Float64Array(n * 6), fnd: new Float64Array(n), seg: new Int32Array(n).fill(-1), u: new Float64Array(n), MOR: new Float64Array(n).fill(Infinity), tau: new Float64Array(n).fill(Infinity), brittle: new Uint8Array(n), crotch: new Uint8Array(n), collar: new Uint8Array(n) };
 }
 
-// P: graph { n, par, ord }; ws: world segments [ax,ay,az,bx,by,bz,r] per node; o: { valid(i), fixed(i), E (Pa), MOR (Pa),
-// rho, dry(i), leafy (extra mass on end branches, as a fraction), zeta }
-function build(P, ws, o) {
-  const n = P.n, order = parentsFirst(P), nodeB = new Int32Array(n).fill(-1), cont = new Int32Array(n).fill(-1), br = [];
-  const live = (i) => i >= 0 && i < n && o.valid(i) && !o.fixed(i) && ws[i * 7 + 6] > 0;
-  for (const i of order) {
-    if (!live(i)) continue;
-    const p = P.par[i];
-    if (live(p) && P.ord[p] === P.ord[i] && cont[p] < 0 && nodeB[p] >= 0) { cont[p] = i; nodeB[i] = nodeB[p]; br[nodeB[p]].nodes.push(i); }
-    else { nodeB[i] = br.length; br.push({ nodes: [i], att: live(p) ? p : -1 }); }
-  }
-  const nb = br.length, s0 = new Float32Array(n), s1 = new Float32Array(n);
-  const M = { n, nb, nodeB, s0, s1, att: new Int32Array(nb), first: new Int32Array(nb), last: new Int32Array(nb), L: new Float32Array(nb), k: new Float32Array(nb), m: new Float32Array(nb),
-    mOwn: new Float32Array(nb), mTot: new Float32Array(nb), mG: new Float32Array(nb), w: new Float32Array(nb), z: new Float32Array(nb), rB: new Float32Array(nb), lim: new Float32Array(nb), dry: new Uint8Array(nb),
-    d0: new Float32Array(nb * 3), u: new Float32Array(nb * 3), v: new Float32Array(nb * 3), Q: new Float32Array(nb * 3), hinge: new Uint8Array(nb), mom: new Float32Array(nb), rho: new Float32Array(n * 3), rhoT: new Uint8Array(n), rhoOn: 0, lq: new Float32Array(n * 4), gone: new Uint8Array(nb), awake: new Uint8Array(nb), quiet: new Float32Array(nb), touched: new Uint8Array(nb), kids: [] };
-  const rho = o.rho ?? 800;
-  br.forEach((B, b) => {
-    const f = B.nodes[0], l = B.nodes[B.nodes.length - 1]; M.first[b] = f; M.last[b] = l; M.att[b] = B.att;
-    let L = 0; const len = B.nodes.map((i) => { const k = i * 7, d = Math.hypot(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]); L += d; return d; }); L = Math.max(L, 1e-3);
-    let acc = 0; B.nodes.forEach((i, j) => { s0[i] = acc / L; acc += len[j]; s1[i] = acc / L; });
-    const dx = ws[l * 7 + 3] - ws[f * 7], dy = ws[l * 7 + 4] - ws[f * 7 + 1], dz = ws[l * 7 + 5] - ws[f * 7 + 2], dl = Math.hypot(dx, dy, dz) || 1;
-    M.d0.set([dx / dl, dy / dl, dz / dl], b * 3);
-    const rb = Math.max(0.001, ws[f * 7 + 6]), rt = Math.max(0.0007, ws[l * 7 + 6]), re = (2 * rb + rt) / 3, dry = o.dry(f);
-    const E = o.E * (dry ? 1.25 : 1), I = Math.PI * re ** 4 / 4;
-    M.L[b] = L; M.rB[b] = rb; M.dry[b] = dry ? 1 : 0; M.k[b] = 3 * E * I / L ** 3;
-    M.lim[b] = o.MOR * (dry ? 1.3 : (o.give ?? 2.5) * Math.min(4, Math.max(1, 0.01 / rb))) * Math.PI * rb ** 3 / 4; // (thin green stems bend into far tighter curves before they fail: up to 4x more below 1 cm radius [rough]) // the bending moment its base can carry: dry wood is stronger but snaps at it; green wood
-    // bends on to about 2.5x the strain of its proportional limit before it fails (soft stems far further: give) [rough, as the rods had it]
-    let m = 0, mo = 0, mg = 0; B.nodes.forEach((i, j) => { const r = Math.max(0.0007, ws[i * 7 + 6]), mi = rho * Math.PI * r * r * len[j], sm = (s0[i] + s1[i]) / 2; mo += mi; m += mi * phi(sm) ** 2; mg += mi * phi(sm); });
-    M.mOwn[b] = mo; M.m[b] = m; M.mG[b] = mg; M.z[b] = o.zeta ?? 0.1;
-  });
-  for (let b = 0; b < nb; b++) M.kids.push([]);
-  for (let b = 0; b < nb; b++) { const a = M.att[b]; if (a >= 0) M.kids[nodeB[a]].push(b); }
-  for (let b = nb - 1; b >= 0; b--) { M.mTot[b] += M.mOwn[b]; const a = M.att[b]; if (a >= 0) M.mTot[nodeB[a]] += M.mTot[b]; } // (children come after parents)
-  for (let b = 0; b < nb; b++) {
-    if (!M.kids[b].length) { M.m[b] *= 1 + (o.leafy ?? 0); M.mG[b] *= 1 + (o.leafy ?? 0); } // leaves and needles on the twigs
-    for (const c of M.kids[b]) { const sa = s1[M.att[c]]; M.m[b] += M.mTot[c] * phi(sa) ** 2; M.mG[b] += M.mTot[c] * phi(sa); }
-    M.w[b] = Math.min(2 * Math.PI * 8, Math.max(2 * Math.PI * 0.35, Math.sqrt(M.k[b] / Math.max(1e-6, M.m[b]))));
-  }
-  return M;
+// local axes of the element a→b: rows e1 (along), e2, e3 (a right-handed frame; any e2 serves a circular section)
+function axes(ax, ay, az, bx, by, bz, R) {
+  let x = bx - ax, y = by - ay, z = bz - az; const L = Math.hypot(x, y, z); x /= L; y /= L; z /= L;
+  let px = 0, py = 1, pz = 0; if (Math.abs(y) > 0.9) { px = 1; py = 0; }
+  let e2x = py * z - pz * y, e2y = pz * x - px * z, e2z = px * y - py * x; const l2 = Math.hypot(e2x, e2y, e2z); e2x /= l2; e2y /= l2; e2z /= l2;
+  const e3x = y * e2z - z * e2y, e3y = z * e2x - x * e2z, e3z = x * e2y - y * e2x;
+  R[0] = x; R[1] = y; R[2] = z; R[3] = e2x; R[4] = e2y; R[5] = e2z; R[6] = e3x; R[7] = e3y; R[8] = e3z;
+  return L;
 }
 
-const _t = [0, 0, 0];
-function qrot(q, j, x, y, z, out) { const qx = q[j], qy = q[j + 1], qz = q[j + 2], qw = q[j + 3], tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x); out[0] = x + qw * tx + qy * tz - qz * ty; out[1] = y + qw * ty + qz * tx - qx * tz; out[2] = z + qw * tz + qx * ty - qy * tx; return out; }
-function qinv(q, j, x, y, z, out) { const qx = -q[j], qy = -q[j + 1], qz = -q[j + 2], qw = q[j + 3], tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x); out[0] = x + qw * tx + qy * tz - qz * ty; out[1] = y + qw * ty + qz * tx - qx * tz; out[2] = z + qw * tz + qx * ty - qy * tx; return out; }
-
-// one step of every branch that moves: children's pull on their parents first (as generalized forces), then the exact damped
-// update about the equilibrium those forces set. Returns the number of branches awake.
-function step(M, dt) {
-  const { nb, u, v, Q, k, m, w, z, d0 } = M;
-  for (let b = nb - 1; b >= 0; b--) { // a deflected child pulls its parent where it grows (k·u at its base), deepest first
-    if (M.gone[b]) continue; const a = M.att[b]; if (a < 0) continue; const pb = M.nodeB[a]; if (pb < 0) continue;
-    const ku = M.hinge[b] ? 0.01 : 1, f = phi(M.s1[a]) * k[b] * ku, o = b * 3, ux = u[o] * f, uy = u[o + 1] * f, uz = u[o + 2] * f;
-    if (ux * ux + uy * uy + uz * uz < 1e-12) continue;
-    Q[pb * 3] += ux; Q[pb * 3 + 1] += uy; Q[pb * 3 + 2] += uz;
-  }
-  if (M.rhoOn) { // local bends spring back (overdamped: the branch's own mode carries the ringing)
-    const f = Math.exp(-dt / 0.3); let on = 0;
-    for (let i = 0; i < M.n; i++) { const o = i * 3; if (!M.rho[o] && !M.rho[o + 1] && !M.rho[o + 2]) continue; if (!M.rhoT[i]) { M.rho[o] *= f; M.rho[o + 1] *= f; M.rho[o + 2] *= f; if (Math.abs(M.rho[o]) + Math.abs(M.rho[o + 1]) + Math.abs(M.rho[o + 2]) < 1e-3) M.rho[o] = M.rho[o + 1] = M.rho[o + 2] = 0; } M.rhoT[i] = 0; on++; }
-    M.rhoOn = on;
-  }
-  let awake = M.rhoOn ? 1 : 0;
-  for (let b = 0; b < nb; b++) {
-    const o = b * 3;
-    if (M.gone[b]) { Q[o] = Q[o + 1] = Q[o + 2] = 0; continue; }
-    if (M.hinge[b]) M.Q[o + 1] -= 9.81 * M.mG[b]; // a branch that gave way hangs under its own weight
-    const kk = k[b] * (M.hinge[b] ? 0.01 : 1), ww = w[b] * (M.hinge[b] ? 0.1 : 1), zz = M.hinge[b] ? 0.35 : z[b], dx = d0[o], dy = d0[o + 1], dz = d0[o + 2];
-    let qx = Q[o], qy = Q[o + 1], qz = Q[o + 2]; const qa = qx * dx + qy * dy + qz * dz; qx -= qa * dx; qy -= qa * dy; qz -= qa * dz; // only across the branch
-    const ex = qx / kk, ey = qy / kk, ez = qz / kk; // the deflection those forces hold it at (a hanging child's weight, a push)
-    if (!M.awake[b]) { if (Math.abs(u[o] - ex) + Math.abs(u[o + 1] - ey) + Math.abs(u[o + 2] - ez) > 2e-4) { M.awake[b] = 1; M.quiet[b] = 0; } else { Q[o] = Q[o + 1] = Q[o + 2] = 0; continue; } } // asleep unless its load moved
-    awake++;
-    const wd = ww * Math.sqrt(1 - zz * zz), e = Math.exp(-zz * ww * dt), c = Math.cos(wd * dt), s = Math.sin(wd * dt), A = c + zz * ww / wd * s, Bv = s / wd, C = -ww * ww / wd * s, D = c - zz * ww / wd * s;
-    let en = 0;
-    for (let d = 0; d < 3; d++) { const x = u[o + d] - [ex, ey, ez][d], vv = v[o + d]; u[o + d] = e * (A * x + Bv * vv) + [ex, ey, ez][d]; v[o + d] = e * (C * x + D * vv); }
-    if (M.hinge[b]) { const ul = Math.hypot(u[o], u[o + 1], u[o + 2]), um = 1.5 * M.L[b]; if (ul > um) { const f = um / ul; for (let d = 0; d < 3; d++) { u[o + d] *= f; v[o + d] *= f; } } } // (hanging: as far as it can fold, no further)
-    const ua = u[o] * dx + u[o + 1] * dy + u[o + 2] * dz, va = v[o] * dx + v[o + 1] * dy + v[o + 2] * dz; for (let d = 0; d < 3; d++) { u[o + d] -= ua * d0[o + d]; v[o + d] -= va * d0[o + d]; }
-    for (let d = 0; d < 3; d++) { const x = u[o + d] - [ex, ey, ez][d]; en += 0.5 * m[b] * v[o + d] ** 2 + 0.5 * kk * x * x; }
-    Q[o] = Q[o + 1] = Q[o + 2] = 0;
-    M.quiet[b] = en < 1e-6 && !M.touched[b] ? M.quiet[b] + dt : 0;
-    if (M.quiet[b] > 0.5) { M.awake[b] = 0; for (let d = 0; d < 3; d++) v[o + d] = 0; } // still for half a second: asleep where it is (at rest, or held by its load)
-    M.touched[b] = 0;
-  }
-  return awake;
+// the 12×12 stiffness of an Euler–Bernoulli beam in local axes, dofs [u1 v1 w1 θx1 θy1 θz1  u2 v2 w2 θx2 θy2 θz2]
+function localK(L, E, G, r, k) {
+  k.fill(0);
+  const A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, J = 2 * I;
+  const a = E * A / L, t = G * J / L, b12 = 12 * E * I / L ** 3, b6 = 6 * E * I / L ** 2, b4 = 4 * E * I / L, b2 = 2 * E * I / L;
+  const s = (i, j, v) => { k[i * 12 + j] = v; k[j * 12 + i] = v; };
+  s(0, 0, a); s(0, 6, -a); s(6, 6, a);
+  s(3, 3, t); s(3, 9, -t); s(9, 9, t);
+  // bending in the local x–y plane (v, θz)
+  s(1, 1, b12); s(1, 5, b6); s(1, 7, -b12); s(1, 11, b6); s(5, 5, b4); s(5, 7, -b6); s(5, 11, b2); s(7, 7, b12); s(7, 11, -b6); s(11, 11, b4);
+  // bending in the local x–z plane (w, θy): the signs flip, since a positive θy turns x toward −z
+  s(2, 2, b12); s(2, 4, -b6); s(2, 8, -b12); s(2, 10, -b6); s(4, 4, b4); s(4, 8, b6); s(4, 10, b2); s(8, 8, b12); s(8, 10, b6); s(10, 10, b4);
+  return k;
 }
 
-// the pose: per node the turn q and where its base is drawn (a2); D: end displacement (xyz) and flag (w: 1 moved, 2 gone)
-function pose(M, P, ws, X, gone) {
-  const n = Math.min(P.n, M.n), A2 = X.a2, Q = X.q, D = X.D, ax = [0, 0, 0];
-  for (const i of parentsFirst(P)) {
-    if (i >= n) continue;
-    const k = i * 7, p = P.par[i], b = M.nodeB[i];
-    let qx = 0, qy = 0, qz = 0, qw = 1;
-    if (p >= 0 && p < n) { qx = Q[p * 4]; qy = Q[p * 4 + 1]; qz = Q[p * 4 + 2]; qw = Q[p * 4 + 3]; qrot(Q, p * 4, ws[k] - ws[p * 7], ws[k + 1] - ws[p * 7 + 1], ws[k + 2] - ws[p * 7 + 2], _t); A2[i * 3] = A2[p * 3] + _t[0]; A2[i * 3 + 1] = A2[p * 3 + 1] + _t[1]; A2[i * 3 + 2] = A2[p * 3 + 2] + _t[2]; }
-    else { A2[i * 3] = ws[k]; A2[i * 3 + 1] = ws[k + 1]; A2[i * 3 + 2] = ws[k + 2]; }
-    let lx = 0, ly = 0, lz = 0, lw = 1; // the local bends of this branch up to here (each segment's own, carried along the branch)
-    if (b >= 0 && !M.gone[b]) { const pp = P.par[i], LQ = M.lq; if (pp >= 0 && pp < n && M.nodeB[pp] === b) { lx = LQ[pp * 4]; ly = LQ[pp * 4 + 1]; lz = LQ[pp * 4 + 2]; lw = LQ[pp * 4 + 3]; }
-      const ro = i * 3, rx = M.rho[ro], ry = M.rho[ro + 1], rz = M.rho[ro + 2], ra = Math.hypot(rx, ry, rz);
-      if (ra > 1e-6) { const sh = Math.sin(ra / 2) / ra, ax2 = rx * sh, ay2 = ry * sh, az2 = rz * sh, aw2 = Math.cos(ra / 2); const nx2 = lw * ax2 + lx * aw2 + ly * az2 - lz * ay2, ny2 = lw * ay2 - lx * az2 + ly * aw2 + lz * ax2, nz2 = lw * az2 + lx * ay2 - ly * ax2 + lz * aw2, nw2 = lw * aw2 - lx * ax2 - ly * ay2 - lz * az2; lx = nx2; ly = ny2; lz = nz2; lw = nw2; }
-      LQ[i * 4] = lx; LQ[i * 4 + 1] = ly; LQ[i * 4 + 2] = lz; LQ[i * 4 + 3] = lw; }
-    if (b >= 0 && !M.gone[b]) { // its own bend: the slope of the branch's deflection where it sits, turned with whatever carries the branch
-      const o = b * 3, ux = M.u[o], uy = M.u[o + 1], uz = M.u[o + 2], ul = Math.hypot(ux, uy, uz);
-      if (ul > 1e-7) {
-        const a = M.att[b]; let bx = 0, by = 0, bz = 0, bw = 1; if (a >= 0) { bx = Q[a * 4]; by = Q[a * 4 + 1]; bz = Q[a * 4 + 2]; bw = Q[a * 4 + 3]; }
-        const th = Math.min(1.5, ul / M.L[b] * dphi((M.s0[i] + M.s1[i]) / 2)), dx = M.d0[o], dy = M.d0[o + 1], dz = M.d0[o + 2];
-        ax[0] = dy * uz - dz * uy; ax[1] = dz * ux - dx * uz; ax[2] = dx * uy - dy * ux; const al = Math.hypot(ax[0], ax[1], ax[2]) || 1;
-        const sh = Math.sin(th / 2) / al; let rx = ax[0] * sh, ry = ax[1] * sh, rz = ax[2] * sh, rw = Math.cos(th / 2); // the bend, in rest axes
-        { const tx = lw * rx + lx * rw + ly * rz - lz * ry, ty = lw * ry - lx * rz + ly * rw + lz * rx, tz = lw * rz + lx * ry - ly * rx + lz * rw, tw = lw * rw - lx * rx - ly * ry - lz * rz; rx = tx; ry = ty; rz = tz; rw = tw; } // after the local bends
-        qx = bw * rx + bx * rw + by * rz - bz * ry; qy = bw * ry - bx * rz + by * rw + bz * rx; qz = bw * rz + bx * ry - by * rx + bz * rw; qw = bw * rw - bx * rx - by * ry - bz * rz; // carried: q_att · local · r
-      } else { let bx = 0, by = 0, bz = 0, bw = 1; if (M.att[b] >= 0) { const a = M.att[b]; bx = Q[a * 4]; by = Q[a * 4 + 1]; bz = Q[a * 4 + 2]; bw = Q[a * 4 + 3]; }
-        qx = bw * lx + bx * lw + by * lz - bz * ly; qy = bw * ly - bx * lz + by * lw + bz * lx; qz = bw * lz + bx * ly - by * lx + bz * lw; qw = bw * lw - bx * lx - by * ly - bz * lz; }
+// the 12×12 geometric stiffness of a beam carrying axial force N (tension positive) in local axes: tension stiffens
+// bending, compression softens it (P-delta; a column buckles where K + K_G stops being positive definite)
+function localKG(L, N, k) {
+  k.fill(0); const c = N / (30 * L), s = (i, j, v) => { k[i * 12 + j] = v; k[j * 12 + i] = v; };
+  s(1, 1, 36 * c); s(1, 5, 3 * L * c); s(1, 7, -36 * c); s(1, 11, 3 * L * c); s(5, 5, 4 * L * L * c); s(5, 7, -3 * L * c); s(5, 11, -L * L * c); s(7, 7, 36 * c); s(7, 11, -3 * L * c); s(11, 11, 4 * L * L * c);
+  s(2, 2, 36 * c); s(2, 4, -3 * L * c); s(2, 8, -36 * c); s(2, 10, -3 * L * c); s(4, 4, 4 * L * L * c); s(4, 8, 3 * L * c); s(4, 10, -L * L * c); s(8, 8, 36 * c); s(8, 10, 3 * L * c); s(10, 10, 4 * L * L * c);
+  return k;
+}
+
+// global block (6×6) of T^T k T, for local rows/cols starting at ra, ca (0 or 6); R is the 3×3 local←global rotation
+function globalBlock(k, R, ra, ca, out) {
+  for (let I = 0; I < 2; I++) for (let J = 0; J < 2; J++) { // 3×3 sub-blocks: Rᵀ k_sub R
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+      let s = 0; for (let p = 0; p < 3; p++) { const Rpi = R[p * 3 + i]; if (!Rpi) continue; for (let q = 0; q < 3; q++) s += Rpi * k[(ra + I * 3 + p) * 12 + ca + J * 3 + q] * R[q * 3 + j]; }
+      out[(I * 3 + i) * 6 + J * 3 + j] = s;
     }
-    Q[i * 4] = qx; Q[i * 4 + 1] = qy; Q[i * 4 + 2] = qz; Q[i * 4 + 3] = qw;
-    qrot(Q, i * 4, ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2], _t);
-    D[i * 4] = A2[i * 3] + _t[0] - ws[k + 3]; D[i * 4 + 1] = A2[i * 3 + 1] + _t[1] - ws[k + 4]; D[i * 4 + 2] = A2[i * 3 + 2] + _t[2] - ws[k + 5];
-    D[i * 4 + 3] = gone && gone[i] ? 2 : (Math.abs(D[i * 4]) + Math.abs(D[i * 4 + 1]) + Math.abs(D[i * 4 + 2]) > 1e-5 ? 1 : 0);
   }
+  return out;
 }
 
-// closest points of segments p0-p1 and q0-q1: returns [distance, s on p, t on q]
+// assemble: per node the diagonal block Kd (6×6) and the coupling block Ko = K[i, par i] (rows i, cols parent)
+// opts.N: per element axial force (tension positive, e.g. memberForces under gravity), adding its geometric stiffness
+// opts.KG: true to return only the geometric stiffness (for buckling analysis)
+function assemble(F, opts = {}) {
+  const N = opts.N, n = F.n, Kd = new Float64Array(n * 36), Ko = new Float64Array(n * 36), Rs = new Float64Array(n * 9), Ls = new Float64Array(n);
+  const k = new Float64Array(144), B = new Float64Array(36), R = new Float64Array(9);
+  for (let i = 0; i < n; i++) {
+    const p = F.par[i]; if (p < 0) continue;
+    const L = axes(F.X[p * 3], F.X[p * 3 + 1], F.X[p * 3 + 2], F.X[i * 3], F.X[i * 3 + 1], F.X[i * 3 + 2], R); Rs.set(R, i * 9); Ls[i] = L;
+    if (opts.KG) k.fill(0); else localK(L, F.E[i], F.G[i], F.r[i], k);
+    if (N && N[i]) { const kg = localKG(L, N[i], new Float64Array(144)); for (let q = 0; q < 144; q++) k[q] += kg[q]; }
+    globalBlock(k, R, 0, 0, B); for (let q = 0; q < 36; q++) Kd[p * 36 + q] += B[q];
+    globalBlock(k, R, 6, 6, B); for (let q = 0; q < 36; q++) Kd[i * 36 + q] += B[q];
+    globalBlock(k, R, 6, 0, B); Ko.set(B, i * 36);
+    const kf = opts.KG ? 0 : F.fnd[i] * L / 2; if (kf > 0) for (let d = 0; d < 3; d++) { Kd[p * 36 + d * 7] += kf; Kd[i * 36 + d * 7] += kf; } // soil along it, lumped to its ends
+  }
+  return { Kd, Ko, R: Rs, L: Ls };
+}
+
+// 6×6 Cholesky in place (lower); false if not positive definite (an unsupported part: a mechanism)
+function chol6(A, o) {
+  for (let j = 0; j < 6; j++) {
+    let d = A[o + j * 6 + j]; for (let p = 0; p < j; p++) d -= A[o + j * 6 + p] ** 2;
+    if (!(d > 0)) return false; d = Math.sqrt(d); A[o + j * 6 + j] = d;
+    for (let i = j + 1; i < 6; i++) { let s = A[o + i * 6 + j]; for (let p = 0; p < j; p++) s -= A[o + i * 6 + p] * A[o + j * 6 + p]; A[o + i * 6 + j] = s / d; }
+  }
+  return true;
+}
+function cholSolve(A, o, b, bo) { // b ← A⁻¹ b with A's Cholesky factor at o
+  for (let i = 0; i < 6; i++) { let s = b[bo + i]; for (let p = 0; p < i; p++) s -= A[o + i * 6 + p] * b[bo + p]; b[bo + i] = s / A[o + i * 6 + i]; }
+  for (let i = 5; i >= 0; i--) { let s = b[bo + i]; for (let p = i + 1; p < 6; p++) s -= A[o + p * 6 + i] * b[bo + p]; b[bo + i] = s / A[o + i * 6 + i]; }
+}
+
+// factor: block elimination from the tips (highest index) toward the roots. Returns null and the first node that is not
+// held (no path to a support) when the structure is a mechanism. A clamped dof (sup = Infinity) is removed exactly, not
+// by a penalty spring, so clamps cost no accuracy.
+// opts.M, opts.c: factor K + c·M instead (M block-diagonal per node, from massBlocks), for implicit time steps and
+// shifted eigen-solves
+function factor(F, S = assemble(F), opts = {}) {
+  const n = F.n, D = Float64Array.from(S.Kd), Ko = Float64Array.from(S.Ko), Lm = new Float64Array(n * 36), col = new Float64Array(6), held = new Uint8Array(n * 6);
+  if (opts.M) for (let q = 0; q < n * 36; q++) D[q] += opts.c * opts.M[q];
+  for (let i = 0; i < n; i++) for (let d = 0; d < 6; d++) { const ks = F.sup[i * 6 + d]; if (ks === Infinity) held[i * 6 + d] = 1; else if (ks) D[i * 36 + d * 7] += ks; }
+  for (let i = n - 1; i >= 0; i--) {
+    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) { // clamped exactly: this dof is 0, its row and column drop out
+      for (let e = 0; e < 6; e++) { D[i * 36 + d * 6 + e] = 0; D[i * 36 + e * 6 + d] = 0; Ko[i * 36 + d * 6 + e] = 0; } D[i * 36 + d * 7] = 1;
+    }
+    if (!chol6(D, i * 36)) return { ok: false, free: i };
+    const p = F.par[i]; if (p < 0) continue;
+    for (let c = 0; c < 6; c++) { for (let r = 0; r < 6; r++) col[r] = Ko[i * 36 + r * 6 + c]; cholSolve(D, i * 36, col, 0); for (let r = 0; r < 6; r++) Lm[i * 36 + r * 6 + c] = col[r]; } // Lm = D_i⁻¹ K_ip
+    for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) { let s = 0; for (let r = 0; r < 6; r++) s += Ko[i * 36 + r * 6 + a] * Lm[i * 36 + r * 6 + b]; D[p * 36 + a * 6 + b] -= s; } // D_p −= K_pi D_i⁻¹ K_ip
+  }
+  return { ok: true, n, par: F.par, D, Lm, S, held, F, M: opts.M, c: opts.c || 0 };
+}
+
+// solve K x = b (b: 6n loads [Fx Fy Fz Mx My Mz] per node); returns x (6n: displacements and rotations; 0 where held)
+function solve(Fa, b) {
+  const { n, par, D, Lm, held } = Fa, y = Float64Array.from(b);
+  for (let i = n - 1; i >= 0; i--) { // forward, tips first: y_p −= (D_i⁻¹ K_ip)ᵀ y_i
+    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) y[i * 6 + d] = 0;
+    const p = par[i]; if (p < 0) continue;
+    for (let a = 0; a < 6; a++) { let s = 0; for (let r = 0; r < 6; r++) s += Lm[i * 36 + r * 6 + a] * y[i * 6 + r]; y[p * 6 + a] -= s; }
+  }
+  const x = y;
+  for (let i = 0; i < n; i++) { // back, roots first: x_i = D_i⁻¹ y_i − Lm_i x_p
+    cholSolve(D, i * 36, x, i * 6);
+    const p = par[i]; if (p < 0) continue;
+    for (let r = 0; r < 6; r++) { let s = 0; for (let c = 0; c < 6; c++) s += Lm[i * 36 + r * 6 + c] * x[p * 6 + c]; x[i * 6 + r] -= s; }
+  }
+  return x;
+}
+
+// internal forces of each element (local axes) from a solution x: per element (stored on its child node)
+// [N axial, T torsion, M at the parent end, M at the child end] and the largest stresses (Pa): bending + axial, shear
+function memberForces(F, S, x, raw = null) { // raw: Float64Array(12n) to receive each element's local end forces
+  const n = F.n, out = new Float64Array(n * 6), k = new Float64Array(144), ul = new Float64Array(12), f = new Float64Array(12);
+  for (let i = 0; i < n; i++) {
+    const p = F.par[i]; if (p < 0) continue; const R = S.R.subarray(i * 9, i * 9 + 9), L = S.L[i];
+    for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; ul[e * 3 + a] = s; } }
+    localK(L, F.E[i], F.G[i], F.r[i], k);
+    for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += k[a * 12 + b] * ul[b]; f[a] = s; }
+    if (raw) raw.set(f, i * 12);
+    const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, N = -f[0], T = -f[3], Ma = Math.hypot(f[4], f[5]), Mb = Math.hypot(f[10], f[11]);
+    out[i * 6] = N; out[i * 6 + 1] = T; out[i * 6 + 2] = Ma; out[i * 6 + 3] = Mb;
+    out[i * 6 + 4] = Math.max(Ma, Mb) * r / I + Math.abs(N) / A; // largest normal stress in the element (bending peaks at an end: moments vary linearly between loaded nodes)
+    out[i * 6 + 5] = Math.abs(T) * r / (2 * I); // torsional shear stress at the surface
+  }
+  return out;
+}
+
+// gravity as loads: each element's weight split between its two ends (g along −y)
+function gravity(F, S, g = 9.81, extra = null) {
+  const b = new Float64Array(F.n * 6);
+  for (let i = 0; i < F.n; i++) { const p = F.par[i]; if (p < 0) continue; const w = F.rho[i] * Math.PI * F.r[i] ** 2 * S.L[i] * g / 2; b[p * 6 + 1] -= w; b[i * 6 + 1] -= w; }
+  if (extra) for (let i = 0; i < F.n; i++) b[i * 6 + 1] -= extra[i] * g;
+  return b;
+}
+
+// ---- building a frame from a segment graph (the generation boundary: categories become numbers before this)
+// segs: { n, par (segment parent, parent-first), p0, p1 (3n), r0, r1, E, G, rho (per segment), fnd (per segment, optional) }
+// Each segment becomes ⌈L/maxEl⌉ or more elements; a child joins its parent at the node nearest where its base projects
+// onto the parent's axis (a node is placed there). Returns the frame and, per segment, its nodes and their positions u.
+function fromSegments(segs, { maxEl = 0.25 } = {}) {
+  const n = segs.n, at = Array.from({ length: n }, () => [0, 1]), attach = new Float64Array(n).fill(0);
+  for (let s = 0; s < n; s++) {
+    const q = segs.par[s]; if (q < 0) continue;
+    const ax = segs.p0[q * 3], ay = segs.p0[q * 3 + 1], az = segs.p0[q * 3 + 2], dx = segs.p1[q * 3] - ax, dy = segs.p1[q * 3 + 1] - ay, dz = segs.p1[q * 3 + 2] - az, l2 = dx * dx + dy * dy + dz * dz || 1;
+    const u = Math.min(1, Math.max(0, ((segs.p0[s * 3] - ax) * dx + (segs.p0[s * 3 + 1] - ay) * dy + (segs.p0[s * 3 + 2] - az) * dz) / l2));
+    attach[s] = u; at[q].push(u);
+  }
+  const nodesOf = [], X = [], par = [], prop = [];
+  const lenOf = (s) => Math.hypot(segs.p1[s * 3] - segs.p0[s * 3], segs.p1[s * 3 + 1] - segs.p0[s * 3 + 1], segs.p1[s * 3 + 2] - segs.p0[s * 3 + 2]);
+  for (let s = 0; s < n; s++) {
+    const L = lenOf(s), m = Math.max(1, Math.ceil(L / maxEl));
+    for (let j = 1; j < m; j++) at[s].push(j / m);
+    const us = [...new Set(at[s].map((u) => Math.round(u * 1e6) / 1e6))].sort((a, b) => a - b), ids = [];
+    const pt = (u) => [0, 1, 2].map((d) => segs.p0[s * 3 + d] + (segs.p1[s * 3 + d] - segs.p0[s * 3 + d]) * u);
+    let prev;
+    const q = segs.par[s];
+    if (q < 0) { prev = X.length; X.push(pt(0)); par.push(-1); prop.push(null); }
+    else { const qa = nodesOf[q], u = Math.round(attach[s] * 1e6) / 1e6; prev = qa.ids[qa.us.indexOf(u)]; }
+    ids.push(prev);
+    for (let j = 1; j < us.length; j++) {
+      const id = X.length; X.push(pt(us[j])); par.push(prev); const um = (us[j - 1] + us[j]) / 2;
+      prop.push({ s, r: segs.r0[s] + (segs.r1[s] - segs.r0[s]) * um, u: us[j] }); ids.push(id); prev = id;
+    }
+    nodesOf.push({ us, ids });
+  }
+  const F = create(X.length);
+  for (let i = 0; i < F.n; i++) {
+    F.X.set(X[i], i * 3); F.par[i] = par[i]; const P = prop[i]; if (!P) continue;
+    F.r[i] = Math.max(P.r, 2e-4); F.E[i] = segs.E[P.s]; F.G[i] = segs.G[P.s]; F.rho[i] = segs.rho[P.s]; F.fnd[i] = segs.fnd ? segs.fnd[P.s] : 0; F.seg[i] = P.s; F.u[i] = P.u;
+    if (segs.MOR) F.MOR[i] = segs.MOR[P.s]; if (segs.tau) F.tau[i] = segs.tau[P.s]; if (segs.brittle) F.brittle[i] = segs.brittle[P.s];
+  }
+  return { F, nodesOf };
+}
+
+// ---- mass, modes and the response to a force (step 2)
+
+// lumped mass as one 6×6 block per node: each element's mass split between its ends, with the rotary inertia of each
+// half (about its end, and of the section) and its polar inertia in twist. extra[i]: kg carried at node i (leaves, fruit).
+function massBlocks(F, S, extra = null) {
+  const n = F.n, Mb = new Float64Array(n * 36), loc = [0, 0, 0];
+  const addRot = (nd, R, a, b) => { // Rᵀ diag(a, b, b) R into the rotational block of node nd
+    loc[0] = a; loc[1] = b; loc[2] = b;
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let p = 0; p < 3; p++) s += R[p * 3 + i] * loc[p] * R[p * 3 + j]; Mb[nd * 36 + (3 + i) * 6 + 3 + j] += s; }
+  };
+  for (let i = 0; i < n; i++) {
+    const p = F.par[i]; if (p < 0) continue; const L = S.L[i], r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, m = F.rho[i] * A * L, R = S.R.subarray(i * 9, i * 9 + 9);
+    for (const nd of [p, i]) { for (let d = 0; d < 3; d++) Mb[nd * 36 + d * 7] += m / 2; addRot(nd, R, F.rho[i] * 2 * I * L / 2, m * L * L / 24 + F.rho[i] * I * L / 2); }
+  }
+  if (extra) for (let i = 0; i < n; i++) for (let d = 0; d < 3; d++) Mb[i * 36 + d * 7] += extra[i];
+  return Mb;
+}
+function mulBlocks(Mb, x, out = new Float64Array(x.length)) {
+  const n = x.length / 6;
+  for (let i = 0; i < n; i++) for (let a = 0; a < 6; a++) { let s = 0; for (let b = 0; b < 6; b++) s += Mb[i * 36 + a * 6 + b] * x[i * 6 + b]; out[i * 6 + a] = s; }
+  return out;
+}
+
+// symmetric eigen-decomposition of a small dense matrix (cyclic Jacobi); returns { val, vec (columns) }
+function jacobi(A, q) {
+  A = Float64Array.from(A); const V = new Float64Array(q * q); for (let i = 0; i < q; i++) V[i * q + i] = 1;
+  for (let sweep = 0; sweep < 60; sweep++) {
+    let off = 0; for (let i = 0; i < q; i++) for (let j = i + 1; j < q; j++) off += A[i * q + j] ** 2;
+    if (off < 1e-30 * (1 + A.reduce((s, v, k) => (k % (q + 1) === 0 ? s + v * v : s), 0))) break;
+    for (let p = 0; p < q; p++) for (let r = p + 1; r < q; r++) {
+      const apr = A[p * q + r]; if (Math.abs(apr) < 1e-300) continue;
+      const th = (A[r * q + r] - A[p * q + p]) / (2 * apr), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), sn = t * c;
+      for (let k = 0; k < q; k++) { const akp = A[k * q + p], akr = A[k * q + r]; A[k * q + p] = c * akp - sn * akr; A[k * q + r] = sn * akp + c * akr; }
+      for (let k = 0; k < q; k++) { const apk = A[p * q + k], ark = A[r * q + k]; A[p * q + k] = c * apk - sn * ark; A[r * q + k] = sn * apk + c * ark; }
+      for (let k = 0; k < q; k++) { const vkp = V[k * q + p], vkr = V[k * q + r]; V[k * q + p] = c * vkp - sn * vkr; V[k * q + r] = sn * vkp + c * vkr; }
+    }
+  }
+  return { val: Array.from({ length: q }, (_, i) => A[i * q + i]), vec: V };
+}
+
+// the lowest p modes of K φ = ω² M φ by block Lanczos on K⁻¹M (one solve with the factorization per Krylov vector),
+// with full M-orthogonalization and Rayleigh–Ritz on the whole basis. Blocks of 4 vectors, so near-equal pairs (the
+// two bending planes of a round stem) are both found. The p lowest Ritz pairs are returned whether or not each has
+// converged: they are M- and K-orthogonal, so the modal equations decouple exactly within the basis, and Krylov
+// vectors carry the forced response well (Wilson's load-dependent Ritz vectors). nconv: how many leading pairs have a
+// residual |Kφ − ω²Mφ| / |ω²Mφ| under tol, i.e. are true modes. A tree's low spectrum is dense (one cluster per limb),
+// so the last few of p are usually Ritz vectors, not modes. maxRuns > 1 grows the basis until all p converge.
+// Returns ω (rad/s, ascending), φ (p × 6n, M-normalised: φᵀMφ = 1), nconv and the basis size. A structure without supports has rigid-body
+// modes: factor K + c·M then (the ω returned are then of K + cM; subtract c from ω²).
+function modes(Fa, Mb, p, { tol = 1e-4, block = 4, m = Math.max(4 * p, 40), maxRuns = 1, seed = 1 } = {}) {
+  const N6 = Fa.n * 6; let rs = seed >>> 0 || 1; const rnd = () => ((rs = (Math.imul(rs, 1103515245) + 12345) >>> 0) / 4294967296 - 0.5);
+  const dotv = (a, b) => { let s = 0; for (let k = 0; k < N6; k++) s += a[k] * b[k]; return s; };
+  let start = Array.from({ length: block }, (_, j) => { const v = new Float64Array(N6); for (let k = 0; k < N6; k++) v[k] = Fa.held[k] ? 0 : j === 0 ? 1 : rnd(); return v; });
+  let out = null, basis = 0;
+  for (let run = 0; run < maxRuns; run++, m = Math.ceil(m * 1.5)) {
+    const Q = [], MQ = [], W = [];
+    const addVec = (v) => { // M-orthogonalize against the basis (twice), normalise; false if nothing new is left
+      for (let pass = 0; pass < 2; pass++) for (let j = 0; j < Q.length; j++) { const c = dotv(v, MQ[j]); if (c) for (let k = 0; k < N6; k++) v[k] -= c * Q[j][k]; }
+      const Mv = mulBlocks(Mb, v), nn = Math.sqrt(Math.max(0, dotv(v, Mv))); if (!(nn > 1e-300)) return false;
+      const before = Math.sqrt(Math.max(0, dotv(v, v))); if (before === 0) return false;
+      for (let k = 0; k < N6; k++) { v[k] /= nn; Mv[k] /= nn; } Q.push(v); MQ.push(Mv); return true;
+    };
+    let cur = []; for (const v of start) { const c = Float64Array.from(v); if (addVec(c)) cur.push(Q.length - 1); }
+    while (Q.length < m && cur.length) {
+      const next = [];
+      for (const j of cur) { const w = solve(Fa, MQ[j]); W[j] = Float64Array.from(w); if (Q.length >= m) continue; if (addVec(w)) next.push(Q.length - 1); else { const r = new Float64Array(N6); for (let k = 0; k < N6; k++) r[k] = Fa.held[k] ? 0 : rnd(); if (addVec(r)) next.push(Q.length - 1); } }
+      cur = next;
+    }
+    for (let j = 0; j < Q.length; j++) if (!W[j]) W[j] = solve(Fa, MQ[j]);
+    const q = Q.length, A = new Float64Array(q * q); // Rayleigh–Ritz on (K, M): A = Qᵀ K Q with Qᵀ M Q = I, eigenvalues ω²
+    const KQ = Q.map((v) => kmul(Fa, v, Mb)); // (not Qᵀ M K⁻¹ M Q: its unconverged pairs can hide stiff components behind a low frequency)
+    for (let i = 0; i < q; i++) for (let j = i; j < q; j++) A[i * q + j] = A[j * q + i] = (dotv(Q[i], KQ[j]) + dotv(Q[j], KQ[i])) / 2;
+    const { val, vec } = jacobi(A, q), ord = val.map((v, i) => i).sort((a, b) => val[a] - val[b]); // smallest ω² first
+    const want = Math.min(p, q), phi = new Float64Array(p * N6), w = new Float64Array(p), ritz = [];
+    let conv = true, nconv = 0;
+    for (let c = 0; c < want; c++) {
+      const z = ord[c], v = new Float64Array(N6); for (let i = 0; i < q; i++) { const zi = vec[i * q + z]; if (zi) for (let k = 0; k < N6; k++) v[k] += zi * Q[i][k]; }
+      const Mx = mulBlocks(Mb, v), nn = Math.sqrt(dotv(v, Mx)); for (let k = 0; k < N6; k++) { v[k] /= nn; Mx[k] /= nn; }
+      const lam = val[z], Kx = kmul(Fa, v, Mb); let rn = 0, mn = 0;
+      for (let k = 0; k < N6; k++) { if (Fa.held[k]) continue; rn += (Kx[k] - lam * Mx[k]) ** 2; mn += (lam * Mx[k]) ** 2; }
+      if (!(rn <= tol * tol * mn)) conv = false; else if (conv) nconv++;
+      phi.set(v, c * N6); w[c] = Math.sqrt(Math.max(0, lam)); ritz.push(v);
+    }
+    out = { p, n6: N6, w, phi, basis: q, runs: run + 1, converged: conv, nconv }; basis = q;
+    if (conv) break;
+    start = ritz.slice(0, Math.max(block, Math.min(ritz.length, block * 2)));
+  }
+  return out;
+}
+
+// K x as factored: the assembled blocks, the support springs and any shift c·M (held dofs are not used)
+function kmul(Fa, x, Mb) {
+  const y = mulK(Fa.F, Fa.S, x);
+  for (let k = 0; k < y.length; k++) { const sp = Fa.F.sup[k]; if (sp && sp !== Infinity) y[k] += sp * x[k]; }
+  if (Fa.M) { const Mx = mulBlocks(Fa.M, x); for (let k = 0; k < y.length; k++) y[k] += Fa.c * Mx[k]; }
+  return y;
+}
+
+// the static response the modes leave out (residual flexibility): K⁻¹ b − Σ φ_j φ_jᵀ b / ω_j². Added to the modal
+// motion it gives the exact static deflection under b, and the local give at a contact that a few modes miss.
+function residual(Fa, Md, b) {
+  const x = solve(Fa, b), N6 = Md.n6;
+  for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < N6; k++) s += Md.phi[j * N6 + k] * b[k]; s /= Md.w[j] ** 2; for (let k = 0; k < N6; k++) x[k] -= s * Md.phi[j * N6 + k]; }
+  return x;
+}
+
+// modal state: q, q̇ per mode, advanced exactly over dt with the modal forces f held constant (damping ratio zeta)
+function modalStep(Md, st, f, dt, zeta) {
+  for (let j = 0; j < Md.p; j++) {
+    const w = Md.w[j], z = typeof zeta === 'number' ? zeta : zeta[j], x0 = st.q[j] - f[j] / (w * w), v0 = st.v[j];
+    if (z < 1) {
+      const wd = w * Math.sqrt(1 - z * z), e = Math.exp(-z * w * dt), c = Math.cos(wd * dt), s = Math.sin(wd * dt);
+      st.q[j] = e * (x0 * (c + z * w / wd * s) + v0 * s / wd) + f[j] / (w * w);
+      st.v[j] = e * (v0 * (c - z * w / wd * s) - x0 * w * w / wd * s);
+    } else { const e = Math.exp(-w * dt); st.q[j] = e * (x0 + (v0 + w * x0) * dt) + f[j] / (w * w); st.v[j] = e * (v0 - w * (v0 + w * x0) * dt); } // critically damped (or over: treated as critical)
+  }
+}
+function modalForces(Md, b, out = new Float64Array(Md.p)) { const N6 = Md.n6; for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < N6; k++) s += Md.phi[j * N6 + k] * b[k]; out[j] = s; } return out; }
+
+// y = K x with the assembled blocks (no supports): for checks and for buckling / geometric-stiffness products
+function mulK(F, S, x, out = new Float64Array(x.length)) {
+  out.fill(0);
+  for (let i = 0; i < F.n; i++) {
+    for (let a = 0; a < 6; a++) { let s = 0; for (let b = 0; b < 6; b++) s += S.Kd[i * 36 + a * 6 + b] * x[i * 6 + b]; out[i * 6 + a] += s; }
+    const p = F.par[i]; if (p < 0) continue;
+    for (let a = 0; a < 6; a++) { let s = 0, t = 0; for (let b = 0; b < 6; b++) { s += S.Ko[i * 36 + a * 6 + b] * x[p * 6 + b]; t += S.Ko[i * 36 + b * 6 + a] * x[i * 6 + b]; } out[i * 6 + a] += s; out[p * 6 + a] += t; }
+  }
+  return out;
+}
+
+// ---- the outcome query (step 3)
+
+// everything the query needs about one structure, computed once when it comes near: factorization, gravity's load,
+// the stresses it already carries, and (with modes) its Ritz basis
+function prepare(F, { extra = null, modes: p = 0 } = {}) {
+  const S = assemble(F), Fa = factor(F, S);
+  const T = { F, S, Fa, extra, g: null, fg: null };
+  if (!Fa.ok) return T;
+  T.g = gravity(F, S, 9.81, extra); const xg = solve(Fa, T.g); T.fg = new Float64Array(F.n * 12); memberForces(F, S, xg, T.fg); T.xg = xg;
+  if (p) { T.Mb = massBlocks(F, S, extra); T.modes = modes(Fa, T.Mb, p); }
+  return T;
+}
+
+// the stress state of element i under gravity plus s times a unit load case (raw end forces fu), as the largest ratio
+// to strength over both ends: bending + axial against MOR, twist against tau
+function ratioAt(F, fg, fu, i, s) {
+  const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, o = i * 12;
+  let worst = 0;
+  for (const e of [0, 6]) {
+    const N = fg[o + e] + s * fu[o + e], T = fg[o + e + 3] + s * fu[o + e + 3], My = fg[o + e + 4] + s * fu[o + e + 4], Mz = fg[o + e + 5] + s * fu[o + e + 5];
+    const sb = Math.hypot(My, Mz) * r / I + Math.abs(N) / A, st = Math.abs(T) * r / (2 * I);
+    worst = Math.max(worst, sb / F.MOR[i], st / F.tau[i]);
+  }
+  return worst;
+}
+
+// the stress ratio of element i under gravity's stresses (T.fg) plus those of a displacement field x (6n), against its
+// strength (the larger of bending + axial over MOR and twist over tau, at either end)
+const _k12 = new Float64Array(144), _u12 = new Float64Array(12);
+function elementRatio(F, T, x, i, fu = new Float64Array(12)) {
+  const p = F.par[i]; if (p < 0 || !(F.MOR[i] < Infinity)) return 0;
+  const R = T.S.R.subarray(i * 9, i * 9 + 9), L = T.S.L[i];
+  for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; _u12[e * 3 + a] = s; } }
+  localK(L, F.E[i], F.G[i], F.r[i], _k12);
+  for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += _k12[a * 12 + b] * _u12[b]; fu[a] = s; }
+  const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, g = T.fg, o = i * 12; let worst = 0;
+  for (const e of [0, 6]) {
+    const N = g[o + e] + fu[e], Tq = g[o + e + 3] + fu[e + 3], My = g[o + e + 4] + fu[e + 4], Mz = g[o + e + 5] + fu[e + 5];
+    worst = Math.max(worst, (Math.hypot(My, Mz) * r / I + Math.abs(N) / A) / F.MOR[i], Math.abs(Tq) * r / (2 * I) / F.tau[i]);
+  }
+  return worst;
+}
+
+// What a force does to a structure. node: where it acts; dir: unit direction; Fmax: the most the body part would put
+// in; dClear: if set, the body only needs to move the point this far along dir (passing by), so the force is
+// min(Fmax, dClear / compliance); unset, the full Fmax is applied (a grab or a pull). still: below this displacement
+// it does not move. Linear statics about the loaded rest state (gravity's stresses included).
+// Returns { kind: 'free' | 'still' | 'bends' | 'breaks', c (m/N compliance along dir), F (force applied or at failure),
+// u (displacement along dir), at (failing element), brittle, crotch, d (distance from the contact to the failure) }
+function respond(T, node, dir, Fmax, { dClear = null, still = 0.01 } = {}) {
+  const { F, S, Fa } = T;
+  if (!Fa.ok) return { kind: 'free' };
+  const b = new Float64Array(F.n * 6); for (let d = 0; d < 3; d++) b[node * 6 + d] = dir[d];
+  const x = solve(Fa, b), c = x[node * 6] * dir[0] + x[node * 6 + 1] * dir[1] + x[node * 6 + 2] * dir[2];
+  const Fapp = dClear != null ? Math.min(Fmax, dClear / Math.max(c, 1e-12)) : Fmax;
+  const fu = new Float64Array(F.n * 12); memberForces(F, S, x, fu);
+  let at = -1, Fb = Infinity; // the weakest element: the smallest force that fails it, if under Fapp (bisection: the ratio is convex in s)
+  for (let i = 0; i < F.n; i++) {
+    if (F.par[i] < 0 || !(F.MOR[i] < Infinity)) continue;
+    if (ratioAt(F, T.fg, fu, i, Fapp) < 1) continue;
+    let lo = 0, hi = Fapp; if (ratioAt(F, T.fg, fu, i, 0) >= 1) hi = 0;
+    for (let k = 0; k < 40 && hi > 0; k++) { const mid = (lo + hi) / 2; if (ratioAt(F, T.fg, fu, i, mid) >= 1) hi = mid; else lo = mid; }
+    if (hi < Fb) { Fb = hi; at = i; }
+  }
+  if (at >= 0) {
+    const d = Math.hypot(F.X[at * 3] - F.X[node * 3], F.X[at * 3 + 1] - F.X[node * 3 + 1], F.X[at * 3 + 2] - F.X[node * 3 + 2]);
+    return { kind: 'breaks', c, F: Fb, u: c * Fb, at, brittle: F.brittle[at], crotch: F.crotch[at], stub: F.par[at] >= 0 && F.collar[F.par[at]] ? 1 : 0, d };
+  }
+  const u = c * Fapp;
+  return { kind: u < still ? 'still' : 'bends', c, F: Fapp, u };
+}
+
+// the job a worker runs for a live structure (src/structures.js modeJob): build, factor, Ritz modes
+function runModeJob(J) {
+  const F = create(J.n); for (const k of ['X', 'par', 'r', 'E', 'G', 'rho', 'sup', 'fnd']) F[k].set(J[k]);
+  const S = assemble(F), Fa = factor(F, S); if (!Fa.ok) return null;
+  const Md = modes(Fa, massBlocks(F, S, J.extra), J.p, { m: Math.max(3 * J.p, 24) }); return { w: Md.w, phi: Md.phi, p: Md.p, n6: Md.n6 };
+}
+
+return { create, assemble, factor, solve, memberForces, gravity, fromSegments, massBlocks, mulBlocks, modes, residual, modalStep, modalForces, mulK, prepare, elementRatio, respond, runModeJob };
+})();
+const FR_SOURCE = "// Frame structures (docs/physics-v2.md): every piece of plant matter is a chain of 3D beam elements meeting at welded\n// nodes, each node with 6 degrees of freedom (3 displacements, 3 small rotations). Nothing here knows what a root, a\n// trunk or a twig is: an element has a length, a radius and a material, and a node may have springs to the ground.\n//\n// The graph is a forest (every node but a root has one parent element), so the stiffness matrix has the forest's own\n// sparsity. Eliminating nodes from the tips toward the roots (children before parents) creates no fill: the factor\n// needs one 6×6 block per node, and a factorization or a solve costs time linear in the number of nodes.\n//\n// Units: SI throughout (m, N, Pa, kg/m³).\n//\n// Node arrays (index order must be parent-first: par[i] < i):\n//   X[3i..]   rest position\n//   par[i]    parent node, -1 for a root\n// Element arrays (the element from par[i] to i, stored on i):\n//   r[i]      radius (m) of the element's circular section\n//   E[i]      Young's modulus along the grain (Pa); G[i] shear modulus (Pa); rho[i] density (kg/m³)\n// Supports (springs from a node to the ground), per node 6 values [kx ky kz krx kry krz]; Infinity = clamped:\n//   sup[6i..]\n// Foundation (soil along an element, N/m per metre of element per metre of displacement), lumped to its two ends:\n//   fnd[i]\n// Strength (for the outcome query): MOR[i] bending strength (Pa), tau[i] shear strength in twist (Pa), brittle[i] 1 if it\n// separates cleanly when it fails (dry wood), 0 if fibres hold it on as a hinge (green wood), crotch[i] 1 if the element\n// leaves a fork as a weak near-equal partner (its failure is at the fork), collar[i] 1 if it is a branch's strengthened\n// first element (a failure just beyond it leaves a stub)\n\nfunction create(n) {\n  return { n, X: new Float64Array(n * 3), par: new Int32Array(n).fill(-1), r: new Float64Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), sup: new Float64Array(n * 6), fnd: new Float64Array(n), seg: new Int32Array(n).fill(-1), u: new Float64Array(n), MOR: new Float64Array(n).fill(Infinity), tau: new Float64Array(n).fill(Infinity), brittle: new Uint8Array(n), crotch: new Uint8Array(n), collar: new Uint8Array(n) };\n}\n\n// local axes of the element a→b: rows e1 (along), e2, e3 (a right-handed frame; any e2 serves a circular section)\nfunction axes(ax, ay, az, bx, by, bz, R) {\n  let x = bx - ax, y = by - ay, z = bz - az; const L = Math.hypot(x, y, z); x /= L; y /= L; z /= L;\n  let px = 0, py = 1, pz = 0; if (Math.abs(y) > 0.9) { px = 1; py = 0; }\n  let e2x = py * z - pz * y, e2y = pz * x - px * z, e2z = px * y - py * x; const l2 = Math.hypot(e2x, e2y, e2z); e2x /= l2; e2y /= l2; e2z /= l2;\n  const e3x = y * e2z - z * e2y, e3y = z * e2x - x * e2z, e3z = x * e2y - y * e2x;\n  R[0] = x; R[1] = y; R[2] = z; R[3] = e2x; R[4] = e2y; R[5] = e2z; R[6] = e3x; R[7] = e3y; R[8] = e3z;\n  return L;\n}\n\n// the 12×12 stiffness of an Euler–Bernoulli beam in local axes, dofs [u1 v1 w1 θx1 θy1 θz1  u2 v2 w2 θx2 θy2 θz2]\nfunction localK(L, E, G, r, k) {\n  k.fill(0);\n  const A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, J = 2 * I;\n  const a = E * A / L, t = G * J / L, b12 = 12 * E * I / L ** 3, b6 = 6 * E * I / L ** 2, b4 = 4 * E * I / L, b2 = 2 * E * I / L;\n  const s = (i, j, v) => { k[i * 12 + j] = v; k[j * 12 + i] = v; };\n  s(0, 0, a); s(0, 6, -a); s(6, 6, a);\n  s(3, 3, t); s(3, 9, -t); s(9, 9, t);\n  // bending in the local x–y plane (v, θz)\n  s(1, 1, b12); s(1, 5, b6); s(1, 7, -b12); s(1, 11, b6); s(5, 5, b4); s(5, 7, -b6); s(5, 11, b2); s(7, 7, b12); s(7, 11, -b6); s(11, 11, b4);\n  // bending in the local x–z plane (w, θy): the signs flip, since a positive θy turns x toward −z\n  s(2, 2, b12); s(2, 4, -b6); s(2, 8, -b12); s(2, 10, -b6); s(4, 4, b4); s(4, 8, b6); s(4, 10, b2); s(8, 8, b12); s(8, 10, b6); s(10, 10, b4);\n  return k;\n}\n\n// the 12×12 geometric stiffness of a beam carrying axial force N (tension positive) in local axes: tension stiffens\n// bending, compression softens it (P-delta; a column buckles where K + K_G stops being positive definite)\nfunction localKG(L, N, k) {\n  k.fill(0); const c = N / (30 * L), s = (i, j, v) => { k[i * 12 + j] = v; k[j * 12 + i] = v; };\n  s(1, 1, 36 * c); s(1, 5, 3 * L * c); s(1, 7, -36 * c); s(1, 11, 3 * L * c); s(5, 5, 4 * L * L * c); s(5, 7, -3 * L * c); s(5, 11, -L * L * c); s(7, 7, 36 * c); s(7, 11, -3 * L * c); s(11, 11, 4 * L * L * c);\n  s(2, 2, 36 * c); s(2, 4, -3 * L * c); s(2, 8, -36 * c); s(2, 10, -3 * L * c); s(4, 4, 4 * L * L * c); s(4, 8, 3 * L * c); s(4, 10, -L * L * c); s(8, 8, 36 * c); s(8, 10, 3 * L * c); s(10, 10, 4 * L * L * c);\n  return k;\n}\n\n// global block (6×6) of T^T k T, for local rows/cols starting at ra, ca (0 or 6); R is the 3×3 local←global rotation\nfunction globalBlock(k, R, ra, ca, out) {\n  for (let I = 0; I < 2; I++) for (let J = 0; J < 2; J++) { // 3×3 sub-blocks: Rᵀ k_sub R\n    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {\n      let s = 0; for (let p = 0; p < 3; p++) { const Rpi = R[p * 3 + i]; if (!Rpi) continue; for (let q = 0; q < 3; q++) s += Rpi * k[(ra + I * 3 + p) * 12 + ca + J * 3 + q] * R[q * 3 + j]; }\n      out[(I * 3 + i) * 6 + J * 3 + j] = s;\n    }\n  }\n  return out;\n}\n\n// assemble: per node the diagonal block Kd (6×6) and the coupling block Ko = K[i, par i] (rows i, cols parent)\n// opts.N: per element axial force (tension positive, e.g. memberForces under gravity), adding its geometric stiffness\n// opts.KG: true to return only the geometric stiffness (for buckling analysis)\nfunction assemble(F, opts = {}) {\n  const N = opts.N, n = F.n, Kd = new Float64Array(n * 36), Ko = new Float64Array(n * 36), Rs = new Float64Array(n * 9), Ls = new Float64Array(n);\n  const k = new Float64Array(144), B = new Float64Array(36), R = new Float64Array(9);\n  for (let i = 0; i < n; i++) {\n    const p = F.par[i]; if (p < 0) continue;\n    const L = axes(F.X[p * 3], F.X[p * 3 + 1], F.X[p * 3 + 2], F.X[i * 3], F.X[i * 3 + 1], F.X[i * 3 + 2], R); Rs.set(R, i * 9); Ls[i] = L;\n    if (opts.KG) k.fill(0); else localK(L, F.E[i], F.G[i], F.r[i], k);\n    if (N && N[i]) { const kg = localKG(L, N[i], new Float64Array(144)); for (let q = 0; q < 144; q++) k[q] += kg[q]; }\n    globalBlock(k, R, 0, 0, B); for (let q = 0; q < 36; q++) Kd[p * 36 + q] += B[q];\n    globalBlock(k, R, 6, 6, B); for (let q = 0; q < 36; q++) Kd[i * 36 + q] += B[q];\n    globalBlock(k, R, 6, 0, B); Ko.set(B, i * 36);\n    const kf = opts.KG ? 0 : F.fnd[i] * L / 2; if (kf > 0) for (let d = 0; d < 3; d++) { Kd[p * 36 + d * 7] += kf; Kd[i * 36 + d * 7] += kf; } // soil along it, lumped to its ends\n  }\n  return { Kd, Ko, R: Rs, L: Ls };\n}\n\n// 6×6 Cholesky in place (lower); false if not positive definite (an unsupported part: a mechanism)\nfunction chol6(A, o) {\n  for (let j = 0; j < 6; j++) {\n    let d = A[o + j * 6 + j]; for (let p = 0; p < j; p++) d -= A[o + j * 6 + p] ** 2;\n    if (!(d > 0)) return false; d = Math.sqrt(d); A[o + j * 6 + j] = d;\n    for (let i = j + 1; i < 6; i++) { let s = A[o + i * 6 + j]; for (let p = 0; p < j; p++) s -= A[o + i * 6 + p] * A[o + j * 6 + p]; A[o + i * 6 + j] = s / d; }\n  }\n  return true;\n}\nfunction cholSolve(A, o, b, bo) { // b ← A⁻¹ b with A's Cholesky factor at o\n  for (let i = 0; i < 6; i++) { let s = b[bo + i]; for (let p = 0; p < i; p++) s -= A[o + i * 6 + p] * b[bo + p]; b[bo + i] = s / A[o + i * 6 + i]; }\n  for (let i = 5; i >= 0; i--) { let s = b[bo + i]; for (let p = i + 1; p < 6; p++) s -= A[o + p * 6 + i] * b[bo + p]; b[bo + i] = s / A[o + i * 6 + i]; }\n}\n\n// factor: block elimination from the tips (highest index) toward the roots. Returns null and the first node that is not\n// held (no path to a support) when the structure is a mechanism. A clamped dof (sup = Infinity) is removed exactly, not\n// by a penalty spring, so clamps cost no accuracy.\n// opts.M, opts.c: factor K + c·M instead (M block-diagonal per node, from massBlocks), for implicit time steps and\n// shifted eigen-solves\nfunction factor(F, S = assemble(F), opts = {}) {\n  const n = F.n, D = Float64Array.from(S.Kd), Ko = Float64Array.from(S.Ko), Lm = new Float64Array(n * 36), col = new Float64Array(6), held = new Uint8Array(n * 6);\n  if (opts.M) for (let q = 0; q < n * 36; q++) D[q] += opts.c * opts.M[q];\n  for (let i = 0; i < n; i++) for (let d = 0; d < 6; d++) { const ks = F.sup[i * 6 + d]; if (ks === Infinity) held[i * 6 + d] = 1; else if (ks) D[i * 36 + d * 7] += ks; }\n  for (let i = n - 1; i >= 0; i--) {\n    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) { // clamped exactly: this dof is 0, its row and column drop out\n      for (let e = 0; e < 6; e++) { D[i * 36 + d * 6 + e] = 0; D[i * 36 + e * 6 + d] = 0; Ko[i * 36 + d * 6 + e] = 0; } D[i * 36 + d * 7] = 1;\n    }\n    if (!chol6(D, i * 36)) return { ok: false, free: i };\n    const p = F.par[i]; if (p < 0) continue;\n    for (let c = 0; c < 6; c++) { for (let r = 0; r < 6; r++) col[r] = Ko[i * 36 + r * 6 + c]; cholSolve(D, i * 36, col, 0); for (let r = 0; r < 6; r++) Lm[i * 36 + r * 6 + c] = col[r]; } // Lm = D_i⁻¹ K_ip\n    for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) { let s = 0; for (let r = 0; r < 6; r++) s += Ko[i * 36 + r * 6 + a] * Lm[i * 36 + r * 6 + b]; D[p * 36 + a * 6 + b] -= s; } // D_p −= K_pi D_i⁻¹ K_ip\n  }\n  return { ok: true, n, par: F.par, D, Lm, S, held, F, M: opts.M, c: opts.c || 0 };\n}\n\n// solve K x = b (b: 6n loads [Fx Fy Fz Mx My Mz] per node); returns x (6n: displacements and rotations; 0 where held)\nfunction solve(Fa, b) {\n  const { n, par, D, Lm, held } = Fa, y = Float64Array.from(b);\n  for (let i = n - 1; i >= 0; i--) { // forward, tips first: y_p −= (D_i⁻¹ K_ip)ᵀ y_i\n    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) y[i * 6 + d] = 0;\n    const p = par[i]; if (p < 0) continue;\n    for (let a = 0; a < 6; a++) { let s = 0; for (let r = 0; r < 6; r++) s += Lm[i * 36 + r * 6 + a] * y[i * 6 + r]; y[p * 6 + a] -= s; }\n  }\n  const x = y;\n  for (let i = 0; i < n; i++) { // back, roots first: x_i = D_i⁻¹ y_i − Lm_i x_p\n    cholSolve(D, i * 36, x, i * 6);\n    const p = par[i]; if (p < 0) continue;\n    for (let r = 0; r < 6; r++) { let s = 0; for (let c = 0; c < 6; c++) s += Lm[i * 36 + r * 6 + c] * x[p * 6 + c]; x[i * 6 + r] -= s; }\n  }\n  return x;\n}\n\n// internal forces of each element (local axes) from a solution x: per element (stored on its child node)\n// [N axial, T torsion, M at the parent end, M at the child end] and the largest stresses (Pa): bending + axial, shear\nfunction memberForces(F, S, x, raw = null) { // raw: Float64Array(12n) to receive each element's local end forces\n  const n = F.n, out = new Float64Array(n * 6), k = new Float64Array(144), ul = new Float64Array(12), f = new Float64Array(12);\n  for (let i = 0; i < n; i++) {\n    const p = F.par[i]; if (p < 0) continue; const R = S.R.subarray(i * 9, i * 9 + 9), L = S.L[i];\n    for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; ul[e * 3 + a] = s; } }\n    localK(L, F.E[i], F.G[i], F.r[i], k);\n    for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += k[a * 12 + b] * ul[b]; f[a] = s; }\n    if (raw) raw.set(f, i * 12);\n    const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, N = -f[0], T = -f[3], Ma = Math.hypot(f[4], f[5]), Mb = Math.hypot(f[10], f[11]);\n    out[i * 6] = N; out[i * 6 + 1] = T; out[i * 6 + 2] = Ma; out[i * 6 + 3] = Mb;\n    out[i * 6 + 4] = Math.max(Ma, Mb) * r / I + Math.abs(N) / A; // largest normal stress in the element (bending peaks at an end: moments vary linearly between loaded nodes)\n    out[i * 6 + 5] = Math.abs(T) * r / (2 * I); // torsional shear stress at the surface\n  }\n  return out;\n}\n\n// gravity as loads: each element's weight split between its two ends (g along −y)\nfunction gravity(F, S, g = 9.81, extra = null) {\n  const b = new Float64Array(F.n * 6);\n  for (let i = 0; i < F.n; i++) { const p = F.par[i]; if (p < 0) continue; const w = F.rho[i] * Math.PI * F.r[i] ** 2 * S.L[i] * g / 2; b[p * 6 + 1] -= w; b[i * 6 + 1] -= w; }\n  if (extra) for (let i = 0; i < F.n; i++) b[i * 6 + 1] -= extra[i] * g;\n  return b;\n}\n\n// ---- building a frame from a segment graph (the generation boundary: categories become numbers before this)\n// segs: { n, par (segment parent, parent-first), p0, p1 (3n), r0, r1, E, G, rho (per segment), fnd (per segment, optional) }\n// Each segment becomes ⌈L/maxEl⌉ or more elements; a child joins its parent at the node nearest where its base projects\n// onto the parent's axis (a node is placed there). Returns the frame and, per segment, its nodes and their positions u.\nfunction fromSegments(segs, { maxEl = 0.25 } = {}) {\n  const n = segs.n, at = Array.from({ length: n }, () => [0, 1]), attach = new Float64Array(n).fill(0);\n  for (let s = 0; s < n; s++) {\n    const q = segs.par[s]; if (q < 0) continue;\n    const ax = segs.p0[q * 3], ay = segs.p0[q * 3 + 1], az = segs.p0[q * 3 + 2], dx = segs.p1[q * 3] - ax, dy = segs.p1[q * 3 + 1] - ay, dz = segs.p1[q * 3 + 2] - az, l2 = dx * dx + dy * dy + dz * dz || 1;\n    const u = Math.min(1, Math.max(0, ((segs.p0[s * 3] - ax) * dx + (segs.p0[s * 3 + 1] - ay) * dy + (segs.p0[s * 3 + 2] - az) * dz) / l2));\n    attach[s] = u; at[q].push(u);\n  }\n  const nodesOf = [], X = [], par = [], prop = [];\n  const lenOf = (s) => Math.hypot(segs.p1[s * 3] - segs.p0[s * 3], segs.p1[s * 3 + 1] - segs.p0[s * 3 + 1], segs.p1[s * 3 + 2] - segs.p0[s * 3 + 2]);\n  for (let s = 0; s < n; s++) {\n    const L = lenOf(s), m = Math.max(1, Math.ceil(L / maxEl));\n    for (let j = 1; j < m; j++) at[s].push(j / m);\n    const us = [...new Set(at[s].map((u) => Math.round(u * 1e6) / 1e6))].sort((a, b) => a - b), ids = [];\n    const pt = (u) => [0, 1, 2].map((d) => segs.p0[s * 3 + d] + (segs.p1[s * 3 + d] - segs.p0[s * 3 + d]) * u);\n    let prev;\n    const q = segs.par[s];\n    if (q < 0) { prev = X.length; X.push(pt(0)); par.push(-1); prop.push(null); }\n    else { const qa = nodesOf[q], u = Math.round(attach[s] * 1e6) / 1e6; prev = qa.ids[qa.us.indexOf(u)]; }\n    ids.push(prev);\n    for (let j = 1; j < us.length; j++) {\n      const id = X.length; X.push(pt(us[j])); par.push(prev); const um = (us[j - 1] + us[j]) / 2;\n      prop.push({ s, r: segs.r0[s] + (segs.r1[s] - segs.r0[s]) * um, u: us[j] }); ids.push(id); prev = id;\n    }\n    nodesOf.push({ us, ids });\n  }\n  const F = create(X.length);\n  for (let i = 0; i < F.n; i++) {\n    F.X.set(X[i], i * 3); F.par[i] = par[i]; const P = prop[i]; if (!P) continue;\n    F.r[i] = Math.max(P.r, 2e-4); F.E[i] = segs.E[P.s]; F.G[i] = segs.G[P.s]; F.rho[i] = segs.rho[P.s]; F.fnd[i] = segs.fnd ? segs.fnd[P.s] : 0; F.seg[i] = P.s; F.u[i] = P.u;\n    if (segs.MOR) F.MOR[i] = segs.MOR[P.s]; if (segs.tau) F.tau[i] = segs.tau[P.s]; if (segs.brittle) F.brittle[i] = segs.brittle[P.s];\n  }\n  return { F, nodesOf };\n}\n\n// ---- mass, modes and the response to a force (step 2)\n\n// lumped mass as one 6×6 block per node: each element's mass split between its ends, with the rotary inertia of each\n// half (about its end, and of the section) and its polar inertia in twist. extra[i]: kg carried at node i (leaves, fruit).\nfunction massBlocks(F, S, extra = null) {\n  const n = F.n, Mb = new Float64Array(n * 36), loc = [0, 0, 0];\n  const addRot = (nd, R, a, b) => { // Rᵀ diag(a, b, b) R into the rotational block of node nd\n    loc[0] = a; loc[1] = b; loc[2] = b;\n    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { let s = 0; for (let p = 0; p < 3; p++) s += R[p * 3 + i] * loc[p] * R[p * 3 + j]; Mb[nd * 36 + (3 + i) * 6 + 3 + j] += s; }\n  };\n  for (let i = 0; i < n; i++) {\n    const p = F.par[i]; if (p < 0) continue; const L = S.L[i], r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, m = F.rho[i] * A * L, R = S.R.subarray(i * 9, i * 9 + 9);\n    for (const nd of [p, i]) { for (let d = 0; d < 3; d++) Mb[nd * 36 + d * 7] += m / 2; addRot(nd, R, F.rho[i] * 2 * I * L / 2, m * L * L / 24 + F.rho[i] * I * L / 2); }\n  }\n  if (extra) for (let i = 0; i < n; i++) for (let d = 0; d < 3; d++) Mb[i * 36 + d * 7] += extra[i];\n  return Mb;\n}\nfunction mulBlocks(Mb, x, out = new Float64Array(x.length)) {\n  const n = x.length / 6;\n  for (let i = 0; i < n; i++) for (let a = 0; a < 6; a++) { let s = 0; for (let b = 0; b < 6; b++) s += Mb[i * 36 + a * 6 + b] * x[i * 6 + b]; out[i * 6 + a] = s; }\n  return out;\n}\n\n// symmetric eigen-decomposition of a small dense matrix (cyclic Jacobi); returns { val, vec (columns) }\nfunction jacobi(A, q) {\n  A = Float64Array.from(A); const V = new Float64Array(q * q); for (let i = 0; i < q; i++) V[i * q + i] = 1;\n  for (let sweep = 0; sweep < 60; sweep++) {\n    let off = 0; for (let i = 0; i < q; i++) for (let j = i + 1; j < q; j++) off += A[i * q + j] ** 2;\n    if (off < 1e-30 * (1 + A.reduce((s, v, k) => (k % (q + 1) === 0 ? s + v * v : s), 0))) break;\n    for (let p = 0; p < q; p++) for (let r = p + 1; r < q; r++) {\n      const apr = A[p * q + r]; if (Math.abs(apr) < 1e-300) continue;\n      const th = (A[r * q + r] - A[p * q + p]) / (2 * apr), t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1)), c = 1 / Math.sqrt(t * t + 1), sn = t * c;\n      for (let k = 0; k < q; k++) { const akp = A[k * q + p], akr = A[k * q + r]; A[k * q + p] = c * akp - sn * akr; A[k * q + r] = sn * akp + c * akr; }\n      for (let k = 0; k < q; k++) { const apk = A[p * q + k], ark = A[r * q + k]; A[p * q + k] = c * apk - sn * ark; A[r * q + k] = sn * apk + c * ark; }\n      for (let k = 0; k < q; k++) { const vkp = V[k * q + p], vkr = V[k * q + r]; V[k * q + p] = c * vkp - sn * vkr; V[k * q + r] = sn * vkp + c * vkr; }\n    }\n  }\n  return { val: Array.from({ length: q }, (_, i) => A[i * q + i]), vec: V };\n}\n\n// the lowest p modes of K φ = ω² M φ by block Lanczos on K⁻¹M (one solve with the factorization per Krylov vector),\n// with full M-orthogonalization and Rayleigh–Ritz on the whole basis. Blocks of 4 vectors, so near-equal pairs (the\n// two bending planes of a round stem) are both found. The p lowest Ritz pairs are returned whether or not each has\n// converged: they are M- and K-orthogonal, so the modal equations decouple exactly within the basis, and Krylov\n// vectors carry the forced response well (Wilson's load-dependent Ritz vectors). nconv: how many leading pairs have a\n// residual |Kφ − ω²Mφ| / |ω²Mφ| under tol, i.e. are true modes. A tree's low spectrum is dense (one cluster per limb),\n// so the last few of p are usually Ritz vectors, not modes. maxRuns > 1 grows the basis until all p converge.\n// Returns ω (rad/s, ascending), φ (p × 6n, M-normalised: φᵀMφ = 1), nconv and the basis size. A structure without supports has rigid-body\n// modes: factor K + c·M then (the ω returned are then of K + cM; subtract c from ω²).\nfunction modes(Fa, Mb, p, { tol = 1e-4, block = 4, m = Math.max(4 * p, 40), maxRuns = 1, seed = 1 } = {}) {\n  const N6 = Fa.n * 6; let rs = seed >>> 0 || 1; const rnd = () => ((rs = (Math.imul(rs, 1103515245) + 12345) >>> 0) / 4294967296 - 0.5);\n  const dotv = (a, b) => { let s = 0; for (let k = 0; k < N6; k++) s += a[k] * b[k]; return s; };\n  let start = Array.from({ length: block }, (_, j) => { const v = new Float64Array(N6); for (let k = 0; k < N6; k++) v[k] = Fa.held[k] ? 0 : j === 0 ? 1 : rnd(); return v; });\n  let out = null, basis = 0;\n  for (let run = 0; run < maxRuns; run++, m = Math.ceil(m * 1.5)) {\n    const Q = [], MQ = [], W = [];\n    const addVec = (v) => { // M-orthogonalize against the basis (twice), normalise; false if nothing new is left\n      for (let pass = 0; pass < 2; pass++) for (let j = 0; j < Q.length; j++) { const c = dotv(v, MQ[j]); if (c) for (let k = 0; k < N6; k++) v[k] -= c * Q[j][k]; }\n      const Mv = mulBlocks(Mb, v), nn = Math.sqrt(Math.max(0, dotv(v, Mv))); if (!(nn > 1e-300)) return false;\n      const before = Math.sqrt(Math.max(0, dotv(v, v))); if (before === 0) return false;\n      for (let k = 0; k < N6; k++) { v[k] /= nn; Mv[k] /= nn; } Q.push(v); MQ.push(Mv); return true;\n    };\n    let cur = []; for (const v of start) { const c = Float64Array.from(v); if (addVec(c)) cur.push(Q.length - 1); }\n    while (Q.length < m && cur.length) {\n      const next = [];\n      for (const j of cur) { const w = solve(Fa, MQ[j]); W[j] = Float64Array.from(w); if (Q.length >= m) continue; if (addVec(w)) next.push(Q.length - 1); else { const r = new Float64Array(N6); for (let k = 0; k < N6; k++) r[k] = Fa.held[k] ? 0 : rnd(); if (addVec(r)) next.push(Q.length - 1); } }\n      cur = next;\n    }\n    for (let j = 0; j < Q.length; j++) if (!W[j]) W[j] = solve(Fa, MQ[j]);\n    const q = Q.length, A = new Float64Array(q * q); // Rayleigh–Ritz on (K, M): A = Qᵀ K Q with Qᵀ M Q = I, eigenvalues ω²\n    const KQ = Q.map((v) => kmul(Fa, v, Mb)); // (not Qᵀ M K⁻¹ M Q: its unconverged pairs can hide stiff components behind a low frequency)\n    for (let i = 0; i < q; i++) for (let j = i; j < q; j++) A[i * q + j] = A[j * q + i] = (dotv(Q[i], KQ[j]) + dotv(Q[j], KQ[i])) / 2;\n    const { val, vec } = jacobi(A, q), ord = val.map((v, i) => i).sort((a, b) => val[a] - val[b]); // smallest ω² first\n    const want = Math.min(p, q), phi = new Float64Array(p * N6), w = new Float64Array(p), ritz = [];\n    let conv = true, nconv = 0;\n    for (let c = 0; c < want; c++) {\n      const z = ord[c], v = new Float64Array(N6); for (let i = 0; i < q; i++) { const zi = vec[i * q + z]; if (zi) for (let k = 0; k < N6; k++) v[k] += zi * Q[i][k]; }\n      const Mx = mulBlocks(Mb, v), nn = Math.sqrt(dotv(v, Mx)); for (let k = 0; k < N6; k++) { v[k] /= nn; Mx[k] /= nn; }\n      const lam = val[z], Kx = kmul(Fa, v, Mb); let rn = 0, mn = 0;\n      for (let k = 0; k < N6; k++) { if (Fa.held[k]) continue; rn += (Kx[k] - lam * Mx[k]) ** 2; mn += (lam * Mx[k]) ** 2; }\n      if (!(rn <= tol * tol * mn)) conv = false; else if (conv) nconv++;\n      phi.set(v, c * N6); w[c] = Math.sqrt(Math.max(0, lam)); ritz.push(v);\n    }\n    out = { p, n6: N6, w, phi, basis: q, runs: run + 1, converged: conv, nconv }; basis = q;\n    if (conv) break;\n    start = ritz.slice(0, Math.max(block, Math.min(ritz.length, block * 2)));\n  }\n  return out;\n}\n\n// K x as factored: the assembled blocks, the support springs and any shift c·M (held dofs are not used)\nfunction kmul(Fa, x, Mb) {\n  const y = mulK(Fa.F, Fa.S, x);\n  for (let k = 0; k < y.length; k++) { const sp = Fa.F.sup[k]; if (sp && sp !== Infinity) y[k] += sp * x[k]; }\n  if (Fa.M) { const Mx = mulBlocks(Fa.M, x); for (let k = 0; k < y.length; k++) y[k] += Fa.c * Mx[k]; }\n  return y;\n}\n\n// the static response the modes leave out (residual flexibility): K⁻¹ b − Σ φ_j φ_jᵀ b / ω_j². Added to the modal\n// motion it gives the exact static deflection under b, and the local give at a contact that a few modes miss.\nfunction residual(Fa, Md, b) {\n  const x = solve(Fa, b), N6 = Md.n6;\n  for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < N6; k++) s += Md.phi[j * N6 + k] * b[k]; s /= Md.w[j] ** 2; for (let k = 0; k < N6; k++) x[k] -= s * Md.phi[j * N6 + k]; }\n  return x;\n}\n\n// modal state: q, q̇ per mode, advanced exactly over dt with the modal forces f held constant (damping ratio zeta)\nfunction modalStep(Md, st, f, dt, zeta) {\n  for (let j = 0; j < Md.p; j++) {\n    const w = Md.w[j], z = typeof zeta === 'number' ? zeta : zeta[j], x0 = st.q[j] - f[j] / (w * w), v0 = st.v[j];\n    if (z < 1) {\n      const wd = w * Math.sqrt(1 - z * z), e = Math.exp(-z * w * dt), c = Math.cos(wd * dt), s = Math.sin(wd * dt);\n      st.q[j] = e * (x0 * (c + z * w / wd * s) + v0 * s / wd) + f[j] / (w * w);\n      st.v[j] = e * (v0 * (c - z * w / wd * s) - x0 * w * w / wd * s);\n    } else { const e = Math.exp(-w * dt); st.q[j] = e * (x0 + (v0 + w * x0) * dt) + f[j] / (w * w); st.v[j] = e * (v0 - w * (v0 + w * x0) * dt); } // critically damped (or over: treated as critical)\n  }\n}\nfunction modalForces(Md, b, out = new Float64Array(Md.p)) { const N6 = Md.n6; for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < N6; k++) s += Md.phi[j * N6 + k] * b[k]; out[j] = s; } return out; }\n\n// y = K x with the assembled blocks (no supports): for checks and for buckling / geometric-stiffness products\nfunction mulK(F, S, x, out = new Float64Array(x.length)) {\n  out.fill(0);\n  for (let i = 0; i < F.n; i++) {\n    for (let a = 0; a < 6; a++) { let s = 0; for (let b = 0; b < 6; b++) s += S.Kd[i * 36 + a * 6 + b] * x[i * 6 + b]; out[i * 6 + a] += s; }\n    const p = F.par[i]; if (p < 0) continue;\n    for (let a = 0; a < 6; a++) { let s = 0, t = 0; for (let b = 0; b < 6; b++) { s += S.Ko[i * 36 + a * 6 + b] * x[p * 6 + b]; t += S.Ko[i * 36 + b * 6 + a] * x[i * 6 + b]; } out[i * 6 + a] += s; out[p * 6 + a] += t; }\n  }\n  return out;\n}\n\n// ---- the outcome query (step 3)\n\n// everything the query needs about one structure, computed once when it comes near: factorization, gravity's load,\n// the stresses it already carries, and (with modes) its Ritz basis\nfunction prepare(F, { extra = null, modes: p = 0 } = {}) {\n  const S = assemble(F), Fa = factor(F, S);\n  const T = { F, S, Fa, extra, g: null, fg: null };\n  if (!Fa.ok) return T;\n  T.g = gravity(F, S, 9.81, extra); const xg = solve(Fa, T.g); T.fg = new Float64Array(F.n * 12); memberForces(F, S, xg, T.fg); T.xg = xg;\n  if (p) { T.Mb = massBlocks(F, S, extra); T.modes = modes(Fa, T.Mb, p); }\n  return T;\n}\n\n// the stress state of element i under gravity plus s times a unit load case (raw end forces fu), as the largest ratio\n// to strength over both ends: bending + axial against MOR, twist against tau\nfunction ratioAt(F, fg, fu, i, s) {\n  const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, o = i * 12;\n  let worst = 0;\n  for (const e of [0, 6]) {\n    const N = fg[o + e] + s * fu[o + e], T = fg[o + e + 3] + s * fu[o + e + 3], My = fg[o + e + 4] + s * fu[o + e + 4], Mz = fg[o + e + 5] + s * fu[o + e + 5];\n    const sb = Math.hypot(My, Mz) * r / I + Math.abs(N) / A, st = Math.abs(T) * r / (2 * I);\n    worst = Math.max(worst, sb / F.MOR[i], st / F.tau[i]);\n  }\n  return worst;\n}\n\n// the stress ratio of element i under gravity's stresses (T.fg) plus those of a displacement field x (6n), against its\n// strength (the larger of bending + axial over MOR and twist over tau, at either end)\nconst _k12 = new Float64Array(144), _u12 = new Float64Array(12);\nfunction elementRatio(F, T, x, i, fu = new Float64Array(12)) {\n  const p = F.par[i]; if (p < 0 || !(F.MOR[i] < Infinity)) return 0;\n  const R = T.S.R.subarray(i * 9, i * 9 + 9), L = T.S.L[i];\n  for (let e = 0; e < 4; e++) { const nd = e < 2 ? p : i, o = (e % 2) * 3; for (let a = 0; a < 3; a++) { let s = 0; for (let b = 0; b < 3; b++) s += R[a * 3 + b] * x[nd * 6 + o + b]; _u12[e * 3 + a] = s; } }\n  localK(L, F.E[i], F.G[i], F.r[i], _k12);\n  for (let a = 0; a < 12; a++) { let s = 0; for (let b = 0; b < 12; b++) s += _k12[a * 12 + b] * _u12[b]; fu[a] = s; }\n  const r = F.r[i], A = Math.PI * r * r, I = Math.PI * r ** 4 / 4, g = T.fg, o = i * 12; let worst = 0;\n  for (const e of [0, 6]) {\n    const N = g[o + e] + fu[e], Tq = g[o + e + 3] + fu[e + 3], My = g[o + e + 4] + fu[e + 4], Mz = g[o + e + 5] + fu[e + 5];\n    worst = Math.max(worst, (Math.hypot(My, Mz) * r / I + Math.abs(N) / A) / F.MOR[i], Math.abs(Tq) * r / (2 * I) / F.tau[i]);\n  }\n  return worst;\n}\n\n// What a force does to a structure. node: where it acts; dir: unit direction; Fmax: the most the body part would put\n// in; dClear: if set, the body only needs to move the point this far along dir (passing by), so the force is\n// min(Fmax, dClear / compliance); unset, the full Fmax is applied (a grab or a pull). still: below this displacement\n// it does not move. Linear statics about the loaded rest state (gravity's stresses included).\n// Returns { kind: 'free' | 'still' | 'bends' | 'breaks', c (m/N compliance along dir), F (force applied or at failure),\n// u (displacement along dir), at (failing element), brittle, crotch, d (distance from the contact to the failure) }\nfunction respond(T, node, dir, Fmax, { dClear = null, still = 0.01 } = {}) {\n  const { F, S, Fa } = T;\n  if (!Fa.ok) return { kind: 'free' };\n  const b = new Float64Array(F.n * 6); for (let d = 0; d < 3; d++) b[node * 6 + d] = dir[d];\n  const x = solve(Fa, b), c = x[node * 6] * dir[0] + x[node * 6 + 1] * dir[1] + x[node * 6 + 2] * dir[2];\n  const Fapp = dClear != null ? Math.min(Fmax, dClear / Math.max(c, 1e-12)) : Fmax;\n  const fu = new Float64Array(F.n * 12); memberForces(F, S, x, fu);\n  let at = -1, Fb = Infinity; // the weakest element: the smallest force that fails it, if under Fapp (bisection: the ratio is convex in s)\n  for (let i = 0; i < F.n; i++) {\n    if (F.par[i] < 0 || !(F.MOR[i] < Infinity)) continue;\n    if (ratioAt(F, T.fg, fu, i, Fapp) < 1) continue;\n    let lo = 0, hi = Fapp; if (ratioAt(F, T.fg, fu, i, 0) >= 1) hi = 0;\n    for (let k = 0; k < 40 && hi > 0; k++) { const mid = (lo + hi) / 2; if (ratioAt(F, T.fg, fu, i, mid) >= 1) hi = mid; else lo = mid; }\n    if (hi < Fb) { Fb = hi; at = i; }\n  }\n  if (at >= 0) {\n    const d = Math.hypot(F.X[at * 3] - F.X[node * 3], F.X[at * 3 + 1] - F.X[node * 3 + 1], F.X[at * 3 + 2] - F.X[node * 3 + 2]);\n    return { kind: 'breaks', c, F: Fb, u: c * Fb, at, brittle: F.brittle[at], crotch: F.crotch[at], stub: F.par[at] >= 0 && F.collar[F.par[at]] ? 1 : 0, d };\n  }\n  const u = c * Fapp;\n  return { kind: u < still ? 'still' : 'bends', c, F: Fapp, u };\n}\n\n// the job a worker runs for a live structure (src/structures.js modeJob): build, factor, Ritz modes\nfunction runModeJob(J) {\n  const F = create(J.n); for (const k of ['X', 'par', 'r', 'E', 'G', 'rho', 'sup', 'fnd']) F[k].set(J[k]);\n  const S = assemble(F), Fa = factor(F, S); if (!Fa.ok) return null;\n  const Md = modes(Fa, massBlocks(F, S, J.extra), J.p, { m: Math.max(3 * J.p, 24) }); return { w: Md.w, phi: Md.phi, p: Md.p, n6: Md.n6 };\n}\n";
+const PF = (() => {
+// The generation boundary for plant physics (docs/physics-v2.md): a grown plant graph (src/plants.js), with its roots
+// (PL.growRoots) if given, becomes one frame (src/frame.js) of numbers. Species and segment state are read here, and only
+// here; past this point a root, a trunk and a twig differ only in their numbers.
+
+// Material and strength rules [rough: to be checked against the wood handbook and field data]:
+// - E, MOR, specific gravity: the species' green-wood row (PL.ARCH[sp].wood). The handbook's green MOR is measured on
+//   5 cm square specimens; thinner green stems bend into far tighter curves before they fail (large deflection, and green
+//   wood yields in compression), so their bending strength rises to 5× MOR at 5 mm radius and under, falling linearly
+//   to 1× at 2.5 cm radius;
+// - dead wood: 1.25× stiffer, but decayed on a standing tree: 0.8× green MOR, and brittle (it separates cleanly when
+//   it fails; green wood's fibres hold it on as a hinge);
+// - G = E/15 (wood's shear modulus along the grain is roughly 1/12–1/20 of E); shear strength in twist 0.15 × MOR;
+// - density: green wood about twice its specific gravity × 1000 (the water it holds), dead wood 1.1×;
+// - strength varies from segment to segment: × a lognormal factor with a spread of 18 % (clear wood's MOR varies by
+//   about 16 % within a species, after the Wood Handbook; knots and decay add to that);
+// - forks: where two partners are near equal (the smaller over 0.7 of the larger's radius) bark can be included in the
+//   crotch, and the smaller partner's first element is weaker: × 0.5–0.9, drawn per fork (it fails at the fork).
+//   Otherwise the branch has a collar, stronger than the branch (× 1.3 on its first element), so it fails just beyond
+//   and leaves a stub;
+// - grown to carry itself: trees lay down wood where they are stressed, keeping stress roughly uniform and well under
+//   strength (Mattheck's axiom of uniform stress). The generator's shapes are not designed that way, so any element whose
+//   self-weight stress is over 0.4 of its strength is thickened until it is not (a few passes, re-solving each time).
+//   This changes the physics radius only, not the drawn one; it is reported (thickened) so it stays visible;
+// - roots: the same wood; an element under the ground surface (its midpoint below −its radius) rests on soil, a
+//   Winkler foundation of 3·10⁶ N/m³ (loose forest soil: 10⁶–10⁷) times its width;
+// - foliage: each leaf card of size s carries 0.1·s² kg (fresh leaves about 0.2 kg/m², half the card covered).
+// The stem's base is clamped (the root plate holds it; how the plate itself rotates is for windthrow, later).
+const SOIL_K = 3e6, SPREAD = 0.18;
+
+// one segment's material from its species' wood row (W: { E GPa, MOR MPa, sg }), whether it is dead, its mean radius,
+// and a random source for the strength spread
+function woodProps(W, dry, rm, rnd) {
+  let g = 0; for (let k = 0; k < 6; k++) g += rnd(); g = (g - 3) * Math.SQRT2; // ≈ unit normal
+  const E = W.E * 1e9 * (dry ? 1.25 : 1), thin = dry ? 0.8 : 1 + 4 * Math.min(1, Math.max(0, (0.025 - rm) / 0.02)), MOR = W.MOR * 1e6 * thin * Math.exp(SPREAD * g);
+  return { E, G: E / 15, rho: W.sg * 1000 * (dry ? 1.1 : 2), MOR, tau: 0.15 * MOR, brittle: dry ? 1 : 0 };
+}
+const seg0 = (n) => ({ n, par: new Int32Array(n), p0: new Float32Array(n * 3), p1: new Float32Array(n * 3), r0: new Float32Array(n), r1: new Float32Array(n), E: new Float64Array(n), G: new Float64Array(n), rho: new Float64Array(n), MOR: new Float64Array(n), tau: new Float64Array(n), brittle: new Uint8Array(n) });
+function setWood(segs, s, w) { segs.E[s] = w.E; segs.G[s] = w.G; segs.rho[s] = w.rho; segs.MOR[s] = w.MOR; segs.tau[s] = w.tau; segs.brittle[s] = w.brittle; }
+
+function plantSegments(P, R = null, seed = 1) {
+  const W = PL.ARCH[P.sp].wood, nP = P.n, nR = R ? R.n : 0, n = nP + nR, rnd = mulberry32((seed ^ 0x2545f491) >>> 0 || 1), segs = seg0(n);
+  for (let s = 0; s < n; s++) {
+    const isR = s >= nP, k = isR ? s - nP : s, Q = isR ? R : P;
+    segs.par[s] = isR ? (R.par[k] < 0 ? 0 : R.par[k] + nP) : P.par[k]; // a root's first segment joins the stem's first (at its base)
+    for (let d = 0; d < 3; d++) { segs.p0[s * 3 + d] = Q.p0[k * 3 + d]; segs.p1[s * 3 + d] = Q.p1[k * 3 + d]; }
+    segs.r0[s] = Q.r0[k]; segs.r1[s] = Q.r1[k];
+    setWood(segs, s, woodProps(W, !isR && P.st[k] !== PL.LIVE, (Q.r0[k] + Q.r1[k]) / 2, rnd));
+  }
+  return segs;
+}
+
+// the rules applied once the frame is built: forks (weak crotches, collars), soil under the ground surface (ground(x, z):
+// its height; plant-local flat ground by default), and growing to carry itself. Returns how many elements were thickened.
+function finishFrame(F, extra, { seed = 1, ground = () => 0 } = {}) {
+  const kids = new Array(F.n).fill(0), big = new Float64Array(F.n); // forks: a node with more than one element leaving it
+  for (let i = 0; i < F.n; i++) { const p = F.par[i]; if (p >= 0) { kids[p]++; big[p] = Math.max(big[p], F.r[i]); } }
+  const rnd = mulberry32((seed ^ 0x6a09e667) >>> 0 || 1);
+  for (let i = 0; i < F.n; i++) {
+    const p = F.par[i]; if (p < 0) continue;
+    if (kids[p] > 1 && F.r[i] < big[p]) {
+      if (F.r[i] > 0.7 * big[p]) { F.crotch[i] = 1; const f = 0.5 + 0.4 * rnd(); F.MOR[i] *= f; F.tau[i] *= f; } // near-equal partners: included bark
+      else { F.MOR[i] *= 1.3; F.tau[i] *= 1.3; F.collar[i] = 1; } // a branch collar
+    }
+    const xm = (F.X[p * 3] + F.X[i * 3]) / 2, ym = (F.X[p * 3 + 1] + F.X[i * 3 + 1]) / 2, zm = (F.X[p * 3 + 2] + F.X[i * 3 + 2]) / 2;
+    if (ym - F.r[i] <= ground(xm, zm) + 0.01) F.fnd[i] = SOIL_K * 2 * F.r[i]; // resting on or in the soil
+  }
+  return carryItself(F, extra);
+}
+
+function plantFrame(P, { roots = null, maxEl = 0.25, foliage = true, seed = 1 } = {}) {
+  const segs = plantSegments(P, roots, seed), { F, nodesOf } = FR.fromSegments(segs, { maxEl });
+  for (let d = 0; d < 6; d++) F.sup[d] = Infinity; // welded into the soil at the collar
+  const extra = new Float64Array(F.n);
+  if (foliage) for (const lf of P.leaves) { const N = nodesOf[lf.node]; let k = 0; for (let j = 1; j < N.us.length; j++) if (Math.abs(N.us[j] - lf.u) < Math.abs(N.us[k] - lf.u)) k = j; extra[N.ids[k]] += 0.1 * lf.size * lf.size; }
+  const thickened = finishFrame(F, extra, { seed, ground: (x, z) => 0 });
+  return { F, nodesOf, segs, extra, nPlant: P.n, thickened };
+}
+
+// thicken what its own weight overstresses (see the header); returns how many elements were thickened
+function carryItself(F, extra, { target = 0.4, passes = 6 } = {}) {
+  const hit = new Uint8Array(F.n);
+  for (let pass = 0; pass < passes; pass++) {
+    const S = FR.assemble(F), Fa = FR.factor(F, S); if (!Fa.ok) break;
+    const mf = FR.memberForces(F, S, FR.solve(Fa, FR.gravity(F, S, 9.81, extra))); let any = false;
+    for (let i = 0; i < F.n; i++) {
+      if (F.par[i] < 0) continue; const q = Math.max(mf[i * 6 + 4] / F.MOR[i], mf[i * 6 + 5] / F.tau[i]);
+      if (q > target) { F.r[i] *= Math.min(2, Math.cbrt(q / target) * 1.02); hit[i] = 1; any = true; } // stress in bending and twist goes as 1/r³
+    }
+    if (!any) break;
+  }
+  return hit.reduce((a, b) => a + b, 0);
+}
+
+return { woodProps, setWood, plantSegments, finishFrame, plantFrame, carryItself, emptySegments: seg0 };
+})();
+const ST = (() => {
+// Live structures (docs/physics-v2.md, step 4): any plant matter near the body, as a frame (src/frame.js) with a Ritz
+// basis, pushed by the body each frame. No three.js and no labels: an owner in the game hands over a segment graph in
+// world coordinates with its numbers (src/plant-frame.js sets them), and gets back how to draw each segment and what the
+// body feels.
+//
+// Each frame, for the contacts the body makes:
+//   1. the force at each contact is what moves that point out of the body by the end of the frame (projected
+//      Gauss–Seidel over the contacts), using the one-step compliance: the residual flexibility (static, the modes
+//      left out) plus each mode's response over one step to a force held over it, (1 − cos ωΔt)/ω². So the mass a push
+//      has to move is in the force, and the solve agrees with the time step. Each force is capped by what that body part
+//      would put in; whatever is left is the body's to take.
+//   2. the modes advance exactly with those forces held over the step; the displacement is the modes plus the residual.
+//   3. the stresses along the path from each contact to the support (the only elements a point load loads in a tree),
+//      with gravity's, against strength: the first element at 1 breaks.
+//   4. each segment is drawn as a rigid piece turned by the rotation where it sits, its base carried by its parent
+//      (lengths kept), as the game's per-segment turn texture expects.
+// Until modes arrive (computed off the main thread) a structure answers quasi-statically: residual = full static.
+
+// spec: { n, par (segment parents, parent-first), ws (Float32Array 7n: x0 y0 z0 x1 y1 z1 r0, world), r1 (n), wood(s) →
+// { E G rho MOR tau brittle }, extra (n, kg carried by each segment: foliage), clampRoots (graph roots welded where they
+// start), ground(x, z), gone (n, 1 = not there), seed, maxEl }
+function build(spec) {
+  const { n, par, ws, r1, gone } = spec, keep = [], map = new Int32Array(n).fill(-1);
+  for (let s = 0; s < n; s++) { if (gone && gone[s]) continue; if (par[s] >= 0 && map[par[s]] < 0) continue; map[s] = keep.length; keep.push(s); }
+  const m = keep.length, segs = PF.emptySegments(m);
+  keep.forEach((s, j) => {
+    segs.par[j] = par[s] >= 0 ? map[par[s]] : -1;
+    for (let d = 0; d < 3; d++) { segs.p0[j * 3 + d] = ws[s * 7 + d]; segs.p1[j * 3 + d] = ws[s * 7 + 3 + d]; }
+    segs.r0[j] = ws[s * 7 + 6]; segs.r1[j] = r1 ? r1[s] : ws[s * 7 + 6]; PF.setWood(segs, j, spec.wood(s));
+  });
+  const { F, nodesOf } = FR.fromSegments(segs, { maxEl: spec.maxEl ?? 0.3 });
+  if (spec.clampRoots) for (let i = 0; i < F.n; i++) if (F.par[i] < 0) for (let d = 0; d < 6; d++) F.sup[i * 6 + d] = Infinity;
+  const extra = new Float64Array(F.n);
+  if (spec.extra) keep.forEach((s, j) => { const w = spec.extra[s]; if (!w) return; const ids = nodesOf[j].ids; for (let q = 1; q < ids.length; q++) extra[ids[q]] += w / (ids.length - 1); });
+  PF.finishFrame(F, extra, { seed: spec.seed ?? 1, ground: spec.ground ?? (() => -Infinity) });
+  const T = FR.prepare(F, { extra });
+  const S = { n, m, keep, map, segPar: segs.par, ws, F, nodesOf, T, extra, rigid: !T.Fa.ok, Md: null, q: null, v: null, cols: new Map(), force: new Map(), awake: true, quiet: 0, zeta: spec.zeta ?? 0.05,
+    a2: new Float32Array(n * 3), qt: new Float32Array(n * 4), D: new Float32Array(n * 4), u: null, broken: [] };
+  for (let s = 0; s < n; s++) { S.qt[s * 4 + 3] = 1; for (let d = 0; d < 3; d++) S.a2[s * 3 + d] = ws[s * 7 + d]; }
+  S.mid = keep.map((s, j) => { const ids = nodesOf[j].ids; return ids[Math.max(1, ids.length >> 1)]; }); // where each segment's turn is read
+  return S;
+}
+
+// what the worker needs to compute the modes, and attaching its answer (or computing it here, for tests)
+function modeJob(S, p = 12) { const F = S.F; return { n: F.n, X: F.X, par: F.par, r: F.r, E: F.E, G: F.G, rho: F.rho, sup: F.sup, fnd: F.fnd, extra: S.extra, p }; }
+const runModeJob = FR.runModeJob;
+function attachModes(S, Md) {
+  if (!Md || S.rigid) return; S.Md = Md; S.q = new Float64Array(Md.p); S.v = new Float64Array(Md.p);
+  if (S.force.size) { const f = staticOf(S); for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < Md.n6; k++) s += Md.phi[j * Md.n6 + k] * f.b[k]; S.q[j] = s / Md.w[j] ** 2; } } // start at the static state the contacts hold
+}
+
+// unit-load solutions at a node (3 solves, cached): displacement fields for unit forces along x, y, z
+function col(S, node) {
+  let c = S.cols.get(node); if (c) return c;
+  const N6 = S.F.n * 6; c = new Float64Array(3 * N6);
+  for (let d = 0; d < 3; d++) { const b = new Float64Array(N6); b[node * 6 + d] = 1; c.set(FR.solve(S.T.Fa, b), d * N6); }
+  S.cols.set(node, c); if (S.cols.size > 64) S.cols.delete(S.cols.keys().next().value); return c;
+}
+// the frame node nearest a point at fraction t along (kept) segment j
+function nodeAt(S, j, t) { const N = S.nodesOf[j]; let k = 0; for (let q = 1; q < N.us.length; q++) if (Math.abs(N.us[q] - t) < Math.abs(N.us[k] - t)) k = q; return N.ids[k]; }
+
+// the static field of the current contact forces: displacement (6n) and the load vector
+function staticOf(S) {
+  const N6 = S.F.n * 6, x = new Float64Array(N6), b = new Float64Array(N6);
+  const add = (node, d, fd) => { if (!fd) return; const C = col(S, node); b[node * 6 + d] += fd; for (let k = 0; k < N6; k++) x[k] += fd * C[d * N6 + k]; };
+  for (const c of S.force.values()) if (c.f > 0) for (let d = 0; d < 3; d++) add(c.node, d, c.f * c.n[d]);
+  for (const l of S.loads || []) for (let d = 0; d < 3; d++) add(l.node, d, l.F[d]);
+  return { x, b };
+}
+
+// contacts: [{ key, seg (the owner's segment index), t (0..1 along it), n (unit: the way the plant must move), depth (m
+// of overlap now; negative: a gap), Fcap (N), Cb (m/N: the body part's own give, in series with the plant's), cap (body
+// capsule index) }]. Returns per contact the force applied and
+// the overlap left for the body; fills S.broken with any failures this step.
+function step(S, dt, contacts, loads = []) { // loads: [{ seg, t, F: [x y z] N }] applied as given (a hand's push)
+  S.broken.length = 0;
+  if (S.rigid) return contacts.map((c) => ({ c, f: 0, left: Math.max(0, c.depth) })); // nothing holds it: not simulated (rolling and sliding are for later)
+  const F = S.F, N6 = F.n * 6, Md = S.Md, p = Md ? Md.p : 0;
+  const live = new Map(); // keep the force of contacts still touching; new ones start at 0
+  const cs = [];
+  for (const c of contacts) {
+    const j = S.map[c.seg]; if (j < 0) continue; const node = nodeAt(S, j, c.t), old = S.force.get(c.key);
+    const e = { key: c.key, node, n: c.n, depth: c.depth, Fcap: c.Fcap, Cb: c.Cb ?? 0, cap: c.cap, f: old ? old.f : 0, f0: old ? old.f : 0, c, u0: moved(S, node, c.n) };
+    cs.push(e); live.set(c.key, e);
+  }
+  S.force = live;
+  const k = cs.length;
+  if (k) {
+    // the one-step compliance between contacts: residual (static minus the modes' static) plus the modes over one step
+    const g = new Float64Array(p); for (let m2 = 0; m2 < p; m2++) { const w = Md.w[m2]; g[m2] = (1 - Math.cos(w * dt)) / (w * w) - 1 / (w * w); } // (added to the static part)
+    const phin = cs.map((e) => { const a = new Float64Array(p); for (let m2 = 0; m2 < p; m2++) { const o = m2 * N6 + e.node * 6; a[m2] = Md.phi[o] * e.n[0] + Md.phi[o + 1] * e.n[1] + Md.phi[o + 2] * e.n[2]; } return a; });
+    const Ce = new Float64Array(k * k);
+    for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) {
+      const C = col(S, cs[b].node), na = cs[a].n, nb = cs[b].n, o = cs[a].node * 6; let s = 0;
+      for (let d = 0; d < 3; d++) for (let e2 = 0; e2 < 3; e2++) s += na[e2] * nb[d] * C[d * N6 + o + e2];
+      for (let m2 = 0; m2 < p; m2++) s += phin[a][m2] * phin[b][m2] * g[m2]; // (static − Σφφ/ω²) + Σφφ(1 − cos ωΔt)/ω²
+      Ce[a * k + b] = s;
+    }
+    for (let it = 0; it < 12; it++) for (let a = 0; a < k; a++) { // projected Gauss–Seidel: each contact cleared, given the others
+      let r = cs[a].depth - cs[a].Cb * (cs[a].f - cs[a].f0); for (let b = 0; b < k; b++) r -= Ce[a * k + b] * (cs[b].f - cs[b].f0); // (the body part gives too)
+      cs[a].f = Math.min(cs[a].Fcap, Math.max(0, cs[a].f + r / Math.max(Ce[a * k + a] + cs[a].Cb, 1e-9)));
+    }
+  }
+  // the modes over the step, with the forces held
+  S.loads = loads.map((l) => { const j = S.map[l.seg]; return j < 0 ? null : { node: nodeAt(S, j, l.t), F: l.F }; }).filter(Boolean);
+  const st = staticOf(S);
+  if (Md) { const fm = FR.modalForces(Md, st.b); FR.modalStep(Md, { q: S.q, v: S.v }, fm, dt, S.zeta); }
+  // displacement: modes + residual (static minus the modes' static share)
+  const u = Float64Array.from(st.x);
+  if (Md) { const fm = FR.modalForces(Md, st.b); for (let m2 = 0; m2 < p; m2++) { const a = S.q[m2] - fm[m2] / Md.w[m2] ** 2; if (a) for (let q = 0; q < N6; q++) u[q] += a * Md.phi[m2 * N6 + q]; } }
+  S.u = u;
+  // stresses along each contact's path to the support
+  if (k || S.loads.length) {
+    const seen = new Uint8Array(F.n), fu = new Float64Array(12);
+    for (const e of [...cs, ...S.loads]) for (let i = e.node; i >= 0 && F.par[i] >= 0; i = F.par[i]) {
+      if (seen[i]) break; seen[i] = 1;
+      if (FR.elementRatio(F, S.T, u, i, fu) >= 1) { const s = S.keep[F.seg[i]]; if (!S.broken.some((b) => b.seg === s)) S.broken.push({ seg: s, node: i, brittle: F.brittle[i], crotch: F.crotch[i], stub: F.par[i] >= 0 && F.collar[F.par[i]] ? 1 : 0 }); }
+    }
+  }
+  // energy and sleep
+  let en = 0; if (Md) for (let m2 = 0; m2 < p; m2++) en += 0.5 * (S.v[m2] ** 2 + (Md.w[m2] * S.q[m2]) ** 2);
+  S.quiet = k || S.loads.length || en > 1e-7 ? 0 : S.quiet + dt; S.awake = S.quiet < 0.5;
+  pose(S);
+  return cs.map((e) => ({ c: e.c, f: e.f, node: e.node, left: Math.max(0, e.depth - moved(S, e.node, e.n) + movedBefore(e)) }));
+}
+
+// the body's share: the overlap the plant did not clear this step. The depth was measured against the pose drawn
+// last step (u0 at the node), so what cleared it is how much further the node moved along n.
+function movedBefore(e) { return e.u0 ?? 0; }
+// how far a node has moved along n from rest (after step)
+function moved(S, node, n) { const u = S.u; return u ? u[node * 6] * n[0] + u[node * 6 + 1] * n[1] + u[node * 6 + 2] * n[2] : 0; }
+
+// how each segment is drawn: a rigid piece from its first node's displaced position, turned to point at its last
+// node's displaced position (the shortest turn; twist about its own axis is left out). The same pose is what contacts
+// are found against, so drawing, contact and solve agree.
+function pose(S) {
+  const { n, ws, u, keep } = S, Q = S.qt, A2 = S.a2, D = S.D, t = [0, 0, 0], done = new Uint8Array(n);
+  for (let j = 0; j < keep.length; j++) {
+    const s = keep[j], ids = S.nodesOf[j].ids, b0 = ids[0], e = ids[ids.length - 1], o = s * 7;
+    const ax = ws[o] + (u ? u[b0 * 6] : 0), ay = ws[o + 1] + (u ? u[b0 * 6 + 1] : 0), az = ws[o + 2] + (u ? u[b0 * 6 + 2] : 0);
+    let dx = ws[o + 3] - ws[o], dy = ws[o + 4] - ws[o + 1], dz = ws[o + 5] - ws[o + 2]; const L = Math.hypot(dx, dy, dz) || 1e-9; dx /= L; dy /= L; dz /= L;
+    let ex = ws[o + 3] + (u ? u[e * 6] : 0) - ax, ey = ws[o + 4] + (u ? u[e * 6 + 1] : 0) - ay, ez = ws[o + 5] + (u ? u[e * 6 + 2] : 0) - az; const el = Math.hypot(ex, ey, ez) || 1e-9; ex /= el; ey /= el; ez /= el;
+    let qx = dy * ez - dz * ey, qy = dz * ex - dx * ez, qz = dx * ey - dy * ex, qw = 1 + dx * ex + dy * ey + dz * ez; // the shortest turn from rest to now
+    if (qw < 1e-6) { qx = 0; qy = 0; qz = 1; qw = 0; } const ql = Math.hypot(qx, qy, qz, qw); Q[s * 4] = qx / ql; Q[s * 4 + 1] = qy / ql; Q[s * 4 + 2] = qz / ql; Q[s * 4 + 3] = qw / ql;
+    A2[s * 3] = ax; A2[s * 3 + 1] = ay; A2[s * 3 + 2] = az;
+    rot(Q, s * 4, ws[o + 3] - ws[o], ws[o + 4] - ws[o + 1], ws[o + 5] - ws[o + 2], t);
+    for (let d = 0; d < 3; d++) D[s * 4 + d] = A2[s * 3 + d] + t[d] - ws[o + 3 + d];
+    D[s * 4 + 3] = Math.abs(D[s * 4]) + Math.abs(D[s * 4 + 1]) + Math.abs(D[s * 4 + 2]) > 1e-5 ? 1 : 0; done[s] = 1;
+  }
+  for (let s = 0; s < n; s++) if (!done[s]) D[s * 4 + 3] = 2; // gone
+}
+function rot(q, j, x, y, z, out) { const qx = q[j], qy = q[j + 1], qz = q[j + 2], qw = q[j + 3], tx = 2 * (qy * z - qz * y), ty = 2 * (qz * x - qx * z), tz = 2 * (qx * y - qy * x); out[0] = x + qw * tx + qy * tz - qz * ty; out[1] = y + qw * ty + qz * tx - qx * tz; out[2] = z + qw * tz + qx * ty - qy * tx; return out; }
+
+// the drawn segment j's ends now (for contact tests): [ax ay az bx by bz r]
+function drawnSeg(S, s, out) {
+  const t = [0, 0, 0], ws = S.ws; rot(S.qt, s * 4, ws[s * 7 + 3] - ws[s * 7], ws[s * 7 + 4] - ws[s * 7 + 1], ws[s * 7 + 5] - ws[s * 7 + 2], t);
+  out[0] = S.a2[s * 3]; out[1] = S.a2[s * 3 + 1]; out[2] = S.a2[s * 3 + 2]; out[3] = out[0] + t[0]; out[4] = out[1] + t[1]; out[5] = out[2] + t[2]; out[6] = ws[s * 7 + 6]; return out;
+}
+
+// the body's capsules against the drawn segments: caps [ax ay az bx by bz r] × nc, Fcap(c): the most capsule c pushes
+// with. Contacts still held from last step but now apart are kept with a negative depth (the gap), so their force
+// lets go through the solve rather than vanishing.
+function findContacts(S, caps, Fcap, Cb = () => 0, pad = 0.05) {
+  const out = [], seg = new Float64Array(7), nc = caps.length / 7, box = [Infinity, -Infinity, Infinity, -Infinity, Infinity, -Infinity];
+  for (let c = 0; c < nc; c++) { const R = caps[c * 7 + 6] + pad; for (const e of [0, 3]) { box[0] = Math.min(box[0], caps[c * 7 + e] - R); box[1] = Math.max(box[1], caps[c * 7 + e] + R); box[2] = Math.min(box[2], caps[c * 7 + e + 1] - R); box[3] = Math.max(box[3], caps[c * 7 + e + 1] + R); box[4] = Math.min(box[4], caps[c * 7 + e + 2] - R); box[5] = Math.max(box[5], caps[c * 7 + e + 2] + R); } }
+  for (const s of S.keep) {
+    drawnSeg(S, s, seg); const r = seg[6];
+    if (Math.max(seg[0], seg[3]) + r < box[0] || Math.min(seg[0], seg[3]) - r > box[1] || Math.max(seg[1], seg[4]) + r < box[2] || Math.min(seg[1], seg[4]) - r > box[3] || Math.max(seg[2], seg[5]) + r < box[4] || Math.min(seg[2], seg[5]) - r > box[5]) continue;
+    for (let c = 0; c < nc; c++) {
+      const o = c * 7, h = segSeg(seg[0], seg[1], seg[2], seg[3], seg[4], seg[5], caps[o], caps[o + 1], caps[o + 2], caps[o + 3], caps[o + 4], caps[o + 5]), depth = caps[o + 6] + r - h[0], key = s * 64 + c;
+      if (depth <= 0 && !S.force.has(key)) continue;
+      const dl = h[0] > 1e-6 ? h[0] : 1, n = h[0] > 1e-6 ? [h[3] / dl, h[4] / dl, h[5] / dl] : [0, 1, 0];
+      out.push({ key, seg: s, t: h[1], n, depth, Fcap: Fcap(c), Cb: Cb(c), cap: c, at: [caps[o] + (caps[o + 3] - caps[o]) * h[2], caps[o + 1] + (caps[o + 4] - caps[o + 1]) * h[2], caps[o + 2] + (caps[o + 5] - caps[o + 2]) * h[2]], R: caps[o + 6] });
+    }
+  }
+  return out;
+}
+// closest points of segments p (a→b) and q: [distance, s on p, t on q, dx, dy, dz (from q's point to p's)]
 function segSeg(p0x, p0y, p0z, p1x, p1y, p1z, q0x, q0y, q0z, q1x, q1y, q1z) {
   const d1x = p1x - p0x, d1y = p1y - p0y, d1z = p1z - p0z, d2x = q1x - q0x, d2y = q1y - q0y, d2z = q1z - q0z, rx = p0x - q0x, ry = p0y - q0y, rz = p0z - q0z;
   const a = d1x * d1x + d1y * d1y + d1z * d1z, e = d2x * d2x + d2y * d2y + d2z * d2z, f = d2x * rx + d2y * ry + d2z * rz;
   let s = 0, t = 0;
-  if (a < 1e-12 && e < 1e-12) { s = t = 0; } else if (a < 1e-12) { t = Math.min(1, Math.max(0, f / e)); } else {
+  if (a < 1e-12 && e < 1e-12) { s = 0; t = 0; } else if (a < 1e-12) { t = Math.min(1, Math.max(0, f / e)); } else {
     const c = d1x * rx + d1y * ry + d1z * rz;
-    if (e < 1e-12) s = Math.min(1, Math.max(0, -c / a)); else { const bb = d1x * d2x + d1y * d2y + d1z * d2z, den = a * e - bb * bb; s = den > 1e-12 ? Math.min(1, Math.max(0, (bb * f - c * e) / den)) : 0; t = (bb * s + f) / e; if (t < 0) { t = 0; s = Math.min(1, Math.max(0, -c / a)); } else if (t > 1) { t = 1; s = Math.min(1, Math.max(0, (bb - c) / a)); } }
+    if (e < 1e-12) s = Math.min(1, Math.max(0, -c / a)); else { const b = d1x * d2x + d1y * d2y + d1z * d2z, den = a * e - b * b; s = den > 1e-12 ? Math.min(1, Math.max(0, (b * f - c * e) / den)) : 0; t = (b * s + f) / e; if (t < 0) { t = 0; s = Math.min(1, Math.max(0, -c / a)); } else if (t > 1) { t = 1; s = Math.min(1, Math.max(0, (b - c) / a)); } }
   }
-  const dx = p0x + d1x * s - q0x - d2x * t, dy = p0y + d1y * s - q0y - d2y * t, dz = p0z + d1z * s - q0z - d2z * t;
+  const dx = p0x + d1x * s - (q0x + d2x * t), dy = p0y + d1y * s - (q0y + d2y * t), dz = p0z + d1z * s - (q0z + d2z * t);
   return [Math.hypot(dx, dy, dz), s, t, dx, dy, dz];
 }
 
-// Capsules pushing on the branches (the body, or anything else): a branch overlapped by a capsule is moved out of it, as far as
-// a push of at most Fm can bend it (the stiffness felt at that point is k/φ²); whatever overlap is left is the capsule's to
-// take (outD: per capsule xyz, and its length in w). The force on each capsule (outF xyz) and the hardest contact point
-// (outP: point, normal, force) are what the body feels. capV: each capsule's velocity (it carries the branch at that pace).
-function contact(M, P, ws, X, caps, capV, Fm, outF, outP, outD, box, budget) { // budget: { left } newtons shared by every contact this pass (a body pushes with so much in all)
-  const n = Math.min(P.n, M.n), A2 = X.a2, Q = X.q;
-  let hits = 0;
-  for (let i = 0; i < n; i++) {
-    const b = M.nodeB[i]; if (b < 0 || M.gone[b]) continue;
-    const k = i * 7, r = ws[k + 6]; qrot(Q, i * 4, ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2], _t);
-    const ax = A2[i * 3], ay = A2[i * 3 + 1], az = A2[i * 3 + 2], bx = ax + _t[0], by = ay + _t[1], bz = az + _t[2];
-    if (Math.max(ax, bx) + r < box[0] || Math.min(ax, bx) - r > box[1] || Math.max(ay, by) + r < box[2] || Math.min(ay, by) - r > box[3] || Math.max(az, bz) + r < box[4] || Math.min(az, bz) - r > box[5]) continue;
-    for (let c = 0; c < caps.length; c += 7) {
-      const R = caps[c + 6], h = segSeg(ax, ay, az, bx, by, bz, caps[c], caps[c + 1], caps[c + 2], caps[c + 3], caps[c + 4], caps[c + 5]), pen = R + r - h[0];
-      if (pen <= 0) continue;
-      const dl = h[0] || 1e-6, nx = h[0] > 1e-6 ? h[3] / dl : 0, ny = h[0] > 1e-6 ? h[4] / dl : 1, nz = h[0] > 1e-6 ? h[5] / dl : 0; // push direction on the branch
-      // the point gives way through every branch from here to the anchor, springs in series: compliance φ(s)²/k for this branch at
-      // the contact and for each ancestor where its child grows. The push is shared by compliance; the force is displacement over the
-      // summed compliance, at most Fm (beyond that the capsule yields). Each branch's base feels the force times its arm.
-      const ch = M._ch || (M._ch = []); ch.length = 0; let C = 0;
-      for (let bb = b, ss = M.s0[i] + (M.s1[i] - M.s0[i]) * h[1], d = 0; bb >= 0 && d < 8; d++) {
-        if (M.gone[bb]) break; const kk = M.k[bb] * (M.hinge[bb] ? 0.01 : 1), sq = Math.max(0.02, ss), c2 = phi(sq) ** 2 / kk; ch.push(bb, sq, c2); C += c2;
-        const a = M.att[bb]; if (a < 0) break; ss = M.s1[a]; bb = M.nodeB[a];
-      }
-      if (!(C > 0)) continue;
-      let xNow = 0; // how far this point is already held out along the push, by all of them
-      for (let q = 0; q < ch.length; q += 3) { const bb = ch[q], o = bb * 3, at = M.att[bb]; if (at >= 0) qinv(Q, at * 4, nx, ny, nz, _t); else { _t[0] = nx; _t[1] = ny; _t[2] = nz; } xNow += phi(ch[q + 1]) * Math.max(0, M.u[o] * _t[0] + M.u[o + 1] * _t[1] + M.u[o + 2] * _t[2]); }
-      const Fc = budget ? Math.min(Fm, Math.max(30, budget.left)) : Fm, xNew = Math.min(xNow + pen, Math.max(xNow, Fc * C)), dX = xNew - xNow, F = Math.min(Fc, xNew / C), ci = c / 7; if (budget) budget.left -= F;
-      let done = 0;
-      for (let pass = 0, Cp = C, want = dX; pass < 2 && want > 1e-5 && Cp > 0; pass++) { // a branch at its limit passes its share on to the rest
-        let Cn = 0, got = 0;
-        for (let q = 0; q < ch.length; q += 3) {
-          const bb = ch[q], sq = ch[q + 1], o = bb * 3, at = M.att[bb], ph = phi(sq); if (ch[q + 2] <= 0) continue; if (at >= 0) qinv(Q, at * 4, nx, ny, nz, _t); else { _t[0] = nx; _t[1] = ny; _t[2] = nz; }
-          const dx = M.d0[o], dy = M.d0[o + 1], dz = M.d0[o + 2], al = _t[0] * dx + _t[1] * dy + _t[2] * dz; let ex = _t[0] - al * dx, ey = _t[1] - al * dy, ez = _t[2] - al * dz; const el = Math.hypot(ex, ey, ez); if (el < 1e-6) continue; ex /= el; ey /= el; ez /= el;
-          const du = want * ch[q + 2] / Cp / ph, ub = M.u[o] * ex + M.u[o + 1] * ey + M.u[o + 2] * ez; M.u[o] += ex * du; M.u[o + 1] += ey * du; M.u[o + 2] += ez * du;
-          const um = M.L[bb] * (M.hinge[bb] ? 1.5 : 1), ul = Math.hypot(M.u[o], M.u[o + 1], M.u[o + 2]); let capped = false; if (ul > um) { const f = um / ul; M.u[o] *= f; M.u[o + 1] *= f; M.u[o + 2] *= f; capped = true; }
-          const moved = ph * Math.max(0, M.u[o] * ex + M.u[o + 1] * ey + M.u[o + 2] * ez - ub); got += moved; // what it actually moved (a branch at its limit moves no further)
-          if (capped) ch[q + 2] = -ch[q + 2]; else Cn += ch[q + 2];
-          M.awake[bb] = 1; M.touched[bb] = 1; M.quiet[bb] = 0; M.mom[bb] = Math.max(M.mom[bb], F * sq * M.L[bb]);
-          if (capV && pass === 0) { const cv = (capV[ci * 3] * -nx + capV[ci * 3 + 1] * -ny + capV[ci * 3 + 2] * -nz) * ch[q + 2] / Cp / ph, vn = M.v[o] * ex + M.v[o + 1] * ey + M.v[o + 2] * ez; if (cv > vn) { M.v[o] += (cv - vn) * ex; M.v[o + 1] += (cv - vn) * ey; M.v[o + 2] += (cv - vn) * ez; } } // it moves at the capsule's pace (no faster)
-        }
-        done += got; want -= got; Cp = Cn;
-      }
-      if (outF) { outF[ci * 3] -= nx * F; outF[ci * 3 + 1] -= ny * F; outF[ci * 3 + 2] -= nz * F; }
-      if (outP && F >= outP[ci * 7 + 6]) { outP.set([caps[c] + (caps[c + 3] - caps[c]) * h[2] + nx * R, caps[c + 1] + (caps[c + 4] - caps[c + 1]) * h[2] + ny * R, caps[c + 2] + (caps[c + 5] - caps[c + 2]) * h[2] + nz * R, -nx, -ny, -nz, F], ci * 7); }
-      let loc = 0; const short = pen - Math.min(dX, done);
-      if (short > 2e-3 && dX > 0) { // what one bend of the whole branch could not clear: this segment bends at its own base (a thin branch wraps round you)
-        const seg = Math.hypot(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]), arm = Math.max(0.04, h[1] * seg), at = M.att[b];
-        qinv(Q, i * 4, nx, ny, nz, _t); const n0 = _t[0], n1 = _t[1], n2 = _t[2]; // the push in this segment's own (current) frame
-        const sx = (ws[k + 3] - ws[k]) / (seg || 1), sy = (ws[k + 4] - ws[k + 1]) / (seg || 1), sz = (ws[k + 5] - ws[k + 2]) / (seg || 1);
-        let axx = sy * n2 - sz * n1, axy = sz * n0 - sx * n2, axz = sx * n1 - sy * n0; const axl = Math.hypot(axx, axy, axz);
-        if (axl > 1e-4) { const ang = Math.min(0.6, short / arm); axx /= axl; axy /= axl; axz /= axl;
-          // into the branch's rest axes (where rho lives): the segment's current turn relative to the branch's carrier, approximately the local frame
-          let cx = axx * ang, cy = axy * ang, cz = axz * ang; if (at >= 0) { qrot(Q, i * 4, cx, cy, cz, _t); qinv(Q, at * 4, _t[0], _t[1], _t[2], _t); cx = _t[0]; cy = _t[1]; cz = _t[2]; }
-          const ro = i * 3; M.rho[ro] += cx; M.rho[ro + 1] += cy; M.rho[ro + 2] += cz; const ra = Math.hypot(M.rho[ro], M.rho[ro + 1], M.rho[ro + 2]); if (ra > 1.2) { M.rho[ro] *= 1.2 / ra; M.rho[ro + 1] *= 1.2 / ra; M.rho[ro + 2] *= 1.2 / ra; }
-          M.rhoT[i] = 1; M.rhoOn = Math.max(M.rhoOn, 1); loc = Math.min(short, ang * arm); }
-      }
-      const left = pen - Math.min(dX, done) - loc; if (outD && left > 1e-5) { outD[ci * 4] -= nx * left; outD[ci * 4 + 1] -= ny * left; outD[ci * 4 + 2] -= nz * left; outD[ci * 4 + 3] = Math.hypot(outD[ci * 4], outD[ci * 4 + 1], outD[ci * 4 + 2]); }
-      hits++;
-    }
-  }
-  return hits;
+// static compliance (m/N) at fraction t along segment s, for a push along dir: how soft the point is
+function compliance(S, s, t, dir) {
+  if (S.rigid) return 0; const j = S.map[s]; if (j < 0) return 0;
+  const node = nodeAt(S, j, t), C = col(S, node), N6 = S.F.n * 6; let c = 0;
+  for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) c += dir[a] * dir[b] * C[b * N6 + node * 6 + a];
+  return c;
 }
 
-// a point force F (world) at node i, over dt: a generalized force on its branch
-function force(M, X, i, F) {
-  const b = M.nodeB[i]; if (b < 0 || M.gone[b]) return;
-  const at = M.att[b]; if (at >= 0) qinv(X.q, at * 4, F[0], F[1], F[2], _t); else { _t[0] = F[0]; _t[1] = F[1]; _t[2] = F[2]; }
-  const f = phi(M.s1[i]), o = b * 3; M.Q[o] += _t[0] * f; M.Q[o + 1] += _t[1] * f; M.Q[o + 2] += _t[2] * f; M.awake[b] = 1; M.quiet[b] = 0;
-}
-
-// which branches the load now breaks: the moment at the base (tip-equivalent force k·u times the length) against what the wood
-// carries. Returns [{ b, node: first node, clean }]: clean when small and dry (it snaps off); otherwise it gives way and hangs.
-function breaks(M, breakR) {
-  const out = [];
-  for (let b = 0; b < M.nb; b++) {
-    const mc = M.mom[b]; M.mom[b] = 0;
-    if (M.gone[b] || M.hinge[b] || !M.awake[b]) continue;
-    const o = b * 3, Mb = Math.max(mc, M.k[b] * Math.hypot(M.u[o], M.u[o + 1], M.u[o + 2]) * M.L[b]); // a contact's own moment (force times its arm), or the tip load the bend holds
-    if (Mb > M.lim[b]) { (M.why || (M.why = []))[b] = [mc, M.k[b] * Math.hypot(M.u[o], M.u[o + 1], M.u[o + 2]) * M.L[b], M.lim[b]]; const clean = M.dry[b] && M.rB[b] < breakR; if (!clean) M.hinge[b] = 1; out.push({ b, node: M.first[b], clean }); }
-  }
-  return out;
-}
-// a node and everything it carries gone: those segments are no longer simulated (a branch cut part way keeps the rest)
-function remove(M, P, node) {
-  for (let i = 0; i < M.n; i++) { let q = i, cut = false; while (q >= 0) { if (q === node) { cut = true; break; } q = P.par[q]; } if (!cut) continue; const b = M.nodeB[i]; if (b >= 0 && M.first[b] === i) { M.gone[b] = 1; M.awake[b] = 0; } M.nodeB[i] = -1; }
-}
-
-// how soft a point is: the compliance (m/N) felt at node i's segment, at fraction t along it, through every branch from there
-// to the anchor (springs in series, φ(s)²/k each); 0 for a node that is not simulated (rigid)
-function compliance(M, i, t) {
-  let b = M.nodeB[i]; if (b < 0) return 0;
-  let C = 0, ss = M.s0[i] + (M.s1[i] - M.s0[i]) * t;
-  for (let d = 0; b >= 0 && d < 8; d++) {
-    if (M.gone[b]) break; C += phi(Math.max(0.02, ss)) ** 2 / (M.k[b] * (M.hinge[b] ? 0.01 : 1));
-    const a = M.att[b]; if (a < 0) break; ss = M.s1[a]; b = M.nodeB[a];
-  }
-  return C;
-}
-
-return { phi, parentsFirst, build, step, pose, contact, force, breaks, remove, compliance };
+return { build, modeJob, runModeJob, attachModes, step, moved, drawnSeg, findContacts, compliance };
 })();
 // ---- game ----
 // Foothold renderer, controls and UI. World data comes from ./worldgen.js.
@@ -5320,7 +5787,7 @@ function clipScan(depth = 0.01) {
   for (const G of phys.groups.values()) { let s = simulated.get(G.owner); if (!s) simulated.set(G.owner, (s = new Set())); for (const i of G.nodes) s.add(i); }
   const close = (ws, k) => Math.min((ws[k] - bx) ** 2 + (ws[k + 2] - bz) ** 2, (ws[k + 3] - bx) ** 2 + (ws[k + 5] - bz) ** 2) < 9 || ((ws[k] + ws[k + 3]) / 2 - bx) ** 2 + ((ws[k + 2] + ws[k + 5]) / 2 - bz) ** 2 < 9;
   const seg = (o, ws, P, i) => { // current segment: rest plus the solver's displacement where simulated
-    if (o.md && o.ph?.xf) { const k = i * 7, X = o.ph.xf, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], o.md.M.nodeB[i] >= 0]; } // modal: where it is drawn
+    if (o.md && o.ph) { const k = i * 7, X = o.md.X, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], o.md.S.map[i] >= 0]; } // modal: where it is drawn
     const k = i * 7, D = o.ph?.data, sim = simulated.get(o)?.has(i), p = P.par[i];
     const e = D ? [D[i * 4], D[i * 4 + 1], D[i * 4 + 2]] : [0, 0, 0], b = D && p >= 0 ? [D[p * 4], D[p * 4 + 1], D[p * 4 + 2]] : [0, 0, 0]; // simulated, or carried by a simulated parent
     return [[ws[k] + b[0], ws[k + 1] + b[1], ws[k + 2] + b[2]], [ws[k + 3] + e[0], ws[k + 4] + e[1], ws[k + 5] + e[2]], sim];
@@ -5366,23 +5833,44 @@ function clipScan(depth = 0.01) {
   }
   return out;
 }
-// ---- modal plants (MD): every plant segment near you is a branch of a cantilever mode (see modal.js). Drawn with the same
-// per-segment turn texture as before; its push-back on the body goes where the rods' did (force, per capsule force, contact
-// point, the overlap the body takes). Plants with a branch hanging or broken off stay modal for good.
-const modal = { owners: new Set(), t: 1, ms: 0, out: null };
-function modalSpec(o, kind) {
-  if (kind === 'tree') { const P = o.v.P, sap = o.t && o.t.d < 8, w = PL.ARCH[o.v.sp].wood; return { P, ws: treeSegs(o), valid: (i) => !o.gone?.[i], fixed: sap ? () => false : (i) => P.ord[i] === 0, E: w.E, MOR: w.MOR, dry: (i) => P.st[i] !== PL.LIVE, leafy: 1 }; }
-  if (kind === 'log') { const M = o.m, P = M.v.P, w = PL.ARCH[o.t.sp].wood; return { P, ws: M.segs, valid: (i) => M.segs[i * 7 + 6] > 0 && !o.gone?.[i], fixed: (i) => P.ord[i] === 0, E: w.E, MOR: w.MOR, dry: (i) => M.T > 1 || P.st[i] !== PL.LIVE, leafy: M.T < 3 ? 0.5 : 0 }; }
-  if (kind === 'root') { const M = o.m, w = PL.ARCH[o.t.sp].wood; return { P: M.P, ws: M.ws, valid: (i) => !M.fixed[i], fixed: (i) => !!M.fixed[i] || !!M.pin?.[i], E: w.E, MOR: w.MOR, dry: () => false, leafy: 0 }; }
-  const T = plantProxy(o), w = PLANT_WOOD[o[0]]; return { P: T.P, ws: T.ws, valid: (i) => !o.gone?.[i], fixed: () => false, E: w.E, MOR: w.MOR, dry: () => false, leafy: 1.5, give: 6 };
+// ---- live structures (docs/physics-v2.md, ST in src/structures.js): every plant near you is a frame of welded beams
+// with a Ritz basis, computed off the main thread. Here is only the generation boundary (an owner's graph and numbers
+// as a structure spec) and the plumbing: the body's capsules in, forces and the overlap the body must take out (to
+// where the rods' went: force, per capsule force, contact point, overlap), and the per-segment turn texture.
+const modal = { owners: new Set(), t: 1, ms: 0, out: null, worker: null, jobs: new Map(), id: 0 };
+const ITEM_SG = 0.5; // small plants' stems: specific gravity [rough]
+function structSpec(o, kind) {
+  const P = kind === 'tree' ? o.v.P : kind === 'log' ? o.m.v.P : kind === 'root' ? o.m.P : plantProxy(o).P;
+  const ws = kind === 'tree' ? treeSegs(o) : kind === 'log' ? o.m.segs : kind === 'root' ? o.m.ws : plantProxy(o).ws, n = Math.min(P.n, ws.length / 7);
+  const W = kind === 'plant' ? { ...PLANT_WOOD[o[0]], sg: ITEM_SG } : PL.ARCH[kind === 'tree' ? o.v.sp : o.t.sp].wood;
+  const dry = (i) => kind === 'tree' ? P.st[i] !== PL.LIVE : kind === 'log' ? o.m.T > 1 || P.st[i] !== PL.LIVE : false;
+  const par = Array.from({ length: n }, (_, i) => P.par[i]), r1 = new Float32Array(n), gone = new Uint8Array(n), extra = new Float64Array(n);
+  r1.fill(-1); for (let i = 0; i < n; i++) { if (o.gone?.[i] || !(ws[i * 7 + 6] > 0)) gone[i] = 1; const p = par[i]; if (p >= 0 && p < n) r1[p] = Math.max(r1[p], ws[i * 7 + 6]); }
+  for (let i = 0; i < n; i++) r1[i] = r1[i] < 0 ? ws[i * 7 + 6] * 0.85 : Math.min(r1[i], ws[i * 7 + 6]); // a segment ends as thick as its thickest child (a tip: a little thinner)
+  if (kind === 'tree' || (kind === 'log' && o.m.T < 3)) { const s2 = (kind === 'tree' ? treeXf(o).s : o.m.s) ** 2; for (const lf of P.leaves || []) if (lf.node < n) extra[lf.node] += 0.1 * lf.size * lf.size * s2 * (kind === 'log' ? 0.5 : 1); }
+  if (kind === 'plant') { const kids = new Uint8Array(n); for (let i = 0; i < n; i++) if (par[i] >= 0) kids[par[i]] = 1; for (let i = 0; i < n; i++) if (!kids[i]) extra[i] += 0.01; } // leaves on a small plant's shoot ends [rough]
+  const rnd = mulberry32(hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 91)), wood = Array.from({ length: n }, (_, i) => PF.woodProps(W, dry(i), (ws[i * 7 + 6] + r1[i]) / 2, rnd));
+  return { n, par, ws, r1, wood: (i) => wood[i], extra, gone, clampRoots: kind !== 'log', ground: (x, z) => ground(x, z), seed: hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 3) };
+}
+function modeWorker() {
+  if (modal.worker !== null) return modal.worker;
+  try {
+    const src = typeof FR_SOURCE === 'string' ? FR_SOURCE : null; // the bundle's frame module as text; in development, the module file
+    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src + '\nonmessage = (e) => { const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };'], { type: 'text/javascript' })))
+      : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
+    modal.worker.onmessage = (e) => { const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id); if (o?.md && o.md.job === e.data.id) ST.attachModes(o.md.S, e.data.r); };
+    modal.worker.onerror = () => { modal.worker = false; };
+  } catch (err) { modal.worker = false; }
+  return modal.worker;
 }
 function modalOn(o, kind) {
   if (o.md) return o.md;
-  const sp = modalSpec(o, kind);
-  const M = MD.build(sp.P, sp.ws, { valid: sp.valid, fixed: sp.fixed, E: sp.E * 1e9, MOR: sp.MOR * 1e6, rho: 800, dry: sp.dry, leafy: sp.leafy, give: sp.give, zeta: kind === 'plant' ? 0.15 : 0.1 });
-  physOwnerOn(o, kind); const ph = o.ph; ph.xf = ph.xf || { a2: new Float32Array(sp.P.n * 3), q: new Float32Array(sp.P.n * 4) };
-  o.md = { M, kind, X: { a2: ph.xf.a2, q: ph.xf.q, D: ph.data }, near: 0 }; modal.owners.add(o);
-  MD.pose(M, sp.P, sp.ws, o.md.X, o.gone); modalUpload(o);
+  const S = ST.build(structSpec(o, kind));
+  physOwnerOn(o, kind); const ph = o.ph;
+  o.md = { S, kind, X: { a2: S.a2, q: S.qt, D: S.D }, near: 0, job: 0 }; ph.xf = { a2: S.a2, q: S.qt }; modal.owners.add(o); // (xf: where its segments are, for a piece that breaks off)
+  const w = modeWorker(), job = ST.modeJob(S, 12);
+  if (w) { const id = ++modal.id; o.md.job = id; modal.jobs.set(id, o); w.postMessage({ id, job }); } else ST.attachModes(S, ST.runModeJob(job)); // (no worker: here, once)
+  ST.step(S, 1 / 60, []); ph.data.set(S.D.subarray(0, Math.min(S.D.length, ph.data.length))); modalUpload(o);
   return o.md;
 }
 function modalOff(o) { modal.owners.delete(o); o.md = null; if (o.ph) physOwnerOff(o); }
@@ -5410,35 +5898,33 @@ function modalActivate(dt) { // every plant with a segment within reach of the b
   for (const it of plantItemsNear(bx, bz, 2.5)) want(it, 'plant', plantProxy(it).ws);
   if (PHYS.roots) for (const r of rootPick) { const M = r.m; if (!M || (r.x - bx) ** 2 + (r.z - bz) ** 2 > (M.P.rp * 2.5 + 4) ** 2) continue; want(r, 'root', M.ws); }
   if (pushState.on && pushState.rod) modalOn(pushState.rod.owner, pushState.rod.kind).near = now; // held by the hands: kept live (it was switched off again in the same pass before)
-  for (const o of [...modal.owners]) { const M = o.md.M; if (now - o.md.near < 3000 || M.awake.some((a) => a) || M.hinge.some((h) => h) || o.gone) continue; modalOff(o); }
+  for (const o of [...modal.owners]) { if (now - o.md.near < 3000 || o.md.S.awake || o.gone) continue; modalOff(o); }
 }
-const BODY_PUSH = 200, BODY_TOTAL = 300; // the most a body part can push a branch aside with (N); beyond that it is you that yields
+// how hard each body part pushes a plant aside before it is the body that gives (N), and its own give (m/N): the legs
+// hardly push at all (you step on, over or round what stops them), the arms and trunk more [rough]
+const PART_F = [40, 40, 40, 40, 250, 120, 120, 120, 120, 120], PART_C = [1 / 1400, 1 / 1400, 1 / 1400, 1 / 1400, 1 / 2600, 1 / 2600, 1 / 650, 1 / 650, 1 / 650, 1 / 650];
 function modalStep(dt, caps) {
-  const n = caps.length / 7, F = [0, 0, 0], CF = new Float32Array(n * 3), CP = new Float32Array(n * 7), CD = new Float32Array(n * 4), prev = phys.prevCaps && phys.prevCaps.length === caps.length ? phys.prevCaps : caps;
-  const capV = new Float32Array(n * 3); for (let c = 0; c < n; c++) for (let d = 0; d < 3; d++) capV[c * 3 + d] = (caps[c * 7 + d] + caps[c * 7 + 3 + d] - prev[c * 7 + d] - prev[c * 7 + 3 + d]) / 2 / Math.max(dt, 1e-3);
-  const box = capBox(caps, 0.05), pieces = [];
-  for (const f of falls.values()) if (f.awake && (f.x - player.x) ** 2 + (f.z - player.z) ** 2 < 900) pieces.push(freeCaps(f)); // falling pieces push branches aside too (they feel nothing back yet)
-  let awake = 0, hits = 0; const bud1 = { left: BODY_TOTAL }, bud2 = { left: BODY_TOTAL }; // the whole body pushes with at most BODY_TOTAL
+  const n = caps.length / 7, F = [0, 0, 0], CF = new Float32Array(n * 3), CP = new Float32Array(n * 7), CD = new Float32Array(n * 4);
+  const on = plantsOn && PHYS.bend; let awake = 0, hits = 0;
   for (const o of [...modal.owners]) {
     if (!o.md || !o.ph) { modalLost(o); continue; }
-    const md = o.md, M = md.M, P = ownerP(o), ws = ownerWs(o), X = md.X;
-    if (pushState.on && pushState.rod && pushState.rod.owner === o) MD.force(M, X, pushState.rod.node, pushState.F);
-    const aw = MD.step(M, dt); awake += aw;
-    let moved = aw > 0;
-    if (moved) MD.pose(M, P, ws, X, o.gone);
-    let h = plantsOn && PHYS.bend ? MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, null, null, null, box, bud1) : 0; // passes until the branches clear: moving a parent turns what hangs off it, so the
-    for (let pass = 0; h && pass < 2; pass++) { MD.pose(M, P, ws, X, o.gone); h = MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, null, null, null, box, { left: BODY_TOTAL }); } // linear share is only close
-    if (h) { MD.pose(M, P, ws, X, o.gone); h = MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, CF, CP, CD, box, bud2); } hits += h; // the last pass: what the body feels and must take
-    for (const pc of pieces) if (MD.contact(M, P, ws, X, pc, null, 150, null, null, null, capBox(pc, 0.05))) moved = true;
-    if (h) moved = true;
-    if (PHYS.breaks) for (const br of MD.breaks(M, PH.BREAK_R ?? 0.015)) { // the load at a branch's base beat its wood: small and dry snaps off, anything else gives way and hangs
-      if (!br.clean) { moved = true; continue; }
-      MD.remove(M, P, br.node);
-      if (md.kind === 'tree') breakBranch(o, br.node); else if (md.kind === 'log') logBreak(o, br.node, true); else breakOff(o, md.kind, br.node);
-      moved = true; if (!o.md) break;
+    const md = o.md, S = md.S, loads = [];
+    if (pushState.on && pushState.rod && pushState.rod.owner === o) loads.push({ seg: pushState.rod.node, t: 1, F: pushState.F });
+    const cs = on ? ST.findContacts(S, caps, (c) => PART_F[c] ?? 120, (c) => PART_C[c] ?? 1 / 2600) : [];
+    if (!cs.length && !loads.length && !S.awake) continue;
+    const res = ST.step(S, dt, cs, loads); awake++;
+    for (const r of res) {
+      const c = r.c, ci = c.cap, f = r.f; if (c.depth <= 0) continue; hits++;
+      CF[ci * 3] -= c.n[0] * f; CF[ci * 3 + 1] -= c.n[1] * f; CF[ci * 3 + 2] -= c.n[2] * f;
+      if (f >= CP[ci * 7 + 6]) CP.set([c.at[0] + c.n[0] * c.R, c.at[1] + c.n[1] * c.R, c.at[2] + c.n[2] * c.R, -c.n[0], -c.n[1], -c.n[2], f], ci * 7);
+      if (r.left > 1e-5) { CD[ci * 4] -= c.n[0] * r.left; CD[ci * 4 + 1] -= c.n[1] * r.left; CD[ci * 4 + 2] -= c.n[2] * r.left; CD[ci * 4 + 3] = Math.hypot(CD[ci * 4], CD[ci * 4 + 1], CD[ci * 4 + 2]); }
     }
-    if (!o.md || !o.ph) continue;
-    if (moved) { MD.pose(M, P, ws, X, o.gone); modalUpload(o); }
+    if (PHYS.breaks && S.broken.length) { // what broke comes away; the rest is built again (with new modes)
+      const b = S.broken[0]; modalLost(o);
+      if (md.kind === 'tree') breakBranch(o, b.seg); else if (md.kind === 'log') logBreak(o, b.seg, true); else breakOff(o, md.kind, b.seg);
+      if (o.ph) modalOn(o, md.kind); continue;
+    }
+    o.ph.data.set(S.D.subarray(0, Math.min(S.D.length, o.ph.data.length))); modalUpload(o);
   }
   for (let c = 0; c < n; c++) { F[0] += CF[c * 3]; F[1] += CF[c * 3 + 1]; F[2] += CF[c * 3 + 2]; }
   modal.out = { force: F, capF: CF, capP: CP, capD: CD }; modal.awake = awake; modal.hits = hits; phys.nodes = awake;
@@ -6602,26 +7088,28 @@ function resetRig(feetY) { // stand at the player's x, z: on the ground (not a s
 // through in the next 1.6 m is asked how hard it would have to be pushed to clear the body (the modal model's compliance at
 // that point, through every branch to its anchor). What gives under an easy push (PUSH_OK) is walked through and bends;
 // what does not is an obstacle: overhead (its underside above 1.2 m) it is ducked under, otherwise it is stepped round.
+// The give is the structure's static compliance at that point (ST.compliance) in series with the body part's own; what
+// the legs would meet (under 0.6 m) is judged by what the legs push with (PART_F), so a root or stiff stem low down is
+// stepped on, over or round, not walked through.
 // Nothing found: the push-back stops you, as before.
 const PUSH_OK = 150, PLAN_R = 0.26, PLAN_AHEAD = 1.6;
 function planScan(px, pz, ux, uz) {
   const feet = rig.feet, out = { ceil: [], side: [], push: 0, stiff: 0 }, ex = ux * PLAN_AHEAD, ez = uz * PLAN_AHEAD;
   const bx0 = Math.min(px, px + ex) - 0.6, bx1 = Math.max(px, px + ex) + 0.6, bz0 = Math.min(pz, pz + ez) - 0.6, bz1 = Math.max(pz, pz + ez) + 0.6, y0 = feet + 0.1, y1 = feet + 2.0;
   const q = new THREE.Quaternion(), v = new THREE.Vector3();
+  const seg = new Float64Array(7), dir = [-uz, 0, ux]; // the push to clear the body is across the way (either side: the softer)
   for (const o of modal.owners) {
-    const md = o.md; if (!md || !o.ph) continue; const M = md.M, X = md.X, ws = ownerWs(o), n = Math.min(M.n, ws.length / 7);
-    for (let i = 0; i < n; i++) {
-      if (M.nodeB[i] < 0) continue; const k = i * 7, r = ws[k + 6];
-      const A = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]];
-      q.set(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]); v.set(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q);
-      const B = [A[0] + v.x, A[1] + v.y, A[2] + v.z];
+    const md = o.md; if (!md || !o.ph) continue; const S = md.S;
+    for (const i of S.keep) {
+      ST.drawnSeg(S, i, seg); const r = seg[6], A = [seg[0], seg[1], seg[2]], B = [seg[3], seg[4], seg[5]];
       if (Math.max(A[0], B[0]) < bx0 || Math.min(A[0], B[0]) > bx1 || Math.max(A[2], B[2]) < bz0 || Math.min(A[2], B[2]) > bz1 || Math.max(A[1], B[1]) < y0 || Math.min(A[1], B[1]) > y1) continue;
       for (let d = 0.25; d <= PLAN_AHEAD + 1e-6; d += 0.15) {
         const cx = px + ux * d, cz = pz + uz * d, h = segSeg(A, B, [cx, feet + 0.3, cz], [cx, feet + 1.7, cz]);
         if (h.d >= PLAN_R + r) continue;
-        const C = MD.compliance(M, i, h.s), need = PLAN_R + r - h.d + 0.05, F = C > 0 ? need / C : Infinity;
-        if (F <= PUSH_OK) { out.push++; break; }
-        const P = [A[0] + (B[0] - A[0]) * h.s, A[1] + (B[1] - A[1]) * h.s, A[2] + (B[2] - A[2]) * h.s]; out.stiff++;
+        const P = [A[0] + (B[0] - A[0]) * h.s, A[1] + (B[1] - A[1]) * h.s, A[2] + (B[2] - A[2]) * h.s], low = P[1] - feet < 0.6; // what the legs meet, they hardly push
+        const C = Math.min(ST.compliance(S, i, h.s, dir), ST.compliance(S, i, h.s, [uz, 0, -ux])) + (low ? PART_C[1] : PART_C[4]), need = PLAN_R + r - h.d + 0.05, F = C > 0 ? need / C : Infinity;
+        if (F <= (low ? PART_F[1] : PUSH_OK)) { out.push++; break; }
+        out.stiff++;
         const key = (md.keys || (md.keys = new Map())).get(i) || md.keys.set(i, {}).get(i);
         if (P[1] - feet > 1.2) out.ceil.push({ A, B, r }); else if (P[1] + r - feet > STEP) out.side.push({ it: key, x: P[0], z: P[2], r: r + 0.04 }); // (low enough to step onto: stepped onto, not steered round)
         break;
@@ -8750,8 +9238,9 @@ start();
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
   get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
-  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, MD, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
+  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
+  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.S.Md).length, pending: modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.worker, nodes: [...modal.owners].reduce((a, o) => a + (o.md?.S.F.n || 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind) }),
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },
   debug: { branchSolids: () => [...new Set([...solids.values()].flat())].filter((o) => o.limb || o.branch), overTrack: (mode, side = -1, n = 120) => { // a way over, solved pose by pose, as joint positions in the barrier's frame [a along its normal from the near face, y up, s to the right] (for sim/)
       const B = body.barrier || ledgeAhead(player.x, player.z, -Math.sin(player.yaw), -Math.cos(player.yaw)); if (!B) return null; const sc = overScript('mantle', B), keys = overWorld(B, sc, side, bodyPose());

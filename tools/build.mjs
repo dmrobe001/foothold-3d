@@ -14,19 +14,24 @@ const skeleton = `const SK = (() => {\n${skelSrc.replace(/^export (const|functio
 // the physics module too: PH (its class source also goes to the worker as a string)
 const phSrc = read('src/physics.js'), phNames = [...phSrc.matchAll(/^export (?:const|function|class) (\w+)/gm)].map((m) => m[1]);
 const physics = `const PH = (() => {\n${phSrc.replace(/^export (const|function|class) /gm, '$1 ')}\nreturn { ${phNames.join(', ')} };\n})();`;
-// the modal plants module: MD
-const mdSrc = read('src/modal.js'), mdNames = [...mdSrc.matchAll(/^export (?:const|function|class) (\w+)/gm)].map((m) => m[1]);
-const modal = `const MD = (() => {\n${mdSrc.replace(/^export (const|function|class) /gm, '$1 ')}\nreturn { ${mdNames.join(', ')} };\n})();`;
+// the structure modules (docs/physics-v2.md): FR (frame solver; its text also goes to the mode worker), PF (the
+// generation boundary), ST (live structures). PF and ST import FR, PL and worldgen, which the bundle provides.
+const nsOf = (path, name, strip = []) => { let src = read(path); for (const re of strip) src = src.replace(re, ''); const names = [...src.matchAll(/^export (?:const|function|class) (\w+)/gm)].map((m) => m[1]); src = src.replace(/^export \{[^}]*\};?\n/gm, ''); const extra = [...read(path).matchAll(/^export \{ (\w+) as (\w+) \};?/gm)].map((m) => `${m[2]}: ${m[1]}`); return `const ${name} = (() => {\n${src.replace(/^export (const|function|class) /gm, '$1 ')}\nreturn { ${[...names, ...extra].join(', ')} };\n})();`; };
+const frSrc = read('src/frame.js').replace(/^export (const|function|class) /gm, '$1 ');
+const frame = nsOf('src/frame.js', 'FR') + `\nconst FR_SOURCE = ${JSON.stringify(frSrc)};`;
+const imp = [/^import \* as FR from '\.\/frame\.js';\n/m, /^import \* as PL from '\.\/plants\.js';\n/m, /^import \{[^}]*\} from '\.\/(worldgen|plant-frame)\.js';\n/gm];
+const plantFrame = nsOf('src/plant-frame.js', 'PF', imp), structures = nsOf('src/structures.js', 'ST', imp).replace(/\bfinishFrame\(/g, 'PF.finishFrame(').replace(/\bemptySegments\(/g, 'PF.emptySegments(').replace(/\bsetWood\(/g, 'PF.setWood(');
+const modal = `${frame}\n${plantFrame}\n${structures}`;
 // the plants module likewise becomes a namespace, PL (its worldgen import is satisfied by the inlined worldgen)
 const plSrc = read('src/plants.js').replace(/^import \{[^}]*\} from '\.\/worldgen\.js';\n/m, ''), plNames = [...plSrc.matchAll(/^export (?:const|function) (\w+)/gm)].map((m) => m[1]);
 const plants = `const PL = (() => {\n${plSrc.replace(/^export (const|function) /gm, '$1 ')}\nreturn { ${plNames.join(', ')} };\n})();`;
-const game = read('src/game.js').replace(/^import \{[^}]*\} from '\.\/(worldgen|deadfall|gym)\.js';\n/gm, '').replace(/^import \* as SK from '\.\/skeleton\.js';\n/m, '').replace(/^import \* as PL from '\.\/plants\.js';\n/m, '').replace(/^import \* as PH from '\.\/physics\.js';\n/m, '').replace(/^import \* as MD from '\.\/modal\.js';\n/m, '');
+const game = read('src/game.js').replace(/^import \{[^}]*\} from '\.\/(worldgen|deadfall|gym)\.js';\n/gm, '').replace(/^import \* as SK from '\.\/skeleton\.js';\n/m, '').replace(/^import \* as PL from '\.\/plants\.js';\n/m, '').replace(/^import \* as PH from '\.\/physics\.js';\n/m, '').replace(/^import \* as (FR|PF|ST) from '\.\/(frame|plant-frame|structures)\.js';\n/gm, '');
 if (/^export /m.test(captured + worldgen + game + deadfall + gym + plants + skeleton + physics + modal)) throw new Error('an export line was not stripped');
 if (/from '\.\/(worldgen|deadfall|skeleton|gym|plants|captured)\.js'/.test(game + deadfall + gym + plants)) throw new Error('module import not stripped');
 let html = read('index.html')
   .replace(/<!doctype html>\n?/i, '').replace(/<\/?html[^>]*>\n?/g, '').replace(/<\/?head>\n?/g, '').replace(/<\/?body>\n?/g, '')
   .replace(/<meta charset[^>]*>\n?/, '').replace(/<meta name="viewport"[^>]*>\n?/, '');
-html = html.replace('<script type="module" src="./src/game.js"></script>', () => `<script type="module">\n${worldgen}\n// ---- deadfall ----\n${deadfall}\n// ---- captured stations ----\n${captured}\n// ---- gym ----\n${gym}\n// ---- skeleton ----\n${skeleton}\n// ---- plants ----\n${plants}\n// ---- physics ----\n${physics}\n// ---- modal ----\n${modal}\n// ---- game ----\n${game}\n</script>`);
+html = html.replace('<script type="module" src="./src/game.js"></script>', () => `<script type="module">\n${worldgen}\n// ---- deadfall ----\n${deadfall}\n// ---- captured stations ----\n${captured}\n// ---- gym ----\n${gym}\n// ---- skeleton ----\n${skeleton}\n// ---- plants ----\n${plants}\n// ---- physics ----\n${physics}\n// ---- structures ----\n${modal}\n// ---- game ----\n${game}\n</script>`);
 mkdirSync(new URL('dist/', root), { recursive: true });
 writeFileSync(new URL('dist/foothold.html', root), html);
 console.log(`dist/foothold.html  ${(html.length / 1024).toFixed(0)} KB`);

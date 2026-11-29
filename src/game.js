@@ -6,7 +6,9 @@ import { buildGymWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
 import * as SK from './skeleton.js';
 import * as PL from './plants.js';
 import * as PH from './physics.js';
-import * as MD from './modal.js';
+import * as FR from './frame.js';
+import * as PF from './plant-frame.js';
+import * as ST from './structures.js';
 
 const $ = (id) => document.getElementById(id);
 const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -2235,7 +2237,7 @@ function clipScan(depth = 0.01) {
   for (const G of phys.groups.values()) { let s = simulated.get(G.owner); if (!s) simulated.set(G.owner, (s = new Set())); for (const i of G.nodes) s.add(i); }
   const close = (ws, k) => Math.min((ws[k] - bx) ** 2 + (ws[k + 2] - bz) ** 2, (ws[k + 3] - bx) ** 2 + (ws[k + 5] - bz) ** 2) < 9 || ((ws[k] + ws[k + 3]) / 2 - bx) ** 2 + ((ws[k + 2] + ws[k + 5]) / 2 - bz) ** 2 < 9;
   const seg = (o, ws, P, i) => { // current segment: rest plus the solver's displacement where simulated
-    if (o.md && o.ph?.xf) { const k = i * 7, X = o.ph.xf, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], o.md.M.nodeB[i] >= 0]; } // modal: where it is drawn
+    if (o.md && o.ph) { const k = i * 7, X = o.md.X, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], o.md.S.map[i] >= 0]; } // modal: where it is drawn
     const k = i * 7, D = o.ph?.data, sim = simulated.get(o)?.has(i), p = P.par[i];
     const e = D ? [D[i * 4], D[i * 4 + 1], D[i * 4 + 2]] : [0, 0, 0], b = D && p >= 0 ? [D[p * 4], D[p * 4 + 1], D[p * 4 + 2]] : [0, 0, 0]; // simulated, or carried by a simulated parent
     return [[ws[k] + b[0], ws[k + 1] + b[1], ws[k + 2] + b[2]], [ws[k + 3] + e[0], ws[k + 4] + e[1], ws[k + 5] + e[2]], sim];
@@ -2281,23 +2283,44 @@ function clipScan(depth = 0.01) {
   }
   return out;
 }
-// ---- modal plants (MD): every plant segment near you is a branch of a cantilever mode (see modal.js). Drawn with the same
-// per-segment turn texture as before; its push-back on the body goes where the rods' did (force, per capsule force, contact
-// point, the overlap the body takes). Plants with a branch hanging or broken off stay modal for good.
-const modal = { owners: new Set(), t: 1, ms: 0, out: null };
-function modalSpec(o, kind) {
-  if (kind === 'tree') { const P = o.v.P, sap = o.t && o.t.d < 8, w = PL.ARCH[o.v.sp].wood; return { P, ws: treeSegs(o), valid: (i) => !o.gone?.[i], fixed: sap ? () => false : (i) => P.ord[i] === 0, E: w.E, MOR: w.MOR, dry: (i) => P.st[i] !== PL.LIVE, leafy: 1 }; }
-  if (kind === 'log') { const M = o.m, P = M.v.P, w = PL.ARCH[o.t.sp].wood; return { P, ws: M.segs, valid: (i) => M.segs[i * 7 + 6] > 0 && !o.gone?.[i], fixed: (i) => P.ord[i] === 0, E: w.E, MOR: w.MOR, dry: (i) => M.T > 1 || P.st[i] !== PL.LIVE, leafy: M.T < 3 ? 0.5 : 0 }; }
-  if (kind === 'root') { const M = o.m, w = PL.ARCH[o.t.sp].wood; return { P: M.P, ws: M.ws, valid: (i) => !M.fixed[i], fixed: (i) => !!M.fixed[i] || !!M.pin?.[i], E: w.E, MOR: w.MOR, dry: () => false, leafy: 0 }; }
-  const T = plantProxy(o), w = PLANT_WOOD[o[0]]; return { P: T.P, ws: T.ws, valid: (i) => !o.gone?.[i], fixed: () => false, E: w.E, MOR: w.MOR, dry: () => false, leafy: 1.5, give: 6 };
+// ---- live structures (docs/physics-v2.md, ST in src/structures.js): every plant near you is a frame of welded beams
+// with a Ritz basis, computed off the main thread. Here is only the generation boundary (an owner's graph and numbers
+// as a structure spec) and the plumbing: the body's capsules in, forces and the overlap the body must take out (to
+// where the rods' went: force, per capsule force, contact point, overlap), and the per-segment turn texture.
+const modal = { owners: new Set(), t: 1, ms: 0, out: null, worker: null, jobs: new Map(), id: 0 };
+const ITEM_SG = 0.5; // small plants' stems: specific gravity [rough]
+function structSpec(o, kind) {
+  const P = kind === 'tree' ? o.v.P : kind === 'log' ? o.m.v.P : kind === 'root' ? o.m.P : plantProxy(o).P;
+  const ws = kind === 'tree' ? treeSegs(o) : kind === 'log' ? o.m.segs : kind === 'root' ? o.m.ws : plantProxy(o).ws, n = Math.min(P.n, ws.length / 7);
+  const W = kind === 'plant' ? { ...PLANT_WOOD[o[0]], sg: ITEM_SG } : PL.ARCH[kind === 'tree' ? o.v.sp : o.t.sp].wood;
+  const dry = (i) => kind === 'tree' ? P.st[i] !== PL.LIVE : kind === 'log' ? o.m.T > 1 || P.st[i] !== PL.LIVE : false;
+  const par = Array.from({ length: n }, (_, i) => P.par[i]), r1 = new Float32Array(n), gone = new Uint8Array(n), extra = new Float64Array(n);
+  r1.fill(-1); for (let i = 0; i < n; i++) { if (o.gone?.[i] || !(ws[i * 7 + 6] > 0)) gone[i] = 1; const p = par[i]; if (p >= 0 && p < n) r1[p] = Math.max(r1[p], ws[i * 7 + 6]); }
+  for (let i = 0; i < n; i++) r1[i] = r1[i] < 0 ? ws[i * 7 + 6] * 0.85 : Math.min(r1[i], ws[i * 7 + 6]); // a segment ends as thick as its thickest child (a tip: a little thinner)
+  if (kind === 'tree' || (kind === 'log' && o.m.T < 3)) { const s2 = (kind === 'tree' ? treeXf(o).s : o.m.s) ** 2; for (const lf of P.leaves || []) if (lf.node < n) extra[lf.node] += 0.1 * lf.size * lf.size * s2 * (kind === 'log' ? 0.5 : 1); }
+  if (kind === 'plant') { const kids = new Uint8Array(n); for (let i = 0; i < n; i++) if (par[i] >= 0) kids[par[i]] = 1; for (let i = 0; i < n; i++) if (!kids[i]) extra[i] += 0.01; } // leaves on a small plant's shoot ends [rough]
+  const rnd = mulberry32(hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 91)), wood = Array.from({ length: n }, (_, i) => PF.woodProps(W, dry(i), (ws[i * 7 + 6] + r1[i]) / 2, rnd));
+  return { n, par, ws, r1, wood: (i) => wood[i], extra, gone, clampRoots: kind !== 'log', ground: (x, z) => ground(x, z), seed: hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 3) };
+}
+function modeWorker() {
+  if (modal.worker !== null) return modal.worker;
+  try {
+    const src = typeof FR_SOURCE === 'string' ? FR_SOURCE : null; // the bundle's frame module as text; in development, the module file
+    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src + '\nonmessage = (e) => { const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };'], { type: 'text/javascript' })))
+      : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
+    modal.worker.onmessage = (e) => { const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id); if (o?.md && o.md.job === e.data.id) ST.attachModes(o.md.S, e.data.r); };
+    modal.worker.onerror = () => { modal.worker = false; };
+  } catch (err) { modal.worker = false; }
+  return modal.worker;
 }
 function modalOn(o, kind) {
   if (o.md) return o.md;
-  const sp = modalSpec(o, kind);
-  const M = MD.build(sp.P, sp.ws, { valid: sp.valid, fixed: sp.fixed, E: sp.E * 1e9, MOR: sp.MOR * 1e6, rho: 800, dry: sp.dry, leafy: sp.leafy, give: sp.give, zeta: kind === 'plant' ? 0.15 : 0.1 });
-  physOwnerOn(o, kind); const ph = o.ph; ph.xf = ph.xf || { a2: new Float32Array(sp.P.n * 3), q: new Float32Array(sp.P.n * 4) };
-  o.md = { M, kind, X: { a2: ph.xf.a2, q: ph.xf.q, D: ph.data }, near: 0 }; modal.owners.add(o);
-  MD.pose(M, sp.P, sp.ws, o.md.X, o.gone); modalUpload(o);
+  const S = ST.build(structSpec(o, kind));
+  physOwnerOn(o, kind); const ph = o.ph;
+  o.md = { S, kind, X: { a2: S.a2, q: S.qt, D: S.D }, near: 0, job: 0 }; ph.xf = { a2: S.a2, q: S.qt }; modal.owners.add(o); // (xf: where its segments are, for a piece that breaks off)
+  const w = modeWorker(), job = ST.modeJob(S, 12);
+  if (w) { const id = ++modal.id; o.md.job = id; modal.jobs.set(id, o); w.postMessage({ id, job }); } else ST.attachModes(S, ST.runModeJob(job)); // (no worker: here, once)
+  ST.step(S, 1 / 60, []); ph.data.set(S.D.subarray(0, Math.min(S.D.length, ph.data.length))); modalUpload(o);
   return o.md;
 }
 function modalOff(o) { modal.owners.delete(o); o.md = null; if (o.ph) physOwnerOff(o); }
@@ -2325,35 +2348,33 @@ function modalActivate(dt) { // every plant with a segment within reach of the b
   for (const it of plantItemsNear(bx, bz, 2.5)) want(it, 'plant', plantProxy(it).ws);
   if (PHYS.roots) for (const r of rootPick) { const M = r.m; if (!M || (r.x - bx) ** 2 + (r.z - bz) ** 2 > (M.P.rp * 2.5 + 4) ** 2) continue; want(r, 'root', M.ws); }
   if (pushState.on && pushState.rod) modalOn(pushState.rod.owner, pushState.rod.kind).near = now; // held by the hands: kept live (it was switched off again in the same pass before)
-  for (const o of [...modal.owners]) { const M = o.md.M; if (now - o.md.near < 3000 || M.awake.some((a) => a) || M.hinge.some((h) => h) || o.gone) continue; modalOff(o); }
+  for (const o of [...modal.owners]) { if (now - o.md.near < 3000 || o.md.S.awake || o.gone) continue; modalOff(o); }
 }
-const BODY_PUSH = 200, BODY_TOTAL = 300; // the most a body part can push a branch aside with (N); beyond that it is you that yields
+// how hard each body part pushes a plant aside before it is the body that gives (N), and its own give (m/N): the legs
+// hardly push at all (you step on, over or round what stops them), the arms and trunk more [rough]
+const PART_F = [40, 40, 40, 40, 250, 120, 120, 120, 120, 120], PART_C = [1 / 1400, 1 / 1400, 1 / 1400, 1 / 1400, 1 / 2600, 1 / 2600, 1 / 650, 1 / 650, 1 / 650, 1 / 650];
 function modalStep(dt, caps) {
-  const n = caps.length / 7, F = [0, 0, 0], CF = new Float32Array(n * 3), CP = new Float32Array(n * 7), CD = new Float32Array(n * 4), prev = phys.prevCaps && phys.prevCaps.length === caps.length ? phys.prevCaps : caps;
-  const capV = new Float32Array(n * 3); for (let c = 0; c < n; c++) for (let d = 0; d < 3; d++) capV[c * 3 + d] = (caps[c * 7 + d] + caps[c * 7 + 3 + d] - prev[c * 7 + d] - prev[c * 7 + 3 + d]) / 2 / Math.max(dt, 1e-3);
-  const box = capBox(caps, 0.05), pieces = [];
-  for (const f of falls.values()) if (f.awake && (f.x - player.x) ** 2 + (f.z - player.z) ** 2 < 900) pieces.push(freeCaps(f)); // falling pieces push branches aside too (they feel nothing back yet)
-  let awake = 0, hits = 0; const bud1 = { left: BODY_TOTAL }, bud2 = { left: BODY_TOTAL }; // the whole body pushes with at most BODY_TOTAL
+  const n = caps.length / 7, F = [0, 0, 0], CF = new Float32Array(n * 3), CP = new Float32Array(n * 7), CD = new Float32Array(n * 4);
+  const on = plantsOn && PHYS.bend; let awake = 0, hits = 0;
   for (const o of [...modal.owners]) {
     if (!o.md || !o.ph) { modalLost(o); continue; }
-    const md = o.md, M = md.M, P = ownerP(o), ws = ownerWs(o), X = md.X;
-    if (pushState.on && pushState.rod && pushState.rod.owner === o) MD.force(M, X, pushState.rod.node, pushState.F);
-    const aw = MD.step(M, dt); awake += aw;
-    let moved = aw > 0;
-    if (moved) MD.pose(M, P, ws, X, o.gone);
-    let h = plantsOn && PHYS.bend ? MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, null, null, null, box, bud1) : 0; // passes until the branches clear: moving a parent turns what hangs off it, so the
-    for (let pass = 0; h && pass < 2; pass++) { MD.pose(M, P, ws, X, o.gone); h = MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, null, null, null, box, { left: BODY_TOTAL }); } // linear share is only close
-    if (h) { MD.pose(M, P, ws, X, o.gone); h = MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, CF, CP, CD, box, bud2); } hits += h; // the last pass: what the body feels and must take
-    for (const pc of pieces) if (MD.contact(M, P, ws, X, pc, null, 150, null, null, null, capBox(pc, 0.05))) moved = true;
-    if (h) moved = true;
-    if (PHYS.breaks) for (const br of MD.breaks(M, PH.BREAK_R ?? 0.015)) { // the load at a branch's base beat its wood: small and dry snaps off, anything else gives way and hangs
-      if (!br.clean) { moved = true; continue; }
-      MD.remove(M, P, br.node);
-      if (md.kind === 'tree') breakBranch(o, br.node); else if (md.kind === 'log') logBreak(o, br.node, true); else breakOff(o, md.kind, br.node);
-      moved = true; if (!o.md) break;
+    const md = o.md, S = md.S, loads = [];
+    if (pushState.on && pushState.rod && pushState.rod.owner === o) loads.push({ seg: pushState.rod.node, t: 1, F: pushState.F });
+    const cs = on ? ST.findContacts(S, caps, (c) => PART_F[c] ?? 120, (c) => PART_C[c] ?? 1 / 2600) : [];
+    if (!cs.length && !loads.length && !S.awake) continue;
+    const res = ST.step(S, dt, cs, loads); awake++;
+    for (const r of res) {
+      const c = r.c, ci = c.cap, f = r.f; if (c.depth <= 0) continue; hits++;
+      CF[ci * 3] -= c.n[0] * f; CF[ci * 3 + 1] -= c.n[1] * f; CF[ci * 3 + 2] -= c.n[2] * f;
+      if (f >= CP[ci * 7 + 6]) CP.set([c.at[0] + c.n[0] * c.R, c.at[1] + c.n[1] * c.R, c.at[2] + c.n[2] * c.R, -c.n[0], -c.n[1], -c.n[2], f], ci * 7);
+      if (r.left > 1e-5) { CD[ci * 4] -= c.n[0] * r.left; CD[ci * 4 + 1] -= c.n[1] * r.left; CD[ci * 4 + 2] -= c.n[2] * r.left; CD[ci * 4 + 3] = Math.hypot(CD[ci * 4], CD[ci * 4 + 1], CD[ci * 4 + 2]); }
     }
-    if (!o.md || !o.ph) continue;
-    if (moved) { MD.pose(M, P, ws, X, o.gone); modalUpload(o); }
+    if (PHYS.breaks && S.broken.length) { // what broke comes away; the rest is built again (with new modes)
+      const b = S.broken[0]; modalLost(o);
+      if (md.kind === 'tree') breakBranch(o, b.seg); else if (md.kind === 'log') logBreak(o, b.seg, true); else breakOff(o, md.kind, b.seg);
+      if (o.ph) modalOn(o, md.kind); continue;
+    }
+    o.ph.data.set(S.D.subarray(0, Math.min(S.D.length, o.ph.data.length))); modalUpload(o);
   }
   for (let c = 0; c < n; c++) { F[0] += CF[c * 3]; F[1] += CF[c * 3 + 1]; F[2] += CF[c * 3 + 2]; }
   modal.out = { force: F, capF: CF, capP: CP, capD: CD }; modal.awake = awake; modal.hits = hits; phys.nodes = awake;
@@ -3517,26 +3538,28 @@ function resetRig(feetY) { // stand at the player's x, z: on the ground (not a s
 // through in the next 1.6 m is asked how hard it would have to be pushed to clear the body (the modal model's compliance at
 // that point, through every branch to its anchor). What gives under an easy push (PUSH_OK) is walked through and bends;
 // what does not is an obstacle: overhead (its underside above 1.2 m) it is ducked under, otherwise it is stepped round.
+// The give is the structure's static compliance at that point (ST.compliance) in series with the body part's own; what
+// the legs would meet (under 0.6 m) is judged by what the legs push with (PART_F), so a root or stiff stem low down is
+// stepped on, over or round, not walked through.
 // Nothing found: the push-back stops you, as before.
 const PUSH_OK = 150, PLAN_R = 0.26, PLAN_AHEAD = 1.6;
 function planScan(px, pz, ux, uz) {
   const feet = rig.feet, out = { ceil: [], side: [], push: 0, stiff: 0 }, ex = ux * PLAN_AHEAD, ez = uz * PLAN_AHEAD;
   const bx0 = Math.min(px, px + ex) - 0.6, bx1 = Math.max(px, px + ex) + 0.6, bz0 = Math.min(pz, pz + ez) - 0.6, bz1 = Math.max(pz, pz + ez) + 0.6, y0 = feet + 0.1, y1 = feet + 2.0;
   const q = new THREE.Quaternion(), v = new THREE.Vector3();
+  const seg = new Float64Array(7), dir = [-uz, 0, ux]; // the push to clear the body is across the way (either side: the softer)
   for (const o of modal.owners) {
-    const md = o.md; if (!md || !o.ph) continue; const M = md.M, X = md.X, ws = ownerWs(o), n = Math.min(M.n, ws.length / 7);
-    for (let i = 0; i < n; i++) {
-      if (M.nodeB[i] < 0) continue; const k = i * 7, r = ws[k + 6];
-      const A = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]];
-      q.set(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]); v.set(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q);
-      const B = [A[0] + v.x, A[1] + v.y, A[2] + v.z];
+    const md = o.md; if (!md || !o.ph) continue; const S = md.S;
+    for (const i of S.keep) {
+      ST.drawnSeg(S, i, seg); const r = seg[6], A = [seg[0], seg[1], seg[2]], B = [seg[3], seg[4], seg[5]];
       if (Math.max(A[0], B[0]) < bx0 || Math.min(A[0], B[0]) > bx1 || Math.max(A[2], B[2]) < bz0 || Math.min(A[2], B[2]) > bz1 || Math.max(A[1], B[1]) < y0 || Math.min(A[1], B[1]) > y1) continue;
       for (let d = 0.25; d <= PLAN_AHEAD + 1e-6; d += 0.15) {
         const cx = px + ux * d, cz = pz + uz * d, h = segSeg(A, B, [cx, feet + 0.3, cz], [cx, feet + 1.7, cz]);
         if (h.d >= PLAN_R + r) continue;
-        const C = MD.compliance(M, i, h.s), need = PLAN_R + r - h.d + 0.05, F = C > 0 ? need / C : Infinity;
-        if (F <= PUSH_OK) { out.push++; break; }
-        const P = [A[0] + (B[0] - A[0]) * h.s, A[1] + (B[1] - A[1]) * h.s, A[2] + (B[2] - A[2]) * h.s]; out.stiff++;
+        const P = [A[0] + (B[0] - A[0]) * h.s, A[1] + (B[1] - A[1]) * h.s, A[2] + (B[2] - A[2]) * h.s], low = P[1] - feet < 0.6; // what the legs meet, they hardly push
+        const C = Math.min(ST.compliance(S, i, h.s, dir), ST.compliance(S, i, h.s, [uz, 0, -ux])) + (low ? PART_C[1] : PART_C[4]), need = PLAN_R + r - h.d + 0.05, F = C > 0 ? need / C : Infinity;
+        if (F <= (low ? PART_F[1] : PUSH_OK)) { out.push++; break; }
+        out.stiff++;
         const key = (md.keys || (md.keys = new Map())).get(i) || md.keys.set(i, {}).get(i);
         if (P[1] - feet > 1.2) out.ceil.push({ A, B, r }); else if (P[1] + r - feet > STEP) out.side.push({ it: key, x: P[0], z: P[2], r: r + 0.04 }); // (low enough to step onto: stepped onto, not steered round)
         break;
@@ -5665,8 +5688,9 @@ start();
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
   get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
-  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, MD, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
+  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
+  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.S.Md).length, pending: modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.worker, nodes: [...modal.owners].reduce((a, o) => a + (o.md?.S.F.n || 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind) }),
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },
   debug: { branchSolids: () => [...new Set([...solids.values()].flat())].filter((o) => o.limb || o.branch), overTrack: (mode, side = -1, n = 120) => { // a way over, solved pose by pose, as joint positions in the barrier's frame [a along its normal from the near face, y up, s to the right] (for sim/)
       const B = body.barrier || ledgeAhead(player.x, player.z, -Math.sin(player.yaw), -Math.cos(player.yaw)); if (!B) return null; const sc = overScript('mantle', B), keys = overWorld(B, sc, side, bodyPose());

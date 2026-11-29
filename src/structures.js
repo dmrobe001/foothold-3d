@@ -45,11 +45,7 @@ export function build(spec) {
 
 // what the worker needs to compute the modes, and attaching its answer (or computing it here, for tests)
 export function modeJob(S, p = 12) { const F = S.F; return { n: F.n, X: F.X, par: F.par, r: F.r, E: F.E, G: F.G, rho: F.rho, sup: F.sup, fnd: F.fnd, extra: S.extra, p }; }
-export function runModeJob(J) { // (runs in the worker)
-  const F = FR.create(J.n); for (const k of ['X', 'par', 'r', 'E', 'G', 'rho', 'sup', 'fnd']) F[k].set(J[k]);
-  const S = FR.assemble(F), Fa = FR.factor(F, S); if (!Fa.ok) return null;
-  const Md = FR.modes(Fa, FR.massBlocks(F, S, J.extra), J.p, { m: Math.max(3 * J.p, 24) }); return { w: Md.w, phi: Md.phi, p: Md.p, n6: Md.n6 };
-}
+export const runModeJob = FR.runModeJob;
 export function attachModes(S, Md) {
   if (!Md || S.rigid) return; S.Md = Md; S.q = new Float64Array(Md.p); S.v = new Float64Array(Md.p);
   if (S.force.size) { const f = staticOf(S); for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < Md.n6; k++) s += Md.phi[j * Md.n6 + k] * f.b[k]; S.q[j] = s / Md.w[j] ** 2; } } // start at the static state the contacts hold
@@ -68,7 +64,9 @@ function nodeAt(S, j, t) { const N = S.nodesOf[j]; let k = 0; for (let q = 1; q 
 // the static field of the current contact forces: displacement (6n) and the load vector
 function staticOf(S) {
   const N6 = S.F.n * 6, x = new Float64Array(N6), b = new Float64Array(N6);
-  for (const c of S.force.values()) { if (!(c.f > 0)) continue; const C = col(S, c.node); for (let d = 0; d < 3; d++) { const fd = c.f * c.n[d]; if (!fd) continue; b[c.node * 6 + d] += fd; for (let k = 0; k < N6; k++) x[k] += fd * C[d * N6 + k]; } }
+  const add = (node, d, fd) => { if (!fd) return; const C = col(S, node); b[node * 6 + d] += fd; for (let k = 0; k < N6; k++) x[k] += fd * C[d * N6 + k]; };
+  for (const c of S.force.values()) if (c.f > 0) for (let d = 0; d < 3; d++) add(c.node, d, c.f * c.n[d]);
+  for (const l of S.loads || []) for (let d = 0; d < 3; d++) add(l.node, d, l.F[d]);
   return { x, b };
 }
 
@@ -76,7 +74,7 @@ function staticOf(S) {
 // of overlap now; negative: a gap), Fcap (N), Cb (m/N: the body part's own give, in series with the plant's), cap (body
 // capsule index) }]. Returns per contact the force applied and
 // the overlap left for the body; fills S.broken with any failures this step.
-export function step(S, dt, contacts) {
+export function step(S, dt, contacts, loads = []) { // loads: [{ seg, t, F: [x y z] N }] applied as given (a hand's push)
   S.broken.length = 0;
   if (S.rigid) return contacts.map((c) => ({ c, f: 0, left: Math.max(0, c.depth) })); // nothing holds it: not simulated (rolling and sliding are for later)
   const F = S.F, N6 = F.n * 6, Md = S.Md, p = Md ? Md.p : 0;
@@ -106,6 +104,7 @@ export function step(S, dt, contacts) {
     }
   }
   // the modes over the step, with the forces held
+  S.loads = loads.map((l) => { const j = S.map[l.seg]; return j < 0 ? null : { node: nodeAt(S, j, l.t), F: l.F }; }).filter(Boolean);
   const st = staticOf(S);
   if (Md) { const fm = FR.modalForces(Md, st.b); FR.modalStep(Md, { q: S.q, v: S.v }, fm, dt, S.zeta); }
   // displacement: modes + residual (static minus the modes' static share)
@@ -113,16 +112,16 @@ export function step(S, dt, contacts) {
   if (Md) { const fm = FR.modalForces(Md, st.b); for (let m2 = 0; m2 < p; m2++) { const a = S.q[m2] - fm[m2] / Md.w[m2] ** 2; if (a) for (let q = 0; q < N6; q++) u[q] += a * Md.phi[m2 * N6 + q]; } }
   S.u = u;
   // stresses along each contact's path to the support
-  if (k) {
+  if (k || S.loads.length) {
     const seen = new Uint8Array(F.n), fu = new Float64Array(12);
-    for (const e of cs) for (let i = e.node; i >= 0 && F.par[i] >= 0; i = F.par[i]) {
+    for (const e of [...cs, ...S.loads]) for (let i = e.node; i >= 0 && F.par[i] >= 0; i = F.par[i]) {
       if (seen[i]) break; seen[i] = 1;
       if (FR.elementRatio(F, S.T, u, i, fu) >= 1) { const s = S.keep[F.seg[i]]; if (!S.broken.some((b) => b.seg === s)) S.broken.push({ seg: s, node: i, brittle: F.brittle[i], crotch: F.crotch[i], stub: F.par[i] >= 0 && F.collar[F.par[i]] ? 1 : 0 }); }
     }
   }
   // energy and sleep
   let en = 0; if (Md) for (let m2 = 0; m2 < p; m2++) en += 0.5 * (S.v[m2] ** 2 + (Md.w[m2] * S.q[m2]) ** 2);
-  S.quiet = k || en > 1e-7 ? 0 : S.quiet + dt; S.awake = S.quiet < 0.5;
+  S.quiet = k || S.loads.length || en > 1e-7 ? 0 : S.quiet + dt; S.awake = S.quiet < 0.5;
   pose(S);
   return cs.map((e) => ({ c: e.c, f: e.f, node: e.node, left: Math.max(0, e.depth - moved(S, e.node, e.n) + movedBefore(e)) }));
 }
@@ -189,4 +188,12 @@ function segSeg(p0x, p0y, p0z, p1x, p1y, p1z, q0x, q0y, q0z, q1x, q1y, q1z) {
   }
   const dx = p0x + d1x * s - (q0x + d2x * t), dy = p0y + d1y * s - (q0y + d2y * t), dz = p0z + d1z * s - (q0z + d2z * t);
   return [Math.hypot(dx, dy, dz), s, t, dx, dy, dz];
+}
+
+// static compliance (m/N) at fraction t along segment s, for a push along dir: how soft the point is
+export function compliance(S, s, t, dir) {
+  if (S.rigid) return 0; const j = S.map[s]; if (j < 0) return 0;
+  const node = nodeAt(S, j, t), C = col(S, node), N6 = S.F.n * 6; let c = 0;
+  for (let a = 0; a < 3; a++) for (let b = 0; b < 3; b++) c += dir[a] * dir[b] * C[b * N6 + node * 6 + a];
+  return c;
 }

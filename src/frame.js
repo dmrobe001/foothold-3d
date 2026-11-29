@@ -409,3 +409,10 @@ export function respond(T, node, dir, Fmax, { dClear = null, still = 0.01 } = {}
   const u = c * Fapp;
   return { kind: u < still ? 'still' : 'bends', c, F: Fapp, u };
 }
+
+// the job a worker runs for a live structure (src/structures.js modeJob): build, factor, Ritz modes
+export function runModeJob(J) {
+  const F = create(J.n); for (const k of ['X', 'par', 'r', 'E', 'G', 'rho', 'sup', 'fnd']) F[k].set(J[k]);
+  const S = assemble(F), Fa = factor(F, S); if (!Fa.ok) return null;
+  const Md = modes(Fa, massBlocks(F, S, J.extra), J.p, { m: Math.max(3 * J.p, 24) }); return { w: Md.w, phi: Md.phi, p: Md.p, n6: Md.n6 };
+}
