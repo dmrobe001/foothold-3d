@@ -150,6 +150,16 @@ for (const [sp, d] of [[0, 4], [2, 12], [0, 30]]) {
   }
 }
 
+// 9. every node's compliance at once (selected inversion) against a solve per node, on a grown fir with roots in soil
+{
+  const h = 1.3 + 4 * 0.55, P = PL.growPlant({ sp: 0, d: 4, h, crownLen: h * 0.6, cr: 0.64, seed: 7 }), R = PL.growRoots({ sp: 0, d: 4, seed: 3 });
+  const { F } = plantFrame0(P, { roots: R, foliage: false }), Fa = FR.factor(F), Z = FR.diagInverse(Fa);
+  let worst = 0, scale = 0; const t0 = performance.now(); FR.diagInverse(Fa); const tz = performance.now() - t0;
+  for (let i = 1; i < F.n; i += 7) for (let d = 0; d < 3; d++) { const b = new Float64Array(F.n * 6); b[i * 6 + d] = 1; const x = FR.solve(Fa, b); for (let e = 0; e < 6; e++) { worst = Math.max(worst, Math.abs(x[i * 6 + e] - Z[i * 36 + e * 6 + d])); scale = Math.max(scale, Math.abs(x[i * 6 + e])); } }
+  check(`compliance diagonal vs solves (${F.n} nodes, with roots on soil; worst entry, as 1 + it / largest)`, 1 + worst / scale, 1, 1e-9);
+  rows.push(['info', `all ${F.n} diagonal blocks in`, tz.toFixed(1) + ' ms', '', '', '']);
+}
+
 console.log('\n' + ['', 'check', 'measured', 'expected', 'rel. error', 'tolerance'].join(' | '));
 for (const r2 of rows) console.log(r2.join(' | '));
 console.log('\n' + ['species', 'dbh', 'segments', 'frame nodes', 'assemble+factor ms', 'solve ms', 'largest self-weight sag cm', 'peak stress MPa', 'MOR MPa'].join(' | '));

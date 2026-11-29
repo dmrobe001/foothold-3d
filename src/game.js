@@ -2349,8 +2349,28 @@ function modalOn(o, kind) {
   else structReady(o, ST.runJob(job)); // (no worker: here, at once)
   return o.md;
 }
+// plant matter is a solid for the movement planner only where its structure says it is stiff: where a leg's push
+// (PART_F, 40 N) moves it less than SOFT_D. What is softer leaves the planner's solids (it is walked through, and bends);
+// what is stiffer stays something to step on, over or round. Until a plant is built, all its solids stand (as before).
+const SOFT_D = 0.06;
+function plannerSolids(o, R) {
+  if (!R.cLat) return;
+  if (o.md?.kind === 'tree' || o.md?.kind === 'plant') { // a stem to walk round (a sapling, a tall shrub, a seedling) is one only if stiff at body height
+    const ws = o.md.ws, y0 = Math.min(ws[1], ws[4]); let best = -1, br = 0;
+    for (let i = 0; i < R.n; i++) { if (!(R.map[i] >= 0)) continue; const ym = (ws[i * 7 + 1] + ws[i * 7 + 4]) / 2 - y0; if (ym >= 0.5 && ym <= 1.2 && ws[i * 7 + 6] > br) { br = ws[i * 7 + 6]; best = i; } }
+    const soft = best >= 0 && R.cLat[best] * PART_F[1] > SOFT_D;
+    if (o.md.kind === 'plant') o._soft = soft;
+    else if (o.t && o.t.d < 8) for (const a of saplingAll.values()) for (const sp of a) if (sp.tx === o.t.x && sp.tz === o.t.z) sp.soft = soft;
+  }
+  const list = o.md?.kind === 'tree' ? o.solids : o.md?.kind === 'log' ? o.m?.solids : null; if (!list) return;
+  for (const so of list) {
+    if (so.node === undefined) continue; const c = R.cLat[so.node], soft = c * PART_F[1] > SOFT_D;
+    if (soft && !so._soft) { removeSolid(so); so._soft = true; }
+    else if (!soft && so._soft) { so._soft = false; addSolid(so, so.reach ?? Math.hypot(so.x1 - so.x0, so.z1 - so.z0) / 2 + so.r); }
+  }
+}
 function structReady(o, R) {
-  if (!o.md || !o.ph) return; const S = ST.fromResult(R, o.md.ws);
+  if (!o.md || !o.ph) return; const S = ST.fromResult(R, o.md.ws); plannerSolids(o, R);
   o.md.S = S; o.md.X = { a2: S.a2, q: S.qt, D: S.D }; o.ph.xf = { a2: S.a2, q: S.qt }; // (xf: where its segments are, for a piece that breaks off)
   o.ph.data.set(S.D.subarray(0, Math.min(S.D.length, o.ph.data.length))); modalUpload(o);
 }
@@ -3604,13 +3624,14 @@ function stemObstacles(x, z) {
   for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
     const items = near?.cells.get((ci + di) * 4096 + cj + dj); if (!items) continue;
     for (const it of items) {
+      if (it._soft) continue; // (its structure says it gives: walked through, and bent)
       if (it[0] === 'tall' && it[5] >= 1.2) out.push({ it, x: it[1], z: it[2], r: 0.16 + 0.1 * it[4], h: it[5], R: it[4] * 0.75 });
       else if ((it[0] === 'seedB' || it[0] === 'seedC') && it[5] >= 0.95) out.push({ it, x: it[1], z: it[2], r: 0.07, h: it[5], R: it[4] });
     }
   }
   const si = Math.floor((x + HALF) / 8), sj = Math.floor((z + HALF) / 8);
   for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
-    const a = saplingCells?.get((si + di) * 4096 + sj + dj); if (a) for (const sp of a) out.push({ it: sp, x: sp.x, z: sp.z, r: sp.r, h: sp.h, R: sp.R });
+    const a = saplingCells?.get((si + di) * 4096 + sj + dj); if (a) for (const sp of a) if (!sp.soft) out.push({ it: sp, x: sp.x, z: sp.z, r: sp.r, h: sp.h, R: sp.R });
   }
   return out;
 }
@@ -5720,6 +5741,7 @@ start();
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
   get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
+  crowns: () => logPick.filter((r) => r.m && r.m.solids.length).map((r) => ({ x: +((r.m.box[0] + r.m.box[1]) / 2).toFixed(2), z: +((r.m.box[2] + r.m.box[3]) / 2).toFixed(2), solids: r.m.solids.length, soft: r.m.solids.filter((so) => so._soft).length, live: !!r.md?.S })),
   probe: () => { const bx = player.x, bz = player.z, ci = Math.floor((bx + HALF) / 16), cj = Math.floor((bz + HALF) / 16); let cells = 0; for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) cells += (plantCells.get((ci + di) * 4096 + cj + dj) || []).length; return { plantsOn, bend: PHYS.bend, foliageOn, items: plantItemsNear(bx, bz, 2.5).length, cells, logs: logPick.length, modalT: modal.t }; },
   physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modeWorker, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },

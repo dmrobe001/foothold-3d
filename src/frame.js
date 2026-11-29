@@ -418,3 +418,21 @@ export function runModeJob(J) {
   const S = assemble(F), Fa = factor(F, S); if (!Fa.ok) return null;
   const Md = modes(Fa, massBlocks(F, S, J.extra), J.p, { m: Math.max(3 * J.p, 24) }); return { w: Md.w, phi: Md.phi, p: Md.p, n6: Md.n6 };
 }
+
+// every node's own compliance at once: the 6×6 diagonal blocks of K⁻¹, in one pass from the roots out (selected
+// inversion on the tree factor). K is the precision of a Gaussian on a tree, so given its parent a node is distributed
+// with precision D_i and mean −Lm_i x_p: Z_ii = D_i⁻¹ + Lm_i Z_pp Lm_iᵀ. Held dofs are 0. Soil and supports are in K,
+// so this is exact for any structure the factor holds.
+export function diagInverse(Fa) {
+  const { n, par, D, Lm, held } = Fa, Z = new Float64Array(n * 36), col = new Float64Array(6), T = new Float64Array(36);
+  for (let i = 0; i < n; i++) {
+    for (let c = 0; c < 6; c++) { col.fill(0); col[c] = 1; cholSolve(D, i * 36, col, 0); for (let r = 0; r < 6; r++) Z[i * 36 + r * 6 + c] = col[r]; } // D_i⁻¹
+    const p = par[i];
+    if (p >= 0) {
+      for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) { let s = 0; for (let k = 0; k < 6; k++) s += Lm[i * 36 + a * 6 + k] * Z[p * 36 + k * 6 + b]; T[a * 6 + b] = s; }
+      for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) { let s = 0; for (let k = 0; k < 6; k++) s += T[a * 6 + k] * Lm[i * 36 + b * 6 + k]; Z[i * 36 + a * 6 + b] += s; }
+    }
+    for (let d = 0; d < 6; d++) if (held[i * 6 + d]) for (let e = 0; e < 6; e++) { Z[i * 36 + d * 6 + e] = 0; Z[i * 36 + e * 6 + d] = 0; }
+  }
+  return Z;
+}

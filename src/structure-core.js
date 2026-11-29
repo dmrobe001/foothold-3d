@@ -67,11 +67,23 @@ export function buildJob(J) {
   finishFrame(F, extra, { seed: J.seed ?? 1, ground });
   const T = FR.prepare(F, { extra }), rigid = !T.Fa.ok;
   let Md = null, Mb = null; if (!rigid) { Mb = FR.massBlocks(F, T.S, extra); if (J.p) { const M2 = FR.modes(T.Fa, Mb, J.p, { m: Math.max(3 * J.p, 24) }); Md = { w: M2.w, phi: M2.phi, p: M2.p, n6: M2.n6 }; } }
+  // how soft each segment is where the body meets it: compliance (m/N) at its middle node, level and across it (the
+  // softer way), and downward. All nodes at once from the factor (FR.diagInverse), so this costs about one solve.
+  const cLat = new Float32Array(n).fill(NaN), cVert = new Float32Array(n).fill(NaN);
+  if (!rigid) {
+    const Z = FR.diagInverse(T.Fa);
+    nodesOf.forEach((N, j) => {
+      const s = keep[j], i = N.ids[Math.max(1, N.ids.length >> 1)], o = i * 36, dx = J.ws[s * 7 + 3] - J.ws[s * 7], dz = J.ws[s * 7 + 5] - J.ws[s * 7 + 2], l = Math.hypot(dx, dz);
+      const zxx = Z[o], zxz = Z[o + 2], zzz = Z[o + 14];
+      cLat[s] = l > 1e-6 ? ((dz / l) ** 2 * zxx - 2 * (dz / l) * (dx / l) * zxz + (dx / l) ** 2 * zzz) : ((zxx + zzz) / 2 + Math.hypot((zxx - zzz) / 2, zxz)); // (an upright one: the softer level way)
+      cVert[s] = Z[o + 7];
+    });
+  }
   const nodeStart = new Int32Array(m + 1); nodesOf.forEach((N, j) => { nodeStart[j + 1] = nodeStart[j] + N.ids.length; });
   const nodeIds = new Int32Array(nodeStart[m]), nodeUs = new Float64Array(nodeStart[m]); nodesOf.forEach((N, j) => { nodeIds.set(N.ids, nodeStart[j]); nodeUs.set(N.us, nodeStart[j]); });
   return { n, m, keep: Int32Array.from(keep), map, segPar: segs.par, rigid,
     F: { n: F.n, X: F.X, par: F.par, sup: F.sup, r: F.r, E: F.E, G: F.G, MOR: F.MOR, tau: F.tau, brittle: F.brittle, crotch: F.crotch, collar: F.collar, seg: F.seg, u: F.u },
-    nodeStart, nodeIds, nodeUs, Fa: rigid ? null : { D: T.Fa.D, Lm: T.Fa.Lm, held: T.Fa.held }, R: T.S.R, L: T.S.L, Kd: T.S.Kd, Ko: T.S.Ko, fg: T.fg, Mb, Md, extra };
+    nodeStart, nodeIds, nodeUs, Fa: rigid ? null : { D: T.Fa.D, Lm: T.Fa.Lm, held: T.Fa.held }, R: T.S.R, L: T.S.L, Kd: T.S.Kd, Ko: T.S.Ko, fg: T.fg, Mb, Md, extra, cLat, cVert };
 }
 // the typed arrays of a result, for postMessage's transfer list
-export function transferList(r) { const out = []; const add = (a) => { if (a && a.buffer && !out.includes(a.buffer)) out.push(a.buffer); }; for (const k of ['keep', 'map', 'segPar', 'nodeStart', 'nodeIds', 'nodeUs', 'R', 'L', 'Kd', 'Ko', 'fg', 'Mb', 'extra']) add(r[k]); for (const k in r.F) add(r.F[k]); if (r.Fa) for (const k in r.Fa) add(r.Fa[k]); if (r.Md) { add(r.Md.w); add(r.Md.phi); } return out; }
+export function transferList(r) { const out = []; const add = (a) => { if (a && a.buffer && !out.includes(a.buffer)) out.push(a.buffer); }; for (const k of ['keep', 'map', 'segPar', 'nodeStart', 'nodeIds', 'nodeUs', 'R', 'L', 'Kd', 'Ko', 'fg', 'Mb', 'extra', 'cLat', 'cVert']) add(r[k]); for (const k in r.F) add(r.F[k]); if (r.Fa) for (const k in r.Fa) add(r.Fa[k]); if (r.Md) { add(r.Md.w); add(r.Md.phi); } return out; }
