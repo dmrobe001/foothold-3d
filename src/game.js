@@ -2306,9 +2306,13 @@ function modeWorker() {
   if (modal.worker !== null) return modal.worker;
   try {
     const src = typeof FR_SOURCE === 'string' ? FR_SOURCE : null; // the bundle's frame module as text; in development, the module file
-    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src + '\nonmessage = (e) => { const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };'], { type: 'text/javascript' })))
+    modal.worker = src ? new Worker(URL.createObjectURL(new Blob([src + '\nonmessage = (e) => { const r = runModeJob(e.data.job); postMessage({ id: e.data.id, r }, r ? [r.w.buffer, r.phi.buffer] : []); };\npostMessage({ ready: 1 });'], { type: 'text/javascript' })))
       : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
-    modal.worker.onmessage = (e) => { const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id); if (o?.md && o.md.job === e.data.id) ST.attachModes(o.md.S, e.data.r); };
+    modal.ready = false; modal.queue = []; // (a message sent before the worker's script has run can be lost: jobs wait for its hello)
+    modal.worker.onmessage = (e) => {
+      if (e.data.ready) { modal.ready = true; for (const m of modal.queue) modal.worker.postMessage(m); modal.queue = []; return; }
+      const o = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id); if (o?.md && o.md.job === e.data.id) ST.attachModes(o.md.S, e.data.r);
+    };
     modal.worker.onerror = () => { modal.worker = false; };
   } catch (err) { modal.worker = false; }
   return modal.worker;
@@ -2319,7 +2323,7 @@ function modalOn(o, kind) {
   physOwnerOn(o, kind); const ph = o.ph;
   o.md = { S, kind, X: { a2: S.a2, q: S.qt, D: S.D }, near: 0, job: 0 }; ph.xf = { a2: S.a2, q: S.qt }; modal.owners.add(o); // (xf: where its segments are, for a piece that breaks off)
   const w = modeWorker(), job = ST.modeJob(S, 12);
-  if (w) { const id = ++modal.id; o.md.job = id; modal.jobs.set(id, o); w.postMessage({ id, job }); } else ST.attachModes(S, ST.runModeJob(job)); // (no worker: here, once)
+  if (w) { const id = ++modal.id; o.md.job = id; modal.jobs.set(id, o); if (modal.ready) w.postMessage({ id, job }); else modal.queue.push({ id, job }); } else ST.attachModes(S, ST.runModeJob(job)); // (no worker: here, once)
   ST.step(S, 1 / 60, []); ph.data.set(S.D.subarray(0, Math.min(S.D.length, ph.data.length))); modalUpload(o);
   return o.md;
 }
@@ -5688,7 +5692,7 @@ start();
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
   get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
-  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
+  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modeWorker, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
   structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.S.Md).length, pending: modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.worker, nodes: [...modal.owners].reduce((a, o) => a + (o.md?.S.F.n || 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind) }),
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },

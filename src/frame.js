@@ -261,13 +261,15 @@ export function modes(Fa, Mb, p, { tol = 1e-4, block = 4, m = Math.max(4 * p, 40
   const N6 = Fa.n * 6; let rs = seed >>> 0 || 1; const rnd = () => ((rs = (Math.imul(rs, 1103515245) + 12345) >>> 0) / 4294967296 - 0.5);
   const dotv = (a, b) => { let s = 0; for (let k = 0; k < N6; k++) s += a[k] * b[k]; return s; };
   let start = Array.from({ length: block }, (_, j) => { const v = new Float64Array(N6); for (let k = 0; k < N6; k++) v[k] = Fa.held[k] ? 0 : j === 0 ? 1 : rnd(); return v; });
+  let free = 0; for (let k = 0; k < N6; k++) if (!Fa.held[k] && Mb[(k / 6 | 0) * 36 + (k % 6) * 7] > 0) free++;
+  m = Math.min(m, free); p = Math.min(p, m);
   let out = null, basis = 0;
   for (let run = 0; run < maxRuns; run++, m = Math.ceil(m * 1.5)) {
     const Q = [], MQ = [], W = [];
     const addVec = (v) => { // M-orthogonalize against the basis (twice), normalise; false if nothing new is left
+      const n0 = Math.sqrt(Math.max(0, dotv(v, mulBlocks(Mb, v)))); if (!(n0 > 0)) return false;
       for (let pass = 0; pass < 2; pass++) for (let j = 0; j < Q.length; j++) { const c = dotv(v, MQ[j]); if (c) for (let k = 0; k < N6; k++) v[k] -= c * Q[j][k]; }
-      const Mv = mulBlocks(Mb, v), nn = Math.sqrt(Math.max(0, dotv(v, Mv))); if (!(nn > 1e-300)) return false;
-      const before = Math.sqrt(Math.max(0, dotv(v, v))); if (before === 0) return false;
+      const Mv = mulBlocks(Mb, v), nn = Math.sqrt(Math.max(0, dotv(v, Mv))); if (!(nn > 1e-8 * n0)) return false; // (only rounding left: the space is used up)
       for (let k = 0; k < N6; k++) { v[k] /= nn; Mv[k] /= nn; } Q.push(v); MQ.push(Mv); return true;
     };
     let cur = []; for (const v of start) { const c = Float64Array.from(v); if (addVec(c)) cur.push(Q.length - 1); }

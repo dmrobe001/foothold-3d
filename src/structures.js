@@ -47,7 +47,9 @@ export function build(spec) {
 export function modeJob(S, p = 12) { const F = S.F; return { n: F.n, X: F.X, par: F.par, r: F.r, E: F.E, G: F.G, rho: F.rho, sup: F.sup, fnd: F.fnd, extra: S.extra, p }; }
 export const runModeJob = FR.runModeJob;
 export function attachModes(S, Md) {
-  if (!Md || S.rigid) return; S.Md = Md; S.q = new Float64Array(Md.p); S.v = new Float64Array(Md.p);
+  if (!Md || S.rigid) return;
+  { let p = 0; while (p < Md.p && Md.w[p] > 1e-3) p++; if (!p) return; Md = { ...Md, p }; } // (only real vibrations)
+  S.Md = Md; S.q = new Float64Array(Md.p); S.v = new Float64Array(Md.p);
   if (S.force.size) { const f = staticOf(S); for (let j = 0; j < Md.p; j++) { let s = 0; for (let k = 0; k < Md.n6; k++) s += Md.phi[j * Md.n6 + k] * f.b[k]; S.q[j] = s / Md.w[j] ** 2; } } // start at the static state the contacts hold
 }
 
