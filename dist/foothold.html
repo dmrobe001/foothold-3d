@@ -5961,7 +5961,7 @@ function modalUpload(o) { // the per-segment turn texture (layout as in rodPatch
   ph.tex.needsUpdate = true;
 }
 function modalActivate(dt) { // every plant with a segment within reach of the body (or of a falling piece) becomes modal; quiet ones far off stop
-  if ((modal.t += dt) < 0.2) return; modal.t = 0;
+  if ((modal.t += Math.max(0, dt)) < 0.2) return; modal.t = 0;
   const C = bodyCapsules(), box = capBox(C, 3.0), bx = player.x, bz = player.z, now = performance.now();
   const near = (ws) => { for (let k = 0; k < ws.length; k += 7) { const r = ws[k + 6]; if (Math.max(ws[k], ws[k + 3]) + r >= box[0] && Math.min(ws[k], ws[k + 3]) - r <= box[1] && Math.max(ws[k + 1], ws[k + 4]) + r >= box[2] && Math.min(ws[k + 1], ws[k + 4]) - r <= box[3] && Math.max(ws[k + 2], ws[k + 5]) + r >= box[4] && Math.min(ws[k + 2], ws[k + 5]) - r <= box[5]) return true; } return false; };
   const want = (o, kind, ws) => { if (!plantsOn || !PHYS.bend || !near(ws)) return; modalOn(o, kind).near = now; }; // (with plant collisions off, only a push wakes a plant)
@@ -9090,7 +9090,7 @@ let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false
 function loop(now) {
   requestAnimationFrame(loop);
   if (!running) return;
-  const dt = Math.min(0.1, (now - last) / 1000), interval = now - last; last = now;
+  const dt = Math.max(0, Math.min(0.1, (now - last) / 1000)), interval = now - last; last = now; // (a frame stamped before the clock was read is not negative time)
   frameBody(dt, now, interval);
 }
 function frameBody(dt, now, interval) { // one frame of the game (the loop's body; tests drive it with a fixed step)
