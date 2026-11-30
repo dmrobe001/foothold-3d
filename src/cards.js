@@ -12,7 +12,7 @@ export function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
   const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
-    Object.assign(S, q === 'high' ? { k: 1, maxBakes: 12, maxTex: 1024, maxPages: 4 } : { k: 0.5, maxBakes: 6, maxTex: 768, maxPages: 2 });
+    Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 5 }); // one texel per screen pixel at every quality (80 MB of cards)
   }
   quality(env.quality);
   const PAGE = 2048, CAP = 2048; // page side; card instances per page
@@ -64,28 +64,45 @@ export function createCards(THREE, renderer, env) {
     const rt = new THREE.WebGLRenderTarget(PAGE, PAGE, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
     const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(), pr = renderer.getRenderTarget();
     renderer.setClearColor(0x000000, 0); renderer.setRenderTarget(rt); renderer.clear(true, false, false); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa);
-    const pg = { rt, shelves: [], top: 0, n: 0, free: [], used: 0, mesh: null, attrs: null, recs: [], index: pages.length };
+    const pg = { rt, cols: [{ shelves: [], rows: [], top: 0 }, { shelves: [], rows: [], top: 0 }], n: 0, free: [], used: 0, mesh: null, attrs: null, recs: [], index: pages.length };
     pg.mesh = cardMesh(pg); pages.push(pg); env.onPage?.(pg.mesh);
     return pg;
   }
   const H_CLASSES = [16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024], hClass = (h) => H_CLASSES.find((c) => c >= h) || 1024; // (steps of 1.5: less height wasted per shelf than doubling)
+  // A page is two columns, each rows of shelves; a shelf holds cards of one height class side by side. A shelf that
+  // empties gives its rows back (merged with free neighbours, and with the unused top of its column), so tall shelves can
+  // be made again. (Columns: a lightly used height class wastes half as much as across the whole page.)
+  const COLW = PAGE / 2;
+  function allocCol(pg, c, w, h) {
+    const H = hClass(h), col = pg.cols[c], x0 = c * COLW;
+    const take = (sh, k) => { const g = sh.gaps[k], x = g[0]; g[0] += w; if (g[0] >= g[1]) sh.gaps.splice(k, 1); return { pg, col, sh, x: x0 + x, y: sh.y, w, h }; };
+    for (const sh of col.shelves) if (sh.h === H) for (let k = 0; k < sh.gaps.length; k++) if (sh.gaps[k][1] - sh.gaps[k][0] >= w) return take(sh, k);
+    const R = col.rows;
+    for (let k = 0; k < R.length; k++) if (R[k][1] - R[k][0] >= H) { const sh = { y: R[k][0], h: H, gaps: [[0, COLW]] }; R[k][0] += H; if (R[k][0] >= R[k][1]) R.splice(k, 1); col.shelves.push(sh); return take(sh, 0); }
+    if (col.top + H <= PAGE) { const sh = { y: col.top, h: H, gaps: [[0, COLW]] }; col.top += H; col.shelves.push(sh); return take(sh, 0); }
+    let best = null, bk = -1; // room on a taller shelf (a little height wasted, rather than no card)
+    for (const sh of col.shelves) if (sh.h > H && sh.h <= 2 * H && (!best || sh.h < best.h)) for (let k = 0; k < sh.gaps.length; k++) if (sh.gaps[k][1] - sh.gaps[k][0] >= w) { best = sh; bk = k; break; }
+    return best ? take(best, bk) : null;
+  }
   function allocIn(pg, w, h) {
-    const H = hClass(h);
-    for (const sh of pg.shelves) {
-      if (sh.h !== H) continue;
-      for (let k = 0; k < sh.gaps.length; k++) { const g = sh.gaps[k]; if (g[1] - g[0] >= w) { const x = g[0]; g[0] += w; if (g[0] >= g[1]) sh.gaps.splice(k, 1); return { pg, sh, x, y: sh.y, w, h }; } }
+    if (w > COLW) return null;
+    const order = pg.cols[0].top <= pg.cols[1].top ? [0, 1] : [1, 0];
+    for (const pass of [0, 1]) for (const c of order) { // first a shelf already open for its class, then any room
+      const col = pg.cols[c], H = hClass(h);
+      if (pass === 0 && !col.shelves.some((sh) => sh.h === H && sh.gaps.some((g) => g[1] - g[0] >= w))) continue;
+      const s = allocCol(pg, c, w, h); if (s) return s;
     }
-    if (pg.top + H <= PAGE) { const sh = { y: pg.top, h: H, gaps: [[w, PAGE]] }; pg.top += H; pg.shelves.push(sh); return { pg, sh, x: 0, y: sh.y, w, h }; }
-    { let best = null, bg = -1; // room on a taller shelf (a little height wasted, rather than no card)
-      for (const sh of pg.shelves) if (sh.h > H && sh.h <= 2 * H && (!best || sh.h < best.h)) for (let k = 0; k < sh.gaps.length; k++) if (sh.gaps[k][1] - sh.gaps[k][0] >= w) { best = sh; bg = k; break; }
-      if (best) { const g = best.gaps[bg], x = g[0]; g[0] += w; if (g[0] >= g[1]) best.gaps.splice(bg, 1); return { pg, sh: best, x, y: best.y, w, h }; } }
-    for (const sh of pg.shelves) if (sh.h > H && sh.gaps.length === 1 && sh.gaps[0][0] === 0 && sh.gaps[0][1] === PAGE) { sh.h0 ??= sh.h; sh.h = H; sh.gaps = [[w, PAGE]]; return { pg, sh, x: 0, y: sh.y, w, h }; } // an empty shelf taken over by a lower class (its height is kept for later)
     return null;
   }
   function freeSlot(s) {
-    const g = s.sh.gaps; g.push([s.x, s.x + s.w]); g.sort((a, b) => a[0] - b[0]);
+    const sh = s.sh, g = sh.gaps, x = s.x - (s.pg.cols.indexOf(s.col)) * COLW; g.push([x, x + s.w]); g.sort((a, b) => a[0] - b[0]);
     for (let k = g.length - 1; k > 0; k--) if (g[k - 1][1] >= g[k][0]) { g[k - 1][1] = Math.max(g[k - 1][1], g[k][1]); g.splice(k, 1); }
-    if (s.sh.h0 && g.length === 1 && g[0][0] === 0 && g[0][1] === PAGE) s.sh.h = s.sh.h0; // empty again: back to its full height
+    if (g.length === 1 && g[0][0] === 0 && g[0][1] === COLW) { // empty: its rows go back
+      const col = s.col; col.shelves.splice(col.shelves.indexOf(sh), 1);
+      const R = col.rows; R.push([sh.y, sh.y + sh.h]); R.sort((a, b) => a[0] - b[0]);
+      for (let k = R.length - 1; k > 0; k--) if (R[k - 1][1] >= R[k][0]) { R[k - 1][1] = Math.max(R[k - 1][1], R[k][1]); R.splice(k, 1); }
+      if (R.length && R[R.length - 1][1] >= col.top) { col.top = R[R.length - 1][0]; R.pop(); }
+    }
   }
   function alloc(w, h) {
     for (const pg of pages) { if (pg.n >= CAP && !pg.free.length) continue; const s = allocIn(pg, w, h); if (s) return s; }
@@ -95,13 +112,26 @@ export function createCards(THREE, renderer, env) {
   function instIndex(pg) { if (pg.free.length) return pg.free.pop(); return pg.n++; }
   function release(rec) {
     const c = rec.card; if (!c) return; rec.card = null; stats.cards--;
-    freeSlot(c.slot); const pg = c.slot.pg; pg.recs[c.inst] = null; pg.attrs.aT.array[c.inst * 4 + 2] = 0; pg.attrs.aT.needsUpdate = true; pg.free.push(c.inst); pg.used -= c.slot.w * c.slot.h;
+    c.slot.sh.recs?.delete(rec); freeSlot(c.slot); const pg = c.slot.pg; pg.recs[c.inst] = null; pg.attrs.aT.array[c.inst * 4 + 2] = 0; pg.attrs.aT.needsUpdate = true; pg.free.push(c.inst); pg.used -= c.slot.w * c.slot.h;
   }
-  function evictFor(w, h, keep) { // cards out of view longest first; true if room was made
+  function evictFor(w, h, keep, dReq = Infinity) { // room for a card in view: first a whole shelf of cards out of view (its rows can then
+    // hold a shelf of any lower class), the lowest such shelf; then single cards out of view longest
+    const H = hClass(h); let best = null;
+    for (const pg of pages) for (const col of pg.cols) for (const sh of col.shelves) {
+      if (sh.h < H || (best && sh.h >= best.h)) continue;
+      let ok = true; for (const r of sh.recs || []) if (r === keep || !r.card || frame - r.card.seen <= 30) { ok = false; break; }
+      if (ok) best = sh;
+    }
+    if (best) { for (const r of [...(best.recs || [])]) { release(r); setShown(r, false); stats.evicted++; } const s = alloc(w, h); if (s) return s; }
     const cand = [];
     for (const r of active) if (r.card && r !== keep && frame - r.card.seen > 30) cand.push(r);
     cand.sort((a, b) => a.card.seen - b.card.seen);
     for (const r of cand) { release(r); setShown(r, false); stats.evicted++; const s = alloc(w, h); if (s) return s; }
+    // then cards in view farther than this one (by a fifth, so two at about the same distance do not trade places),
+    // farthest first: those objects go back to their far version. Nearer cards always win.
+    const far = []; for (const r of active) if (r.card && r !== keep && r.card.D > dReq * 1.2) far.push(r);
+    far.sort((a, b) => b.card.D - a.card.D);
+    for (const r of far) { release(r); setShown(r, false); stats.evicted++; stats.pushedOut = (stats.pushedOut || 0) + 1; const s = alloc(w, h); if (s) return s; }
     return null;
   }
 
@@ -237,7 +267,7 @@ export function createCards(THREE, renderer, env) {
     if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
     if (!slot) {
       if (old) release(rec);
-      for (let tries = 0; tries < 3 && !slot; tries++) { slot = alloc(w, h) || (vis ? evictFor(w, h, rec) : null); if (!slot) { w = Math.max(4, w >> 1); h = Math.max(4, h >> 1); stats.halved = (stats.halved || 0) + 1; } }
+      slot = alloc(w, h) || (vis ? evictFor(w, h, rec, Dc) : null); // (never smaller: no room means the far version stays)
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
     // render the object alone into the scratch target, then copy it into its slot
@@ -271,8 +301,8 @@ export function createCards(THREE, renderer, env) {
     for (const a of Object.values(A)) a.needsUpdate = true;
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
-    pg.recs[inst] = rec;
-    rec.card = { slot, inst, band, e0: eye.clone(), Lb: Math.max(w, h), pxb: Math.max(r - l, t - b) * f, Db: Dc, area: (r - l) * (t - b) * Dc * Dc, seen: frame, frame };
+    pg.recs[inst] = rec; (slot.sh.recs ||= new Set()).add(rec);
+    rec.card = { slot, inst, band, D: Dc, e0: eye.clone(), Lb: Math.max(w, h), pxb: Math.max(r - l, t - b) * f, Db: Dc, area: (r - l) * (t - b) * Dc * Dc, seen: frame, frame };
     return true;
   }
 
@@ -285,13 +315,10 @@ export function createCards(THREE, renderer, env) {
   const FB_EVERY = 60, FB_SCALE = 4, FILL0 = 0.12;
   const fb = { every: FB_EVERY, rt: null, pbo: null, sync: null, buf: null, w: 0, h: 0, at: -1e9, eye: new THREE.Vector3(), f: 1, frame: 0, ms: 0, bins: new Float32Array(16), binN: new Float32Array(16), n: 0 };
   function priorPhi(d) { const i = Math.min(15, Math.floor(d / 10)); return fb.binN[i] > 3 ? fb.bins[i] / fb.binN[i] : 0.25; } // (before any measurement: a quarter)
-  const bandOf = (d) => Math.max(0, Math.floor(Math.log2(Math.max(1, d) / Math.max(5, env.ring.value.z || 25))));
-  const bandD = (b) => Math.max(5, env.ring.value.z || 25) * 2 ** b;
-  function qOf(rec, px, d) {
-    if (d < env.ring.value.z + 10) return Math.max(1, 1 / S.k); // near the mesh ring, where card and mesh swap: a texel per pixel, whatever the quality
-    if (px < 48) return 1; // small on screen: cheap at full resolution, and too few feedback pixels to judge
-    const phi = rec.phi ?? priorPhi(d); return Math.min(1, Math.max(0.25, Math.sqrt(phi))); // (k·q texels per pixel)
-  }
+  const bandOf = (d) => Math.max(0, Math.floor(2 * Math.log2(Math.max(1, d) / Math.max(5, env.ring.value.z || 25)))); // bands a factor √2 deep: 25–35, 35–50, 50–71, 71–100, 100–141 m
+  const bandD = (b) => Math.max(5, env.ring.value.z || 25) * Math.SQRT2 ** b;
+  function qOf() { return 1; } // (every card: k texels per pixel at its band's near edge, whether or not it is partly hidden)
+
   const FB_LAYER = 1, fbCam = new THREE.PerspectiveCamera(); // the feedback render draws only what is on this layer: the ground, the grown plants and the cards (the main occluders), not every batch
   const idMats = new Map();
   function idMat(pg) {
@@ -353,12 +380,12 @@ export function createCards(THREE, renderer, env) {
   // Each frame a sixth of the records in reach are looked at again (their error, whether in view, which version shows);
   // those that need a bake wait in `cand` with their priority. A change of the mesh ring updates every record's flag.
   const SLICES = 6, cand = new Map(), ringAt = new THREE.Vector3(NaN, NaN, NaN);
-  let cursor = 0, acc = { stale: 0, inView: 0, maxErr: 0 };
+  let cursor = 0, acc = { stale: 0, inView: 0, maxErr: 0, reach: 0, missing: 0 };
   function look(r, eye, ring, f, R0) {
     if (r.dyn && r.dyn()) { if (r.card) release(r); setShown(r, false); cand.delete(r); return; }
     const dx = r.c.x - eye.x, dy = r.c.y - eye.y, dz = r.c.z - eye.z, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
     if (d > R0) { if (r.card && d > R0 + 6) release(r); setShown(r, false); cand.delete(r); return; }
-    _sph.center.copy(r.c); _sph.radius = r.R; const vis = frustum.intersectsSphere(_sph); r.vis = vis;
+    _sph.center.copy(r.c); _sph.radius = r.R; const vis = frustum.intersectsSphere(_sph); r.vis = vis; if (r.card) r.card.D = d;
     if (vis) acc.inView++;
     if (r.card && vis) r.card.seen = frame;
     const inRing = (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z;
@@ -367,6 +394,7 @@ export function createCards(THREE, renderer, env) {
       if (Math.hypot(r.at[0] - eye.x, r.at[1] - eye.z) < ring.z - 3) { cand.delete(r); return; }
     }
     let pr = 0;
+    if (!r.card && vis && !inRing) acc.missing++;
     if (!r.card) pr = vis ? (inRing ? 2e6 : 1e6) - d : usage() < 0.5 ? 1e3 - d : 0; // none yet: nearest first; out of view only while the pool is half empty
     else {
       if (!inRing) setShown(r, true);
@@ -378,7 +406,7 @@ export function createCards(THREE, renderer, env) {
       // farther band (10% past its edge, so a card on the edge does not flip): baked again smaller, when nothing is stale
       const band = bandOf(d), cb = r.card.band, pxB = r.card.pxb * r.card.Db / bandD(cb), want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, pxB, d) * pxB)), ratio = r.card.Lb / want;
       let e = ep / S.eps; if (band < cb || ratio < 0.7) e = Math.max(e, 1.5);
-      if (vis && !inRing) { if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } else if (vis && e > 1) pr = e; // (out of view: left as it is until seen)
+      if (vis && !inRing) { acc.reach = Math.max(acc.reach, d); if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } else if (vis && e > 1) pr = e; // (out of view: left as it is until seen)
       if (!pr && vis && band > cb && d > bandD(cb + 1) * 1.1) pr = 0.5;
     }
     if (pr > 0) cand.set(r, pr); else cand.delete(r);
@@ -401,7 +429,7 @@ export function createCards(THREE, renderer, env) {
     if (!ringAt.equals(ring)) { ringAt.copy(ring); for (const r of active) { if (r.card && (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 >= ring.z * ring.z) setShown(r, true); else setShown(r, false); } } // (the ring moved: every flag at once, so nothing shows twice or not at all)
     const per = Math.ceil(active.length / SLICES);
     for (let k = 0; k < per && active.length; k++) {
-      if (cursor >= active.length) { cursor = 0; Object.assign(stats, { stale: acc.stale, inView: acc.inView, maxErr: +acc.maxErr.toFixed(2) }); acc = { stale: 0, inView: 0, maxErr: 0 }; }
+      if (cursor >= active.length) { cursor = 0; Object.assign(stats, { stale: acc.stale, inView: acc.inView, maxErr: +acc.maxErr.toFixed(2), reach: Math.round(acc.reach), missing: acc.missing }); acc = { stale: 0, inView: 0, maxErr: 0, reach: 0, missing: 0 }; }
       look(active[cursor++], eye, ring, f, R0);
     }
     // the worst few
@@ -421,7 +449,6 @@ export function createCards(THREE, renderer, env) {
     }
     flushDirty();
     const ms = performance.now() - t0;
-    feedback(camera, f);
     Object.assign(stats, { frameBakes: n, queued: cand.size, active: active.length });
     stats.bakes += n; stats.bakeMs = 0.9 * stats.bakeMs + 0.1 * ms; stats.updMs = 0.9 * (stats.updMs || 0) + 0.1 * (performance.now() - tu); secBakes += n;
     const now = performance.now(); if (now - secT > 1000) { stats.bakesPerSec = Math.round(secBakes * 1000 / Math.max(1, now - secT)); secBakes = 0; secT = now; }

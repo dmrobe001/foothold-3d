@@ -6012,7 +6012,7 @@ let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false
 // predecessors are wanted before it (src/worldgen.js: a patch is made from them). A worker makes one patch at a time; a
 // made patch is installed a few milliseconds per frame (more when you are close to its edge).
 const gen = { worker: null, ready: false, busy: null, queue: [], id: 0, t: 0, made: 0, ms: 0 }, installQueue = [];
-const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 330, UNINSTALL_R = 430, GEN_R = 450, REDUCE_R = 500; // and made (in the worker) within GEN_R, so it is ready in time; reduced to its 2 m fields past REDUCE_R // a patch is installed when its nearest edge is this close (the fog hides all past about 290 m), and goes out again past the second
+const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 180, UNINSTALL_R = 260, GEN_R = 260, REDUCE_R = 320; // a patch is installed when its nearest edge is this close (the fog hides 97% at 180 m: past it the low-resolution skirt is enough), and goes out again past the second; made (in the worker) within GEN_R, so it is ready in time; reduced to its 2 m fields past REDUCE_R
 let installPhase = '';
 function genReset() { gen.queue.length = 0; gen.busy = null; gen.id++; } // a reply for an older world is dropped by its id
 function genWorker() {
@@ -6165,10 +6165,10 @@ const f1 = (v) => (Number.isNaN(v) ? '—' : v.toFixed(1));
 function cardsReport() { // the card cache (src/cards.js): what it holds and what keeping it up to date costs
   const st = cards.stats, S = cards.S, v = st.vis || [];
   if (!S.on) return 'object cards: off (old far versions)';
-  const seen = [[2, '20–30'], [3, '30–40'], [5, '50–60'], [8, '80–90'], [11, '110–120']].filter(([i]) => v[i] != null).map(([i, l]) => `${l} m ${Math.round(v[i] * 100)}%`).join(' · ');
-  return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · k ${S.k} · out to ${S.cardR} m
+  return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · out to ${S.cardR} m
   bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
-  seen share of each object (feedback, every ${cards.fb.every} frames, ${cards.fb.ms.toFixed(1)} ms): ${seen || 'not measured yet'}`;
+  every card one texel per pixel at the near edge of its distance band (25–35, 35–50, 50–71, 71–100, 100–120 m); nearer cards push farther ones out when the pool is full
+  cards in view reach ${st.reach ?? '—'} m · objects in the card band in view without a card (far version shown) ${st.missing ?? '—'} · pushed out ${st.pushedOut || 0}`;
 }
 function perfSummary(frames) {
   const s = perfStats(frames);
@@ -6181,14 +6181,14 @@ plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
-  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.quality(settings.quality); if ($('qK').value !== 'auto') cards.S.k = +$('qK').value; cards.S.cardR = +$('qCardR').value;
+  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value;
   sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qK', 'qCardR']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -6303,7 +6303,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qK', 'qCardR'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
