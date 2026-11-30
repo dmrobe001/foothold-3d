@@ -169,7 +169,7 @@
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
     <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Cards baked from where you stand</option><option value="0">Old far versions (library cards, reduced meshes)</option></select></label>
     <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
-    <label for="qPool">Card memory<select id="qPool"><option value="5" selected>80 MB</option><option value="10">160 MB</option><option value="15">240 MB</option><option value="20">320 MB</option></select></label>
+    <label for="qPool">Card memory<select id="qPool"><option value="10">160 MB</option><option value="20">320 MB</option><option value="40" selected>640 MB</option><option value="80">1280 MB</option></select></label>
     <label for="qCardR">Cards out to<select id="qCardR"><option value="50">50 m</option><option value="71">71 m</option><option value="100">100 m</option><option value="120" selected>120 m</option></select></label>
     <label for="qFoliage">Foliage<select id="qFoliage"><option value="1">Shown</option><option value="0">Hidden (wood, rock and ground only)</option></select></label>
     <label for="qBodyCol">Body collisions<select id="qBodyCol"><option value="1">On</option><option value="0">Off (walk on the ground through everything)</option></select></label>
@@ -3853,7 +3853,7 @@ function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
   const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
-    Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 5 }); // one texel per screen pixel at every quality (80 MB of cards)
+    Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 40 }); // one texel per screen pixel at every quality; up to 640 MB of cards, in 16 MB pages made as needed (a phone, Mali-G715, ran out near 2.5–3 GB in all)
   }
   quality(env.quality);
   const PAGE = 2048, CAP = 2048; // page side; card instances per page
@@ -10489,7 +10489,7 @@ function cardsReport() { // the card cache (src/cards.js): what it holds and wha
   const st = cards.stats, S = cards.S, v = st.vis || [];
   if (!S.on) return 'object cards: off (old far versions)';
   return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · out to ${S.cardR} m
-  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
+  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB (${cards.pages.length * 16} MB made) · evicted ${st.evicted} · no room ${st.failed}
   every card one texel per pixel at the near edge of its distance band (25–35, 35–50, 50–71, 71–100, 100–120 m); nearer cards push farther ones out when the pool is full
   cards in view reach ${st.reach ?? '—'} m · objects in the card band in view without a card (far version shown) ${st.missing ?? '—'} · pushed out ${st.pushedOut || 0}`;
 }

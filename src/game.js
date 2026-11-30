@@ -6166,7 +6166,7 @@ function cardsReport() { // the card cache (src/cards.js): what it holds and wha
   const st = cards.stats, S = cards.S, v = st.vis || [];
   if (!S.on) return 'object cards: off (old far versions)';
   return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · out to ${S.cardR} m
-  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
+  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB (${cards.pages.length * 16} MB made) · evicted ${st.evicted} · no room ${st.failed}
   every card one texel per pixel at the near edge of its distance band (25–35, 35–50, 50–71, 71–100, 100–120 m); nearer cards push farther ones out when the pool is full
   cards in view reach ${st.reach ?? '—'} m · objects in the card band in view without a card (far version shown) ${st.missing ?? '—'} · pushed out ${st.pushedOut || 0}`;
 }

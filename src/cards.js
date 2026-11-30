@@ -12,7 +12,7 @@ export function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
   const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
-    Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 5 }); // one texel per screen pixel at every quality (80 MB of cards)
+    Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 40 }); // one texel per screen pixel at every quality; up to 640 MB of cards, in 16 MB pages made as needed (a phone, Mali-G715, ran out near 2.5–3 GB in all)
   }
   quality(env.quality);
   const PAGE = 2048, CAP = 2048; // page side; card instances per page
