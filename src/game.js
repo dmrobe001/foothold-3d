@@ -9,6 +9,7 @@ import * as PH from './physics.js';
 import * as FR from './frame.js';
 import * as PF from './plant-frame.js';
 import * as ST from './structures.js';
+import { createCards } from './cards.js';
 
 const $ = (id) => document.getElementById(id);
 const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -483,7 +484,8 @@ function nearPatchGeo(half = 48, step = 0.5) {
   return g;
 }
 
-mats.bark.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); };
+mats.bark.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); repPatch(sh); };
+mats.soil.onBeforeCompile = (sh) => repPatch(sh); mats.soil.customProgramCacheKey = () => 'soilRep';
 mats.wood.onBeforeCompile = (sh) => pushPatch(sh, 0); // tall-shrub stems bend with their foliage
 mats.litter.map = tex.litter;
 
@@ -882,6 +884,7 @@ function creased(g, cosLimit) {
 const rockU = { uBedding: { value: 0 }, uPits: { value: 0 }, uLichen: { value: new THREE.Color(0.62, 0.64, 0.52) } };
 const rockMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
 rockMat.onBeforeCompile = (sh) => {
+  repPatch(sh);
   Object.assign(sh.uniforms, rockU, { uEcoA: terrainU.uEcoA });
   sh.vertexShader = 'varying vec3 vRW; varying vec3 vRN; varying float vRBase;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
     #ifdef USE_INSTANCING
@@ -993,6 +996,14 @@ class Batch {
     return mesh;
   }
 }
+// Each object a batch drew becomes a card record (src/cards.js): its parts (by default the batch's own geometry, material
+// and the item's instance data; an item's ref may name others, as a tree's names its grown plant) and its far instance.
+function cardRecs(batch, geo, mat, live) {
+  for (const it of batch.items) {
+    const ref = it[7]; if (!ref || !ref._inst) continue;
+    live.cards.push(cards.add({ parts: ref.parts || [{ geo, mat, m: it[0], col: [it[1], it[2], it[3]], bend: it[5], wob: it[6] }], far: [ref._inst], at: ref.at, dyn: () => !!ref._alive }));
+  }
+}
 function lodTwin(hi, loGeo, cast) { // reduced-geometry mesh sharing the instance buffers of `hi`
   const g = hi.userData.form ? shareGeo(loGeo) : loGeo;
   if (hi.userData.form) { g.setAttribute('aBend', hi.userData.form[0]); g.setAttribute('aWob', hi.userData.form[1]); }
@@ -1025,9 +1036,20 @@ class NearBatch { // fixed-capacity instanced mesh refilled as the player moves
 // Live trees and saplings within PLANT_R of the player are drawn from a library of grown plants (src/plants.js): per
 // species, size class and crown shape, two seeded skeletons (plus a forked one), normalised to unit height and instanced.
 // Beyond the ring, the tiles' card crowns draw them, and those hide the trees inside it (uNear), so each tree is drawn once.
-let PLANT_R = 32; const PCLASS = [1.5, 4, 10, 20, 35, 60], PSHAPE = ['shaded', 'open', 'forked', 'one-sided'];
+let PLANT_R = 25; const _dbs = new THREE.Vector2(); const PCLASS = [1.5, 4, 10, 20, 35, 60], PSHAPE = ['shaded', 'open', 'forked', 'one-sided'];
 const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+// Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
+// (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
+const cards = createCards(THREE, renderer, { lights: [sun, hemi], ring: uNear, scene, quality: settings.quality, onPage: (m) => scene.add(m) });
 let shadowDirty = true, shadowCount = 0; // what casts shadows changed (a swap, a refresh, a hidden piece): redraw the shadow map this frame, whatever the shadow interval, or for a frame or three the new things wear the old things' shadows
+// A far instance whose object is drawn as its card (src/cards.js) is hidden by a negative instance colour: its colour
+// pass collapses it, while its shadow pass (which reads no colour) still draws it, so the object keeps its shadow.
+function repPatch(sh) {
+  sh.vertexShader = sh.vertexShader.replace('#include <fog_vertex>', `#include <fog_vertex>
+    #ifdef USE_INSTANCING_COLOR
+    if (instanceColor.r < -0.5) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+    #endif`); // (at the end of main: other patches rewrite the projection)
+}
 function hidePatch(sh, origin, declare = false) {
   sh.uniforms.uNear = uNear;
   sh.vertexShader = `uniform vec3 uNear;\n${declare ? 'attribute vec4 aBend;\n' : ''}` + sh.vertexShader.replace('#include <clipping_planes_vertex>', `#include <clipping_planes_vertex>
@@ -1035,26 +1057,9 @@ function hidePatch(sh, origin, declare = false) {
     if (distance(${origin}, uNear.xy) < uNear.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     #endif`);
 }
-// The grown plant and its card dissolve into each other over a band of distance from you (not one frame's swap): within
-// the band both draw, through complementary screen-space dither masks, the card's share rising with distance. The band
-// ends 5 m inside the grown ring, so every tree in it has its grown plant (the ring is refilled when you have moved 5 m).
-const FADE_W = 6, uFade = { value: new THREE.Vector4(0, 0, -1, -1) }; // you (x, z), band start, band end
-function fadePatch(sh, origin, card) {
-  sh.uniforms.uFade = uFade;
-  sh.vertexShader = 'uniform vec4 uFade; varying float vFade;\n' + sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
-    #ifdef USE_INSTANCING
-    vFade = clamp((distance(${origin}, uFade.xy) - uFade.z) / max(uFade.w - uFade.z, 1e-3), 0.0, 1.0);
-    ${card ? 'if (vFade <= 0.0) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);' : ''}
-    #else
-    vFade = ${card ? '1.0' : '0.0'};
-    #endif`);
-  sh.fragmentShader = 'varying float vFade;\n' + sh.fragmentShader.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
-    { float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); // interleaved-gradient noise: an even dither
-      if (${card ? 'ign >= vFade' : 'ign < vFade'}) discard; }`);
-}
 function treeFoliage(map, alphaTest, near) {
   const m = foliageMaterial(map, { alphaTest, footR: near ? 0 : null }), base = m.onBeforeCompile;
-  m.onBeforeCompile = (sh) => { base(sh); if (near) { bendPatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', false); } else hidePatch(sh, 'aBend.xy', true); };
+  m.onBeforeCompile = (sh) => { base(sh); if (near) bendPatch(sh); else hidePatch(sh, 'aBend.xy', true); };
   m.customProgramCacheKey = () => (near ? 'treeNearFol' : 'treeFarFol');
   return m;
 }
@@ -1065,8 +1070,8 @@ function treeDepth(bend, hide) {
   return m;
 }
 const treeMats = {
-  bark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); barkStylePatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', false); }; m.customProgramCacheKey = () => 'treeNearBark'; return m; })(),
-  farBark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', true); }; m.customProgramCacheKey = () => 'treeFarBark'; return m; })(),
+  bark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); barkStylePatch(sh); }; m.customProgramCacheKey = () => 'treeNearBark'; return m; })(),
+  farBark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; m.customProgramCacheKey = () => 'treeFarBark'; return m; })(),
   leaf: treeFoliage(tex.leaf, 0.42, true), needle: treeFoliage(tex.needle, 0.38, true),
   farLeaf: treeFoliage(tex.leaf, 0.42, false), farNeedle: treeFoliage(tex.needle, 0.38, false),
   nearFolDepth: treeDepth(true, null), farBarkDepth: treeDepth(true, 'instanceMatrix[3].xz'), farFolDepth: treeDepth(false, 'aBend.xy'),
@@ -1128,7 +1133,7 @@ function impPatch(sh) { // aImp = (the key's first cell: column, row, in cells; 
 let impMats = null, impAtlas = null;
 function impostorMaterials(tex) {
   const m = foliageMaterial(tex, { alphaTest: 0.5, wind: 0.004 }), base = m.onBeforeCompile;
-  m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', true); }; m.customProgramCacheKey = () => 'treeImp';
+  m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); repPatch(sh); }; m.customProgramCacheKey = () => 'treeImp';
   const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex, alphaTest: 0.5 });
   d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; d.customProgramCacheKey = () => 'treeImpDepth';
   return { leaf: m, depth: d };
@@ -3062,6 +3067,7 @@ let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes =
 function buildWorld() {
   if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
+  cards.clear(); cards.quality(settings.quality);
   tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; fimpAtlas?.dispose(); fimpAtlas = null; fimpCells = new Map(); fimpVars = new Map(); fimpRows = 0; skirtMesh = null; solidTiles.clear(); skirtH.clear(); buildSkirt.pos = null;
   patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; revealQueue.length = 0; genReset();
   Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
@@ -3109,7 +3115,7 @@ function buildWorld() {
 function* installPatch(P, staged = true) { // staged: its tiles are shown a few a frame afterwards (not at load)
   const tStart = performance.now(), group = new THREE.Group(), rocks = worldRocks, lith = LITH[W.opt.geology] || LITH.granite, ox = P.ox, oz = P.oz;
   if (!P.trees && P.treePack) { const T = [], n = P.treePack.length / TREE_STRIDE; for (let i = 0; i < n; i += 2000) { unpackTrees(P.treePack, i, Math.min(n, i + 2000), T); yield; } P.trees = T; P.treePack = null; } // (the worker's reply, unpacked a slice at a time)
-  const live = { P, group, tiles: [], ms: 0, cells: [], solids: [], pieces: [], logs: [] }; // (what it put where: uninstallPatch takes it out again)
+  const live = { P, group, tiles: [], ms: 0, cells: [], solids: [], pieces: [], logs: [], cards: [] }; // (what it put where: uninstallPatch takes it out again)
   const addS = (o, r) => { addSolid(o, r); live.solids.push(o); }; installPhase = 'terrain';
   // far terrain (2 m), in 128 m pieces so each can be culled; normals from the heights across piece and patch edges
   {
@@ -3169,7 +3175,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       const tilt = Math.min(0.5, Math.hypot(hx, hz) / 2);
       const col = mix3(lith.col, [0.5, 0.5, 0.48], 0.15 * r()), v = 0.85 + 0.25 * r();
       const vi = Math.floor(r() * 4), yaw = r() * 6.283, sx = s * (0.9 + 0.5 * r()), sy = s * (0.75 + 0.5 * r()), sz = s * (0.8 + 0.5 * r()), sink = s * (0.08 + 0.15 * r());
-      B[tileOf(x, z)].rk[vi].add(trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), col[0] * v, col[1] * v, col[2] * v, s);
+      B[tileOf(x, z)].rk[vi].add(trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), col[0] * v, col[1] * v, col[2] * v, s, null, null, {});
       addS(Object.assign(meshSolid(rocks.big[vi], trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), x, z), { big: vi }), s * 1.6);
     }
   }
@@ -3228,11 +3234,11 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       if (t.d >= 3) pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z }, 16);
       if (t.sh < (t.h || treeHeight(t.sp, t.d)) * 0.7) { // a broken stem: a stump with a splintered top
         const low = t.sh < 2.5, m = trs(t.x, gy - 0.15, t.z, yaw, rad * 0.5, t.sh + 0.15, rad * 0.5);
-        (low ? b.stumpLo : b.stumpHi).add(m, grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
+        (low ? b.stumpLo : b.stumpHi).add(m, grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr, {});
         if (t.sh + 0.15 < SCRAMBLE + 0.2) addS(Object.assign(meshSolid(geos.stumpLo, m.clone(), t.x, t.z), { stump: true }), rad * 0.8); // low enough to step or climb onto
         else if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       } else {
-        b.trunk.add(trs(t.x, gy - 0.15, t.z, yaw, rad, t.sh, rad), grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
+        b.trunk.add(trs(t.x, gy - 0.15, t.z, yaw, rad, t.sh, rad), grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr, {});
         if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       }
     } else if (t.st === 2) {
@@ -3262,7 +3268,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
         // the plate is what the root graph had inside the plate radius (the same radius as the pit it left), turned up with
         // the stem: a soil clump round the collar with the roots that tore out with it, broken off at its rim
         const soilI = t.soil ?? 0.6, pr = plateRadius(t.d, soilI) * 1.1, pf = 1 - t.t / 70, cyP = ground(t.x, t.z) + pr * 0.55 * pf + 0.1, th = plateThickness(t.d, soilI) * (0.7 + 0.5 * pf);
-        b.plate.add(along(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, dirx, 0, dirz, pr * (0.55 + 0.25 * pf), th, pr * (0.4 + 0.4 * pf)), 0.62 * vari, 0.52 * vari, 0.42 * vari);
+        b.plate.add(along(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, dirx, 0, dirz, pr * (0.55 + 0.25 * pf), th, pr * (0.4 + 0.4 * pf)), 0.62 * vari, 0.52 * vari, 0.42 * vari, 1, null, null, {});
         wadRoots(b.wad, t, t.x - dirx * 0.1, cyP, t.z - dirz * 0.1, dirx, dirz, pr, pf);
         pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z, wad: { cx: t.x - dirx * 0.1, cy: cyP, cz: t.z - dirz * 0.1, dx: dirx, dz: dirz, pr, pf } }, 16); // near you, the same roots as a physical graph
         // the wad is a near-vertical soil wall: ellipsoid thin along the fall direction
@@ -3288,27 +3294,29 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
     }
     for (const it of impItems) {
       const c = impCells.get(it.fkey), [sp, ci, shape] = it.fkey.split(':').map(Number), v = plantVariant(sp, ci, shape, 0), sx = v.hRep * (it.cr / v.crRep);
-      it.b.imp.add(trs(it.t.x, it.gy - 0.15, it.t.z, it.yaw, sx, it.h * c[4], sx), it.cv, it.cv, it.cv, it.t.d, it.bendAttr, it.wobAttr, null, c);
+      const R = it.t._prec, ref = { at: [it.t.x, it.t.z], get _alive() { return !!R.custom; }, parts: [ // its card is a picture of its own grown plant
+        { geo: R.v.barkGeo, mat: treeMats.bark, m: R.m, col: R.bc, bend: R.bend, wob: R.wob }, { geo: R.v.leafGeo, mat: isConifer(R.v.sp) ? treeMats.needle : treeMats.leaf, m: R.m, col: R.lc, bend: R.bend, wob: R.wob }] };
+      it.b.imp.add(trs(it.t.x, it.gy - 0.15, it.t.z, it.yaw, sx, it.h * c[4], sx), it.cv, it.cv, it.cv, it.t.d, it.bendAttr, it.wobAttr, ref, c);
     }
   }
   installPhase = 'tiles';
   for (let ti = 0; ti < B.length; ti++) {
     if (ti) yield;
     const g = new THREE.Group(), b = B[ti];
-    { const m = b.plate.build(geos.plate, mats.soil); if (m) g.add(m); }
+    { const m = b.plate.build(geos.plate, mats.soil); if (m) { g.add(m); cardRecs(b.plate, geos.plate, mats.soil, live); } }
     g.userData.hi = []; g.userData.lo = [];
     if (b.wad.idx.length) { const gw = arraysGeo(b.wad); gw.setAttribute('aBase', new THREE.Float32BufferAttribute(b.wad.base, 2)); const m = new THREE.Mesh(gw, wadFarMat); m.castShadow = true; m.receiveShadow = true; g.add(m); g.userData.hi.push(m); }
-    for (const [batch, geo] of [[b.stumpLo, geos.stumpLo], [b.stumpHi, geos.stumpHi]]) { const m = batch.build(geo, mats.bark, { farMin: 12, form: true }); if (m) { g.add(m); g.userData.hi.push(m); } }
-    b.rk.forEach((rb, i) => { const hi = rb.build(rocks.big[i], rockMat); if (!hi) return; const lo = lodTwin(hi, rocks.bigLo[i], true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); });
+    for (const [batch, geo] of [[b.stumpLo, geos.stumpLo], [b.stumpHi, geos.stumpHi]]) { const m = batch.build(geo, mats.bark, { farMin: 12, form: true }); if (m) { g.add(m); g.userData.hi.push(m); cardRecs(batch, geo, mats.bark, live); } }
+    b.rk.forEach((rb, i) => { const hi = rb.build(rocks.big[i], rockMat); if (!hi) return; const lo = lodTwin(hi, rocks.bigLo[i], true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); cardRecs(rb, rocks.big[i], rockMat, live); });
     for (const [batch, hiG, loG] of [[b.trunk, geos.trunk, geos.trunkLo], [b.piece, geos.piece, geos.pieceLo], [b.butt, geos.butt, geos.buttLo]]) {
       if (batch.items.length > 200) yield; // (a tile thick with logs: one batch a slice)
       const hi = batch.build(hiG, mats.bark, { farMin: 9, form: true });
-      if (hi) { const lo = lodTwin(hi, loG, true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); }
+      if (hi) { const lo = lodTwin(hi, loG, true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); cardRecs(batch, hiG, mats.bark, live); }
     }
     { // distant live trees: impostor cards (one draw for the tile, at every distance)
       if (b.imp.items.length > 300) yield;
       const m = b.imp.build(geos.imp, impMats.leaf, { form: true, extra: ['aImp', (c) => [c[0], c[1], c[2], c[3]]] });
-      if (m) { m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; g.add(m); impMeshes.push(m); }
+      if (m) { m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; g.add(m); impMeshes.push(m); cardRecs(b.imp, null, null, live); }
       const f = b.fimp.build(geos.fimp, fimpMat, { cast: false, form: true, extra: ['aFimp', (c) => c] }); // (fresh fallen crowns, beyond their near meshes)
       if (f) { f.boundingSphere.radius += 15; fimpMat.visible = foliageOn; g.add(f); }
     }
@@ -3347,6 +3355,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
 function uninstallPatch(k) {
   const L = patchLive.get(k); if (!L) return;
   patchLive.delete(k); worldGroup.remove(L.group);
+  for (const r of L.cards) cards.remove(r);
   const meshes = new Set(), baseGeo = new Set([...Object.values(geos), ...Object.values(rockGeos).flatMap((r) => Object.values(r))]);
   L.group.traverse((o) => { if (!o.isMesh) return; meshes.add(o); if (o.isInstancedMesh) o.dispose(); if (o.geometry && !o.geometry.userData.shared && !baseGeo.has(o.geometry)) o.geometry.dispose(); });
   const gs = new Set(L.group.children); tiles = tiles.filter((t) => !gs.has(t)); for (let i = revealQueue.length - 1; i >= 0; i--) if (gs.has(revealQueue[i])) revealQueue.splice(i, 1); impMeshes = impMeshes.filter((m) => !meshes.has(m));
@@ -6062,7 +6071,6 @@ function loop(now) {
 }
 function frameBody(dt, now, interval) { // one frame of the game (the loop's body; tests drive it with a fixed step)
   uTime.value = now / 1000;
-  uFade.value.set(player.x, player.z, PLANT_R > 0 ? PLANT_R - 5 - FADE_W : -1, PLANT_R > 0 ? PLANT_R - 5 : -1);
   if (bench.walk) { input.f = 1; input.run = true; player.yaw += dt * 0.12; player.pitch = bench.pitch; } // the benchmark walks a wide arc
   const c0 = performance.now();
   movePlayer(dt);
@@ -6081,6 +6089,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   renderer.shadowMap.needsUpdate = shadowNow;
   updateTiles();
   terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8);
+  cards.update(camera, renderer.getDrawingBufferSize(_dbs).y);
   const c3 = performance.now();
   gpuBegin();
   renderer.render(scene, camera);
@@ -6322,6 +6331,7 @@ renderer.shadowMap.autoUpdate = false;
 // whose nearest edge is further are not drawn.
 const FOG_CULL = 290;
 const revealQueue = []; // a new patch's tiles and terrain pieces, shown a few a frame
+let tilesAllHi = false; // (tests: every tile's full meshes, for a reference image)
 function updateTiles() {
   for (let k = 0; k < 4 && revealQueue.length; k++) revealQueue.shift().userData.hold = false;
   for (const L of patchLive.values()) for (const m of L.tiles) { const h = m.userData.half, dx = Math.max(0, Math.abs(m.userData.cx - player.x) - h), dz = Math.max(0, Math.abs(m.userData.cz - player.z) - h); m.visible = Math.hypot(dx, dz) < FOG_CULL && !m.userData.hold; }
@@ -6329,7 +6339,7 @@ function updateTiles() {
     const dx = Math.max(0, Math.abs(t.userData.cx - player.x) - 32), dz = Math.max(0, Math.abs(t.userData.cz - player.z) - 32);
     const d = Math.hypot(dx, dz);
     t.visible = d < FOG_CULL && !t.userData.hold;
-    const nearTile = d < 30;
+    const nearTile = tilesAllHi || d < 30;
     if (t.userData.wasNear !== nearTile) { t.userData.wasNear = nearTile; shadowDirty = true; }
     for (const m of t.userData.hi) m.visible = nearTile;
     for (const m of t.userData.lo) m.visible = !nearTile;
@@ -6390,10 +6400,14 @@ window.foothold = {
   loco: { stemAt, stemUnder, assess, grade, holdsNear, placeContact, stability, quadAllows, limbAt, GAIT4, TRACTION, get need() { return body.need; }, get q() { return body.q; } }, col: { topOf, supportAt, ceilingAt, duckPosture, saplings: () => saplingCells, steerAround, stemPushOut, stemObstacles, footSupport, supportGrad, slopeAt, trunkHit, solids: () => solids }, rig,
   pause() { running = false; },
   gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }), bakeBenchmark: () => bakeBenchmark(() => {}),
+  truth(R) { // a reference: every grown tree and full mesh out to R (or back to normal with R = 0)
+    tilesAllHi = R > 0; PLANT_R = R > 0 ? R : +$('qRing').value; plantNear.cx = 1e9; refreshPlants(player.x, player.z, true); updateTiles(); },
+  frameAt(x, z, yaw, pitch) { player.x = x; player.z = z; player.yaw = yaw; player.pitch = pitch; player.eye = ground(x, z) + 1.65; if (body.eye) Object.assign(body.eye, { x, y: player.eye, z }); refreshNear(x, z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); },
+  cards, cardsStep() { cards.update(camera, renderer.getDrawingBufferSize(_dbs).y); }, uNear, player: () => player, camera: () => camera, renderer: () => renderer,
   fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },
   view(x, y, z, tx, ty, tz) { // free camera for inspection: player stands at the target so near detail loads there
     player.x = tx; player.z = tz; this.renderOnce(); camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; renderer.render(scene, camera);
   },
-  renderOnce() { uFade.value.set(player.x, player.z, PLANT_R > 0 ? PLANT_R - 5 - FADE_W : -1, PLANT_R > 0 ? PLANT_R - 5 : -1); refreshNear(player.x, player.z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8); renderer.render(scene, camera); },
+  renderOnce() { refreshNear(player.x, player.z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8); renderer.render(scene, camera); },
 };
