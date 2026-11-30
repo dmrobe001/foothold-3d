@@ -3996,7 +3996,7 @@ function createCards(THREE, renderer, env) {
         }`,
     });
     m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; // (set after the merge: merging clones textures, and a clone is not the target's)
-    const mesh = new THREE.Mesh(g, m); mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.renderOrder = 0; mesh.userData.cards = true;
+    const mesh = new THREE.Mesh(g, m); mesh.layers.enable(1); mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.renderOrder = 0; mesh.userData.cards = true;
     return mesh;
   }
 
@@ -4051,7 +4051,7 @@ function createCards(THREE, renderer, env) {
   function lightsOut() { if (!lightsHome) return; env.lights.forEach((l, i) => lightsHome[i]?.add(l)); lightsHome = null; }
   const _fw = new THREE.Vector3(), _rt = new THREE.Vector3(), _up = new THREE.Vector3();
   let scratch = null;
-  function bake(rec, eye, f) {
+  function bake(rec, eye, f, vis = true) { // vis: in view (only those may evict other cards)
     // the camera: at the eye, aimed at the object's centre, its frustum fitted to the object's box
     const c = rec.c; _fw.subVectors(c, eye); const Dc = _fw.length(); if (Dc < rec.R * 1.05) return false; _fw.divideScalar(Dc);
     _rt.crossVectors(_fw, Math.abs(_fw.y) > 0.99 ? _v.set(1, 0, 0) : _v.set(0, 1, 0)).normalize(); _up.crossVectors(_rt, _fw);
@@ -4066,7 +4066,7 @@ function createCards(THREE, renderer, env) {
     if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
     if (!slot) {
       if (old) release(rec);
-      for (let tries = 0; tries < 3 && !slot; tries++) { slot = alloc(w, h) || evictFor(w, h, rec); if (!slot) { w = Math.max(4, w >> 1); h = Math.max(4, h >> 1); } }
+      for (let tries = 0; tries < 3 && !slot; tries++) { slot = alloc(w, h) || (vis ? evictFor(w, h, rec) : null); if (!slot) { w = Math.max(4, w >> 1); h = Math.max(4, h >> 1); } }
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
     // render the object alone into the scratch target, then copy it into its slot
@@ -4111,14 +4111,15 @@ function createCards(THREE, renderer, env) {
   // About once a second a small render of the scene with each card writing its own id says how many pixels of each card
   // are actually seen (the feedback pass of virtual texturing). A card gets k·√φ texels per pixel, φ the seen share of
   // what it covers, at least k/4; a card never measured takes the mean φ measured at its distance.
-  const FB_EVERY = 30, FB_SCALE = 4, FILL0 = 0.12;
+  const FB_EVERY = 60, FB_SCALE = 4, FILL0 = 0.12;
   const fb = { every: FB_EVERY, rt: null, pbo: null, sync: null, buf: null, w: 0, h: 0, at: -1e9, eye: new THREE.Vector3(), f: 1, frame: 0, ms: 0, bins: new Float32Array(16), binN: new Float32Array(16), n: 0 };
   function priorPhi(d) { const i = Math.min(15, Math.floor(d / 10)); return fb.binN[i] > 3 ? fb.bins[i] / fb.binN[i] : 0.25; } // (before any measurement: a quarter)
   function qOf(rec, px, d) {
     if (px < 48) return 1; // small on screen: cheap at full resolution, and too few feedback pixels to judge
-    if (d < env.ring.value.z + 10) return 1; // near the mesh ring, where card and mesh swap: full resolution
-    const phi = rec.phi ?? priorPhi(d); return Math.min(1, Math.max(0.25, Math.sqrt(phi)));
+    if (d < env.ring.value.z + 10) return Math.max(1, 1 / S.k); // near the mesh ring, where card and mesh swap: a texel per pixel, whatever the quality
+    const phi = rec.phi ?? priorPhi(d); return Math.min(1, Math.max(0.25, Math.sqrt(phi))); // (k·q texels per pixel)
   }
+  const FB_LAYER = 1, fbCam = new THREE.PerspectiveCamera(); // the feedback render draws only what is on this layer: the ground, the grown plants and the cards (the main occluders), not every batch
   const idMats = new Map();
   function idMat(pg) {
     let m = idMats.get(pg); if (m) return m;
@@ -4143,7 +4144,7 @@ function createCards(THREE, renderer, env) {
     if (!fb.rt || fb.w !== w || fb.h !== h) { fb.rt?.dispose(); fb.rt = new THREE.WebGLRenderTarget(w, h, { generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }); fb.w = w; fb.h = h; fb.buf = new Uint8Array(w * h * 4); if (fb.pbo) gl.deleteBuffer(fb.pbo); fb.pbo = gl.createBuffer(); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, fb.pbo); gl.bufferData(gl.PIXEL_PACK_BUFFER, w * h * 4, gl.STREAM_READ); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null); }
     const pRT = renderer.getRenderTarget(), pCol = renderer.getClearColor(new THREE.Color()), pA = renderer.getClearAlpha(), pSh = renderer.shadowMap.needsUpdate, pAuto = renderer.autoClear;
     for (const pg of pages) { pg.mat0 = pg.mesh.material; pg.mesh.material = idMat(pg); }
-    renderer.shadowMap.needsUpdate = false; renderer.setClearColor(0x000000, 0); renderer.autoClear = true; renderer.setRenderTarget(fb.rt); renderer.render(env.scene, camera);
+    renderer.shadowMap.needsUpdate = false; renderer.setClearColor(0x000000, 0); renderer.autoClear = true; renderer.setRenderTarget(fb.rt); fbCam.copy(camera); fbCam.layers.set(FB_LAYER); renderer.render(env.scene, fbCam);
     for (const pg of pages) pg.mesh.material = pg.mat0;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, fb.pbo); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, 0); gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     fb.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); gl.flush();
@@ -4176,63 +4177,75 @@ function createCards(THREE, renderer, env) {
   const activeAt = { x: Infinity, z: Infinity }; let active = [];
   const frustum = new THREE.Frustum(), _pm = new THREE.Matrix4(), _sph = new THREE.Sphere();
   const queue = [];
+  // Each frame a sixth of the records in reach are looked at again (their error, whether in view, which version shows);
+  // those that need a bake wait in `cand` with their priority. A change of the mesh ring updates every record's flag.
+  const SLICES = 6, cand = new Map(), ringAt = new THREE.Vector3(NaN, NaN, NaN);
+  let cursor = 0, acc = { stale: 0, inView: 0, maxErr: 0 };
+  function look(r, eye, ring, f, R0) {
+    if (r.dyn && r.dyn()) { if (r.card) release(r); setShown(r, false); cand.delete(r); return; }
+    const dx = r.c.x - eye.x, dy = r.c.y - eye.y, dz = r.c.z - eye.z, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    if (d > R0) { if (r.card && d > R0 + 6) release(r); setShown(r, false); cand.delete(r); return; }
+    _sph.center.copy(r.c); _sph.radius = r.R; const vis = frustum.intersectsSphere(_sph); r.vis = vis;
+    if (vis) acc.inView++;
+    if (r.card && vis) r.card.seen = frame;
+    if ((r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z) { setShown(r, false); cand.delete(r); return; } // a mesh (its card kept for when it leaves the ring)
+    let pr = 0;
+    if (!r.card) pr = vis ? 1e6 - d : usage() < 0.5 ? 1e3 - d : 0; // none yet: nearest first; out of view only while the pool is half empty
+    else {
+      setShown(r, true);
+      const s = 2 * r.R * f / Math.max(d, 1e-3), e0 = r.card.e0, ax = r.c.x - e0.x, ay = r.c.y - e0.y, az = r.c.z - e0.z, la = Math.sqrt(ax * ax + ay * ay + az * az);
+      const cx = ay * dz - az * dy, cy = az * dx - ax * dz, cz = ax * dy - ay * dx, sinT = Math.sqrt(cx * cx + cy * cy + cz * cz) / (la * d), dot = (ax * dx + ay * dy + az * dz) / (la * d);
+      const ep = s / 2 * Math.atan2(sinT, dot);
+      // resolution: the texels its long side should have now (k per seen screen pixel, the cap) against what it has
+      const px = r.card.pxb * r.card.Db / d, want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, px, d) * px)), ratio = r.card.Lb / want;
+      let e = ep / S.eps; if (ratio < 0.67) e = Math.max(e, 1 + Math.log(1 / ratio));
+      if (vis) { if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } // (out of view: left as it is until seen)
+      else pr = 0;
+      if (!pr && ratio > 2.5 && want > 16 && frame - fullAt < 60) pr = 0.5; // a waste of texels while the pool is full: shrunk
+    }
+    if (pr > 0) cand.set(r, pr); else cand.delete(r);
+  }
   function update(camera, viewH) {
     frame++;
+    const tu = performance.now();
     for (const C of dirty) C.needsUpdate = true; dirty.clear();
-    if (!S.on) { for (const pg of pages) pg.mesh.visible = false; for (const r of active) setShown(r, false); for (const C of dirty) C.needsUpdate = true; dirty.clear(); return; }
+    if (!S.on) { for (const pg of pages) pg.mesh.visible = false; for (const r of active) setShown(r, false); cand.clear(); for (const C of dirty) C.needsUpdate = true; dirty.clear(); return; }
     for (const pg of pages) pg.mesh.visible = true;
     const eye = camera.getWorldPosition(_eye), ring = env.ring.value, R0 = S.cardR;
     if (Math.hypot(eye.x - activeAt.x, eye.z - activeAt.z) > 4) { // the records within reach
       activeAt.x = eye.x; activeAt.z = eye.z; const R1 = R0 + 8, prev = active; active = [];
       for (let i = Math.floor((eye.x - R1) / CELL); i <= Math.floor((eye.x + R1) / CELL); i++) for (let j = Math.floor((eye.z - R1) / CELL); j <= Math.floor((eye.z + R1) / CELL); j++) for (const r of cells.get(i * 65536 + j) || []) active.push(r);
-      const now = new Set(active); for (const r of prev) if (!now.has(r) && !r.gone) { release(r); setShown(r, false); }
+      const now = new Set(active); for (const r of prev) if (!now.has(r) && !r.gone) { release(r); setShown(r, false); cand.delete(r); }
+      cursor = 0;
     }
     _pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse); frustum.setFromProjectionMatrix(_pm);
-    const f = viewH / (camera.fov * Math.PI / 180), eps = S.eps;
-    queue.length = 0; let stale = 0, inView = 0, maxErr = 0;
-    for (const r of active) {
-      if (r.dyn && r.dyn()) { if (r.card) release(r); setShown(r, false); continue; }
-      const dx = r.c.x - eye.x, dy = r.c.y - eye.y, dz = r.c.z - eye.z, d = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      const inRing = (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z;
-      if (d > R0) { if (r.card && d > R0 + 6) release(r); setShown(r, false); continue; }
-      _sph.center.copy(r.c); _sph.radius = r.R; const vis = frustum.intersectsSphere(_sph);
-      if (vis) inView++;
-      if (r.card && vis) r.card.seen = frame;
-      if (inRing) { setShown(r, false); continue; } // a mesh (its card, if any, kept for when it leaves the ring)
-      const s = 2 * r.R * f / Math.max(d, 1e-3);
-      let pr;
-      if (!r.card) pr = (vis ? 1e6 : 1e5) - d; // none yet: nearest first, those in view before the rest
-      else {
-        const e0 = r.card.e0, ax = r.c.x - e0.x, ay = r.c.y - e0.y, az = r.c.z - e0.z, la = Math.sqrt(ax * ax + ay * ay + az * az);
-        const cx = ay * dz - az * dy, cy = az * dx - ax * dz, cz = ax * dy - ay * dx, sinT = Math.sqrt(cx * cx + cy * cy + cz * cz) / (la * d), dot = (ax * dx + ay * dy + az * dz) / (la * d);
-        const dth = Math.atan2(sinT, dot), ep = s / 2 * dth;
-        // resolution: the texels its long side should have now (k per visible screen pixel, the cap) against what it has
-        const px = r.card.pxb * r.card.Db / d, want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, px, d) * px)), ratio = r.card.Lb / want;
-        let e = ep / eps, grow = 0; if (ratio < 0.67) grow = 1 + Math.log(1 / ratio); else if (ratio > 2.5 && want > 16) grow = 1.001; // (a waste of texels: low priority)
-        if (vis) { if (e > 1 || grow > 1.01) stale++; maxErr = Math.max(maxErr, ep); }
-        if (grow > 1) e = Math.max(e, grow === 1.001 ? 0 : grow);
-        pr = e > 1 ? (vis ? e : e * 0.01) : grow === 1.001 ? (frame - fullAt < 60 ? 2e6 : 0.001) : 0; // (shrinking wasteful cards comes first while the pool is full)
-        setShown(r, true);
-      }
-      if (pr > 0 && !(r.card === null && !vis && usage() > 0.7)) queue.push([pr, r]); // (cards for what is out of view only while the pool has room)
+    const f = viewH / (camera.fov * Math.PI / 180);
+    if (!ringAt.equals(ring)) { ringAt.copy(ring); for (const r of active) { if (r.card && (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 >= ring.z * ring.z) setShown(r, true); else setShown(r, false); } } // (the ring moved: every flag at once, so nothing shows twice or not at all)
+    const per = Math.ceil(active.length / SLICES);
+    for (let k = 0; k < per && active.length; k++) {
+      if (cursor >= active.length) { cursor = 0; Object.assign(stats, { stale: acc.stale, inView: acc.inView, maxErr: +acc.maxErr.toFixed(2) }); acc = { stale: 0, inView: 0, maxErr: 0 }; }
+      look(active[cursor++], eye, ring, f, R0);
     }
-    queue.sort((a, b) => b[0] - a[0]);
+    // the worst few
+    const top = [];
+    for (const [r, pr] of cand) { if (top.length < S.maxBakes) { top.push([pr, r]); top.sort((a, b) => b[0] - a[0]); } else if (pr > top[top.length - 1][0]) { top[top.length - 1] = [pr, r]; top.sort((a, b) => b[0] - a[0]); } }
     const t0 = performance.now(); let n = 0;
-    if (queue.length) {
+    if (top.length) {
       const pRT = renderer.getRenderTarget(), pAuto = renderer.autoClear, pCol = renderer.getClearColor(new THREE.Color()), pA = renderer.getClearAlpha(), pSh = renderer.shadowMap.needsUpdate, pAutoSh = renderer.shadowMap.autoUpdate;
       renderer.autoClear = false; renderer.setClearColor(0x000000, 0); renderer.shadowMap.needsUpdate = false; renderer.shadowMap.autoUpdate = false; lightsIn();
-      for (const [, r] of queue) {
+      for (const [, r] of top) {
         if (n >= S.maxBakes || performance.now() - t0 > S.budgetMs) break;
+        cand.delete(r);
         if (!r.card && fullAt === frame) continue; // (no room this frame for new cards)
-        if (bake(r, eye, f)) { n++; setShown(r, !((r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z)); }
+        if (bake(r, eye, f, r.vis)) { n++; setShown(r, !((r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z)); }
       }
       lightsOut(); renderer.setRenderTarget(pRT); renderer.autoClear = pAuto; renderer.setClearColor(pCol, pA); renderer.shadowMap.needsUpdate = pSh; renderer.shadowMap.autoUpdate = pAutoSh;
     }
     for (const C of dirty) C.needsUpdate = true; dirty.clear();
-    feedback(camera, f);
     const ms = performance.now() - t0;
-    Object.assign(stats, { frameBakes: n, queued: queue.length, stale, inView, active: active.length, maxErr: +maxErr.toFixed(2) });
-    stats.bakes += n; stats.bakeMs = 0.9 * stats.bakeMs + 0.1 * ms; secBakes += n;
+    feedback(camera, f);
+    Object.assign(stats, { frameBakes: n, queued: cand.size, active: active.length });
+    stats.bakes += n; stats.bakeMs = 0.9 * stats.bakeMs + 0.1 * ms; stats.updMs = 0.9 * (stats.updMs || 0) + 0.1 * (performance.now() - tu); secBakes += n;
     const now = performance.now(); if (now - secT > 1000) { stats.bakesPerSec = Math.round(secBakes * 1000 / Math.max(1, now - secT)); secBakes = 0; secT = now; }
   }
   const _eye = new THREE.Vector3();
@@ -5668,7 +5681,7 @@ function plantMeshes(v, need) { // (re)allocate a variant's instanced meshes to 
   v.leaf.instanceMatrix = v.bark.instanceMatrix;
   v.bark.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3); v.leaf.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
   v.bark.customDepthMaterial = bendDepthMat; v.leaf.customDepthMaterial = treeMats.nearFolDepth;
-  for (const m of [v.bark, v.leaf]) { m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
+  for (const m of [v.bark, v.leaf]) { m.layers.enable(1); m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
   v.cap = cap; v.bendA = bend; v.wobA = wob; plantGroup.add(v.bark, v.leaf);
 }
 function refreshPlants(px, pz, force) {
@@ -7343,7 +7356,7 @@ function buildWorld() {
   // weathering: wet climates and granite round rock edges; dry climates keep fresh, sharp joint faces
   const rounding = clamp(({ dry: 0, mesic: 1, wet: 2 }[W.opt.moisture] ?? 1) - (W.opt.geology === 'basalt' ? 1 : 0), 0, 3);
   worldRocks = rockSet(lith.kind, rounding);
-  if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; }
+  if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; nearTerrain.layers.enable(1); }
   worldGroup.add(nearTerrain);
   colTrunksAll = colTrunks = new Map(); colLogs = []; logCells = new Map(); solidsAll = solids = new Map(); solidsRock = new Map(); fineAll = fine = new Map(); fineRock = new Map(); pieceCells = new Map(); saplingAll = saplingCells = new Map(); plantCells = new Map(); rootCells = new Map(); branchLogCells = new Map();
   for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
@@ -7398,7 +7411,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       const tg = new THREE.BufferGeometry();
       tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeBoundingSphere();
       for (const a of [tg.attributes.position, tg.attributes.normal, tg.index]) a.onUpload(function () { this.array = null; }); // (on the GPU from then on: the CPU copy goes)
-      const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true;
+      const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true; m.layers.enable(1); // (layer 1: drawn in the cards' visibility pass)
       group.add(m); live.tiles.push(m);
       yield;
     }
@@ -10431,7 +10444,7 @@ function cardsReport() { // the card cache (src/cards.js): what it holds and wha
   if (!S.on) return 'object cards: off (old far versions)';
   const seen = [[2, '20–30'], [3, '30–40'], [5, '50–60'], [8, '80–90'], [11, '110–120']].filter(([i]) => v[i] != null).map(([i, l]) => `${l} m ${Math.round(v[i] * 100)}%`).join(' · ');
   return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · k ${S.k} · out to ${S.cardR} m
-  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · bake CPU ${st.bakeMs.toFixed(2)} ms/frame · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
+  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
   seen share of each object (feedback, every ${cards.fb.every} frames, ${cards.fb.ms.toFixed(1)} ms): ${seen || 'not measured yet'}`;
 }
 function perfSummary(frames) {

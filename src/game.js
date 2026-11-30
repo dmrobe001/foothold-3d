@@ -1404,7 +1404,7 @@ function plantMeshes(v, need) { // (re)allocate a variant's instanced meshes to 
   v.leaf.instanceMatrix = v.bark.instanceMatrix;
   v.bark.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3); v.leaf.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
   v.bark.customDepthMaterial = bendDepthMat; v.leaf.customDepthMaterial = treeMats.nearFolDepth;
-  for (const m of [v.bark, v.leaf]) { m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
+  for (const m of [v.bark, v.leaf]) { m.layers.enable(1); m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
   v.cap = cap; v.bendA = bend; v.wobA = wob; plantGroup.add(v.bark, v.leaf);
 }
 function refreshPlants(px, pz, force) {
@@ -3079,7 +3079,7 @@ function buildWorld() {
   // weathering: wet climates and granite round rock edges; dry climates keep fresh, sharp joint faces
   const rounding = clamp(({ dry: 0, mesic: 1, wet: 2 }[W.opt.moisture] ?? 1) - (W.opt.geology === 'basalt' ? 1 : 0), 0, 3);
   worldRocks = rockSet(lith.kind, rounding);
-  if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; }
+  if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; nearTerrain.layers.enable(1); }
   worldGroup.add(nearTerrain);
   colTrunksAll = colTrunks = new Map(); colLogs = []; logCells = new Map(); solidsAll = solids = new Map(); solidsRock = new Map(); fineAll = fine = new Map(); fineRock = new Map(); pieceCells = new Map(); saplingAll = saplingCells = new Map(); plantCells = new Map(); rootCells = new Map(); branchLogCells = new Map();
   for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
@@ -3134,7 +3134,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       const tg = new THREE.BufferGeometry();
       tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeBoundingSphere();
       for (const a of [tg.attributes.position, tg.attributes.normal, tg.index]) a.onUpload(function () { this.array = null; }); // (on the GPU from then on: the CPU copy goes)
-      const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true;
+      const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true; m.layers.enable(1); // (layer 1: drawn in the cards' visibility pass)
       group.add(m); live.tiles.push(m);
       yield;
     }
@@ -6167,7 +6167,7 @@ function cardsReport() { // the card cache (src/cards.js): what it holds and wha
   if (!S.on) return 'object cards: off (old far versions)';
   const seen = [[2, '20–30'], [3, '30–40'], [5, '50–60'], [8, '80–90'], [11, '110–120']].filter(([i]) => v[i] != null).map(([i, l]) => `${l} m ${Math.round(v[i] * 100)}%`).join(' · ');
   return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · k ${S.k} · out to ${S.cardR} m
-  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · bake CPU ${st.bakeMs.toFixed(2)} ms/frame · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
+  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
   seen share of each object (feedback, every ${cards.fb.every} frames, ${cards.fb.ms.toFixed(1)} ms): ${seen || 'not measured yet'}`;
 }
 function perfSummary(frames) {
