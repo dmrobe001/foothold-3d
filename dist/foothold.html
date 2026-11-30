@@ -4143,6 +4143,11 @@ function createCards(THREE, renderer, env) {
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
     pg.recs[inst] = rec; (slot.sh.recs ||= new Set()).add(rec);
+    if (S.debugBakes) { // (tests: what each bake saw: its distance, and the contrast of what it drew)
+      const px = new Uint8Array(w * h * 4); renderer.readRenderTargetPixels(slot.pg.rt, slot.x, slot.y, w, h, px); let n = 0, m = 0, m2 = 0;
+      for (let i = 0; i < px.length; i += 4) if (px[i + 3]) { const L = px[i] + px[i + 1] + px[i + 2]; n++; m += L; m2 += L * L; }
+      (rec.hist ||= []).push({ frame, D: +Dc.toFixed(1), mean: n ? +(m / n).toFixed(1) : 0, sd: n ? +Math.sqrt(m2 / n - (m / n) ** 2).toFixed(1) : 0, why: rec._why });
+    }
     rec.card = { slot, inst, band, D: Dc, e0: eye.clone(), Lb: Math.max(w, h), pxb: Math.max(r - l, t - b) * f, Db: Dc, area: (r - l) * (t - b) * Dc * Dc, seen: frame, frame };
     return true;
   }
@@ -4280,7 +4285,7 @@ function createCards(THREE, renderer, env) {
     if (top.length) {
       const pRT = renderer.getRenderTarget(), pAuto = renderer.autoClear, pCol = renderer.getClearColor(new THREE.Color()), pA = renderer.getClearAlpha(), pSh = renderer.shadowMap.needsUpdate, pAutoSh = renderer.shadowMap.autoUpdate;
       renderer.autoClear = false; renderer.setClearColor(0x000000, 0); renderer.shadowMap.needsUpdate = false; renderer.shadowMap.autoUpdate = false; lightsIn();
-      for (const [, r] of top) {
+      for (const [prw, r] of top) { r._why = prw;
         if (n >= S.maxBakes || performance.now() - t0 > S.budgetMs) break;
         cand.delete(r);
         if (!r.card && fullAt === frame) continue; // (no room this frame for new cards)
@@ -10813,7 +10818,7 @@ window.foothold = {
   gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }), bakeBenchmark: () => bakeBenchmark(() => {}),
   truth(R, allHi = true) { // a reference: every grown tree (and every tile's full meshes) out to R (or back to normal with R = 0)
     tilesAllHi = R > 0 && allHi; PLANT_R = R > 0 ? R : +$('qRing').value; plantNear.cx = 1e9; refreshPlants(player.x, player.z, true); updateTiles(); },
-  frameAt(x, z, yaw, pitch) { player.x = x; player.z = z; player.yaw = yaw; player.pitch = pitch; player.eye = ground(x, z) + 1.65; if (body.eye) Object.assign(body.eye, { x, y: player.eye, z }); refreshNear(x, z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); },
+  frameAt(x, z, yaw, pitch, force = true) { player.x = x; player.z = z; player.yaw = yaw; player.pitch = pitch; player.eye = ground(x, z) + 1.65; if (body.eye) Object.assign(body.eye, { x, y: player.eye, z }); refreshNear(x, z, force); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); },
   cards, cardsStep() { cards.update(camera, renderer.getDrawingBufferSize(_dbs).y); }, uNear, player: () => player, camera: () => camera, renderer: () => renderer,
   fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },

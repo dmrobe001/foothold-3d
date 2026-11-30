@@ -302,6 +302,11 @@ export function createCards(THREE, renderer, env) {
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
     pg.recs[inst] = rec; (slot.sh.recs ||= new Set()).add(rec);
+    if (S.debugBakes) { // (tests: what each bake saw: its distance, and the contrast of what it drew)
+      const px = new Uint8Array(w * h * 4); renderer.readRenderTargetPixels(slot.pg.rt, slot.x, slot.y, w, h, px); let n = 0, m = 0, m2 = 0;
+      for (let i = 0; i < px.length; i += 4) if (px[i + 3]) { const L = px[i] + px[i + 1] + px[i + 2]; n++; m += L; m2 += L * L; }
+      (rec.hist ||= []).push({ frame, D: +Dc.toFixed(1), mean: n ? +(m / n).toFixed(1) : 0, sd: n ? +Math.sqrt(m2 / n - (m / n) ** 2).toFixed(1) : 0, why: rec._why });
+    }
     rec.card = { slot, inst, band, D: Dc, e0: eye.clone(), Lb: Math.max(w, h), pxb: Math.max(r - l, t - b) * f, Db: Dc, area: (r - l) * (t - b) * Dc * Dc, seen: frame, frame };
     return true;
   }
@@ -439,7 +444,7 @@ export function createCards(THREE, renderer, env) {
     if (top.length) {
       const pRT = renderer.getRenderTarget(), pAuto = renderer.autoClear, pCol = renderer.getClearColor(new THREE.Color()), pA = renderer.getClearAlpha(), pSh = renderer.shadowMap.needsUpdate, pAutoSh = renderer.shadowMap.autoUpdate;
       renderer.autoClear = false; renderer.setClearColor(0x000000, 0); renderer.shadowMap.needsUpdate = false; renderer.shadowMap.autoUpdate = false; lightsIn();
-      for (const [, r] of top) {
+      for (const [prw, r] of top) { r._why = prw;
         if (n >= S.maxBakes || performance.now() - t0 > S.budgetMs) break;
         cand.delete(r);
         if (!r.card && fullAt === frame) continue; // (no room this frame for new cards)
