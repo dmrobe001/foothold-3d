@@ -137,15 +137,15 @@ export function createCards(THREE, renderer, env) {
 
   // ---------------------------------------------------------------- drawing cards
   const quad = new THREE.PlaneGeometry(1, 1).translate(0.5, 0.5, 0);
-  const cardU = { uRing: env.ring };
+  const cardU = { uRing: env.ring, uTint: { value: 0 } };
   function cardMesh(pg) {
     const g = new THREE.InstancedBufferGeometry(); g.index = quad.index; g.setAttribute('position', quad.attributes.position); g.setAttribute('uv', quad.attributes.uv);
-    const A = {}; for (const k of ['aE', 'aO', 'aR', 'aU', 'aS', 'aT']) { A[k] = new THREE.InstancedBufferAttribute(new Float32Array(CAP * 4), 4); A[k].setUsage(THREE.DynamicDrawUsage); g.setAttribute(k, A[k]); }
+    const A = {}; for (const k of ['aE', 'aO', 'aR', 'aU', 'aS', 'aT', 'aK']) { A[k] = new THREE.InstancedBufferAttribute(new Float32Array(CAP * 4), 4); A[k].setUsage(THREE.DynamicDrawUsage); g.setAttribute(k, A[k]); }
     g.instanceCount = 0; pg.attrs = A;
     const m = new THREE.ShaderMaterial({
       uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog]), fog: true,
       vertexShader: `
-        attribute vec4 aE, aO, aR, aU, aS, aT; uniform vec3 uRing;
+        attribute vec4 aE, aO, aR, aU, aS, aT, aK; uniform vec3 uRing; flat out vec4 vK;
         varying vec3 vQ; varying vec2 vTex; flat out vec4 vE; flat out vec4 vO; flat out vec4 vT;
         #include <fog_pars_vertex>
         void main() {
@@ -154,13 +154,13 @@ export function createCards(THREE, renderer, env) {
           vec3 C = aO.xyz, f0 = normalize(C - aE.xyz), f1 = normalize(C - cameraPosition), v = cross(f0, f1); float cs = dot(f0, f1);
           mat3 K = mat3(0.0, v.z, -v.y, -v.z, 0.0, v.x, v.y, -v.x, 0.0), Rm = cs > -0.9 ? mat3(1.0) + K + K * K / (1.0 + cs) : mat3(1.0);
           vec3 Q = C + Rm * (aR.xyz * (aR.w + uv.x * aS.x) + aU.xyz * (aU.w + uv.y * aS.y));
-          vQ = Q; vTex = aT.xy + uv * aT.zw; vE = vec4(C + Rm * (aE.xyz - C), aE.w); vO = aO; vT = aT;
+          vQ = Q; vTex = aT.xy + uv * aT.zw; vE = vec4(C + Rm * (aE.xyz - C), aE.w); vO = aO; vT = aT; vK = aK;
           vec4 mvPosition = viewMatrix * vec4(Q, 1.0); gl_Position = projectionMatrix * mvPosition;
           if (aT.z <= 0.0 || distance(aS.zw, uRing.xy) < uRing.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); // a free slot, or the object is a mesh now
           #include <fog_vertex>
         }`,
       fragmentShader: `
-        uniform sampler2D uPage; uniform mat4 projectionMatrix; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
+        uniform sampler2D uPage; uniform float uTint; uniform mat4 projectionMatrix; flat in vec4 vK; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
         #include <fog_pars_fragment>
         void main() {
           // bilinear over the four nearest texels, each weighted by how much of it the object covers (so edges keep their
@@ -186,6 +186,7 @@ export function createCards(THREE, renderer, env) {
           vec3 P = vE.xyz + (vQ - vE.xyz) * (1.0 + dz / vO.w); // the baked surface point, on the ray it was seen along
           vec4 cp = projectionMatrix * viewMatrix * vec4(P, 1.0); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
           gl_FragColor = vec4(pow(acc.rgb, vec3(2.2)) * 3.0, 1.0);
+          if (uTint > 0.5) gl_FragColor.rgb = mix(gl_FragColor.rgb, vK.x > 1.5 ? vec3(0.8, 0.05, 0.05) : vK.x > 0.5 ? vec3(0.05, 0.1, 0.9) : vec3(0.05, 0.8, 0.1), 0.45); // (debug: how it was baked)
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
           #ifdef USE_FOG
@@ -193,7 +194,7 @@ export function createCards(THREE, renderer, env) {
           #endif
         }`,
     });
-    m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; // (set after the merge: merging clones textures, and a clone is not the target's)
+    m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; m.uniforms.uTint = cardU.uTint; // (set after the merge: merging clones textures, and a clone is not the target's)
     const mesh = new THREE.Mesh(g, m); mesh.layers.enable(1); mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.renderOrder = 0; mesh.userData.cards = true;
     return mesh;
   }
@@ -298,6 +299,8 @@ export function createCards(THREE, renderer, env) {
     A.aR.array.set([_rt.x, _rt.y, _rt.z, l * Dc], j); A.aU.array.set([_up.x, _up.y, _up.z, b * Dc], j);
     A.aS.array.set([(r - l) * Dc, (t - b) * Dc, rec.at[0], rec.at[1]], j);
     A.aT.array.set([slot.x, slot.y, w, h], j);
+    { const ring = env.ring.value, inRing = (rec.at[0] - ring.x) ** 2 + (rec.at[1] - ring.y) ** 2 < ring.z * ring.z; // how it was baked (the debug tint): 0 a mesh in the ring, 1 within shadow range, 2 beyond
+      A.aK.array.set([inRing ? 0 : Math.hypot(rec.at[0] - eye.x, rec.at[1] - eye.z) < (env.shadowR || 50) ? 1 : 2, frame % 1000, 0, 0], j); }
     for (const a of Object.values(A)) a.needsUpdate = true;
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
@@ -491,5 +494,5 @@ export function createCards(THREE, renderer, env) {
   function memory() { return pages.length * PAGE * PAGE * 4; }
   function records() { const out = []; for (const a of cells.values()) out.push(...a); return out; }
   function clear() { for (const a of cells.values()) for (const r of a) { release(r); setShown(r, false); } cells.clear(); active = []; activeAt.x = Infinity; stats.records = 0; }
-  return { S, stats, fb, usage, quality, add, remove, update, pages, memory, records, popMetric, clear, bakeNow: (rec, camera, viewH) => { const pRT = renderer.getRenderTarget(), pAuto = renderer.autoClear, pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(); renderer.autoClear = false; renderer.setClearColor(0x000000, 0); lightsIn(); const ok = bake(rec, camera.getWorldPosition(new THREE.Vector3()), viewH / (camera.fov * Math.PI / 180)); lightsOut(); renderer.setRenderTarget(pRT); renderer.autoClear = pAuto; renderer.setClearColor(pc, pa); return ok; }, get active() { return active; } };
+  return { S, stats, tint: cardU.uTint, fb, usage, quality, add, remove, update, pages, memory, records, popMetric, clear, bakeNow: (rec, camera, viewH) => { const pRT = renderer.getRenderTarget(), pAuto = renderer.autoClear, pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(); renderer.autoClear = false; renderer.setClearColor(0x000000, 0); lightsIn(); const ok = bake(rec, camera.getWorldPosition(new THREE.Vector3()), viewH / (camera.fov * Math.PI / 180)); lightsOut(); renderer.setRenderTarget(pRT); renderer.autoClear = pAuto; renderer.setClearColor(pc, pa); return ok; }, get active() { return active; } };
 }
