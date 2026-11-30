@@ -1009,11 +1009,11 @@ function crownFrac(sp, d, light = 1) {
 // ---- distant trees: impostors baked from the grown trees
 // Beyond the ring of grown trees, each tree is three crossed cards (two upright, at right angles, and one level card in
 // the upper crown) cut from a texture atlas. The atlas is rendered when a world is built, from the same grown variants
-// the near ring draws, so a distant olive is a picture of an olive, in this season's colours. Per species there are three
-// size classes (4, 20 and 35 cm dbh at bake) and, for the largest, the one-sided crown; each key takes three cells: its
+// the near ring draws, so a distant olive is a picture of an olive, in this season's colours. There is one card per crown
+// the near ring can show (species, size class and crown shape: shaded, open, forked or one-sided; the two seeded growths
+// of each share it), so a tree keeps its outline when its grown plant replaces the card. Each key takes three cells: its
 // view along z, its view along x, and its view from above. The bake is unlit albedo; the cards are lit as a volume
 // (normals splayed out from the stem), like the near foliage.
-const FAR_CLASS = (d) => (d < 7 ? 1 : d < 27 ? 3 : 4); // PCLASS index of a tree's far key
 const impU = { uCell: { value: new THREE.Vector2(1, 1) }, uSq: { value: 1 }, uPad: { value: new THREE.Vector2(0, 0) } };
 function impostorGeo() { // unit cards: upright A in the x-y plane, upright B in the z-y plane, level C at 0.62 of the height
   const pos = [], nor = [], uv = [], col = [], view = [], idx = [];
@@ -1027,14 +1027,14 @@ function impostorGeo() { // unit cards: upright A in the x-y plane, upright B in
   return g;
 }
 geos.imp = impostorGeo();
-function impPatch(sh) { // aImp = (atlas origin of the key's first cell u, v; half-width of view A, of view B), in plant-height units
+function impPatch(sh) { // aImp = (the key's first cell: column, row, in cells; half-width of view A, of view B, in plant-height units)
   Object.assign(sh.uniforms, impU);
   sh.vertexShader = 'attribute vec4 aImp; attribute float aView; uniform vec2 uCell; uniform float uSq; uniform vec2 uPad; varying float vImpFade;\n' + sh.vertexShader
     .replace('#include <begin_vertex>', `#include <begin_vertex>
     { float wT = max(aImp.z, aImp.w); transformed.x *= aView > 1.5 ? wT : aImp.z; transformed.z *= aView > 1.5 ? wT : aImp.w; }`)
     .replace('#include <uv_vertex>', `#include <uv_vertex>
     #ifdef USE_MAP
-    { vec2 o = aImp.xy + vec2(aView * uCell.x, 0.0), sz = aView > 1.5 ? vec2(uCell.x, uSq) : uCell; vMapUv = o + uPad + uv * (sz - 2.0 * uPad); }
+    { vec2 o = vec2(aImp.x + aView, aImp.y) * uCell, sz = aView > 1.5 ? vec2(uCell.x, uSq) : uCell; vMapUv = o + uPad + uv * (sz - 2.0 * uPad); }
     #endif`)
     .replace('#include <project_vertex>', `#include <project_vertex>
     { // fade a card as it turns edge-on to the eye; the level card shows only when looked down on
@@ -1059,12 +1059,15 @@ function impostorMaterials(tex) {
 }
 // keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [u0, v0, wA, wB, top] and builds impAtlas / impMats.
 function bakeImpostors(keys, had = null) { // had: cells already baked (a patch's new keys are drawn into the same atlas, the rest kept)
-  const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = AW / 16, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = 5;
-  const list = [...keys.values()], maxKeys = Math.max(list.length, 4 * SPECIES.filter((S) => S.regions?.includes(W.region ?? 'temperate')).length); // (a species has at most 4 far keys: 3 size classes, and a one-sided crown for the biggest)
-  const rows = Math.max(1, Math.ceil(maxKeys / perRow)), AH = Math.min(8192, 1 << Math.ceil(Math.log2(rows * ch))); // fixed per region, so a rebake for a new patch keeps every cell in place
-  const keep = had && impAtlas && impAtlas.width === AW && impAtlas.height === AH;
+  const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = hi ? 96 : 48, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = Math.floor(AW / (3 * cw));
+  const list = [...keys.values()], need = Math.max(1, Math.ceil(list.length / perRow));
+  // the atlas keeps room to grow; when a patch brings more keys than it holds, a taller one is made and every key baked again
+  // (cells are addressed in cell units, so trees placed earlier stay right)
+  const keep = had && impAtlas && impAtlas.width === AW && impAtlas.userData.rows >= need;
+  const rows = keep ? impAtlas.userData.rows : Math.min(Math.floor(8192 / ch), Math.max(need, Math.ceil((impAtlas?.userData.rows || 0) * 1.5), 4)), AH = rows * ch;
   if (!keep) { impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose(); }
   const rt = keep ? impAtlas : new THREE.WebGLRenderTarget(AW, AH, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); // mips once, after the last view
+  rt.userData.rows = rows;
   const scene = new THREE.Scene(), out = keep ? new Map(had) : new Map(), avg = textureMeans().leaf;
   const leafM = { leaf: new THREE.MeshBasicMaterial({ map: tex.leaf, alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true }), needle: new THREE.MeshBasicMaterial({ map: tex.needle, alphaTest: 0.38, side: THREE.DoubleSide, vertexColors: true }) };
   const barkM = new THREE.MeshBasicMaterial({ map: tex.bark }); barkM.onBeforeCompile = barkStylePatch; barkM.customProgramCacheKey = () => 'impBakeBark';
@@ -1094,7 +1097,7 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
       renderer.setRenderTarget(rt); renderer.clearDepth(); renderer.render(scene, cam);
     });
     scene.remove(mb, ml); lm.dispose(); bm.dispose();
-    out.set(`${k.sp}:${k.ci}:${k.shape}`, [x0 / AW, y0 / AH, wA, wB, top]);
+    out.set(`${k.sp}:${k.ci}:${k.shape}`, [col * 3, row, wA, wB, top]);
   });
   rt.scissorTest = false; renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
   leafM.leaf.dispose(); leafM.needle.dispose(); barkM.dispose();
@@ -3121,15 +3124,15 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       const dx = (o1[0] + o2[0]) / 2, dz = (o1[1] + o2[1]) / 2;
       if (kind !== 'conifer') r(); // (kept: the old card crown drew a number here, and later draws follow it)
       b.live.add(trs(t.x, gy - 0.15, t.z, yaw, rad, H, rad), bt[0] * vari, bt[1] * vari, bt[2] * vari, t.d, bendAttr, wobAttr); // plain far trunks: drawn only with foliage hidden (the impostors carry their own)
-      { // far: an impostor of this species' grown tree, scaled like the near variant
-        const fci = FAR_CLASS(t.d), fshape = oneSided && fci === 4 ? 3 : 1, fkey = `${t.sp}:${fci}:${fshape}`;
+      const r2 = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 91)), A = PL.ARCH[t.sp];
+      const shape = r2() < A.fork ? 2 : oneSided ? 3 : shadeK < 0.9 ? 0 : 1, ci = plantClass(Math.max(1, t.d));
+      { // far: an impostor of the crown the near ring will draw (its size class and shape), scaled like the near variant
+        const fci = ci, fshape = shape, fkey = `${t.sp}:${fci}:${fshape}`;
         if (!impKeysAll.has(fkey)) impKeysAll.set(fkey, { sp: t.sp, ci: fci, shape: fshape });
         impItems.push({ b, t, gy, yaw, cr, h, cv, bendAttr, wobAttr, fkey });
       }
       { // the grown plant drawn near the player: a library variant by size class and crown shape, scaled to this tree
-        const r2 = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 91)), A = PL.ARCH[t.sp];
-        const shape = r2() < A.fork ? 2 : oneSided ? 3 : shadeK < 0.9 ? 0 : 1;
-        const v = plantVariant(t.sp, plantClass(Math.max(1, t.d)), shape, r2() < 0.5 ? 0 : 1), sx = v.hRep * (cr / v.crRep);
+        const v = plantVariant(t.sp, ci, shape, r2() < 0.5 ? 0 : 1), sx = v.hRep * (cr / v.crRep);
         const rec = { x: t.x, z: t.z, v, m: trs(t.x, gy - 0.15, t.z, yaw, sx, h, sx).elements.slice(), bc: [lin(bt[0] * vari), lin(bt[1] * vari), lin(bt[2] * vari)], lc: [lin(lt[0] * cv), lin(lt[1] * cv), lin(lt[2] * cv)], bend: bendAttr, wob: wobAttr };
         pushCol(plantCells, t.x, t.z, rec, 16); rec.t = t; t._prec = rec;
       }
