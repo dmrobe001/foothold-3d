@@ -6287,6 +6287,7 @@ const BENCH = [
   ['plant collisions off', { qPlantCol: '0' }],
   ['foliage hidden', { qFoliage: '0' }],
   ['body collisions off', { qBodyCol: '0' }],
+  ['cards off (old far versions)', { qCards: '0' }],
   ['shadows off', { qShadow: '0' }],
   ['shadows every frame', { qShadow: '1' }],
   ['shadows every 4th frame', { qShadow: '4' }],
@@ -6321,6 +6322,8 @@ $('bBench').addEventListener('click', async () => {
   const pad = (t, n) => (t + ' '.repeat(n)).slice(0, n);
   const table = rows.map(([n, s]) => `${pad(n, 30)} ${pad(f1(s.med), 6)} ${pad(f1(s.p95), 6)} ${pad(String(s.drops) + '/' + s.m, 8)} ${pad(f1(s.move), 5)} ${pad(f1(s.moveMax), 6)} ${pad(f1(s.submit), 7)} ${pad(f1(s.near), 5)} ${pad(f1(s.gpu), 7)} ${pad(String(Math.round(s.calls)), 6)} ${(s.tris / 1e6).toFixed(2)}M${s === b ? '' : `   gpu ${Number.isNaN(s.gpu) ? '—' : (s.gpu - b.gpu >= 0 ? '+' : '') + f1(s.gpu - b.gpu)} · frame ${(s.med - b.med >= 0 ? '+' : '') + f1(s.med - b.med)}`}`).join('\n');
   $('perfOut').value = `${perfHeader()}
+
+${cardsReport()}
 
 benchmark, ${walk ? 'walking an arc' : 'standing still'} (ms; frame = time between frames, median and 95th percentile; drops = frames over 24 ms / frames;
 body = CPU for movement, collisions and plant physics (median, worst); submit = CPU to issue the render; near = CPU for near-field, tree and root refresh; gpu = GPU time)
