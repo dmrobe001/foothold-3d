@@ -4066,8 +4066,10 @@ function createCards(THREE, renderer, env) {
     for (let i = 0; i < 8; i++) { const p = corners[k++].set(i & 1 ? bx.max.x : bx.min.x, i & 2 ? bx.max.y : bx.min.y, i & 4 ? bx.max.z : bx.min.z).sub(eye); const z = p.dot(_fw), x = p.dot(_rt) / z, y = p.dot(_up) / z; l = Math.min(l, x); r = Math.max(r, x); b = Math.min(b, y); t = Math.max(t, y); zn = Math.min(zn, z); zf = Math.max(zf, z); }
     zn = Math.max(0.05, zn * 0.98); zf *= 1.02;
     // its size: k texels per screen pixel, the largest side capped (and halved while the pool has no room)
-    const q = qOf(rec, Math.max(r - l, t - b) * f, Dc);
-    let w = Math.ceil((r - l) * f * S.k * q * 1.3), h = Math.ceil((t - b) * f * S.k * q * 1.3); const big = Math.max(w, h); if (big > S.maxTex) { w = Math.ceil(w * S.maxTex / big); h = Math.ceil(h * S.maxTex / big); }
+    // its resolution is set for the near edge of its distance band (bands double: 25–50 m, 50–100 m, ...), so it holds
+    // for the whole band and needs baking again for resolution only when it moves to another band
+    const band = bandOf(Dc), up = Dc / bandD(band), q = qOf(rec, Math.max(r - l, t - b) * f * up, Dc);
+    let w = Math.ceil((r - l) * f * up * S.k * q), h = Math.ceil((t - b) * f * up * S.k * q); const big = Math.max(w, h); if (big > S.maxTex) { w = Math.ceil(w * S.maxTex / big); h = Math.ceil(h * S.maxTex / big); }
     w = Math.max(4, Math.min(w, S.maxTex)); h = Math.max(4, Math.min(h, S.maxTex));
     let slot = null; const old = rec.card;
     if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
@@ -4108,7 +4110,7 @@ function createCards(THREE, renderer, env) {
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
     pg.recs[inst] = rec;
-    rec.card = { slot, inst, e0: eye.clone(), Lb: Math.max(w, h), pxb: Math.max(r - l, t - b) * f, Db: Dc, area: (r - l) * (t - b) * Dc * Dc, seen: frame, frame };
+    rec.card = { slot, inst, band, e0: eye.clone(), Lb: Math.max(w, h), pxb: Math.max(r - l, t - b) * f, Db: Dc, area: (r - l) * (t - b) * Dc * Dc, seen: frame, frame };
     return true;
   }
 
@@ -4121,6 +4123,8 @@ function createCards(THREE, renderer, env) {
   const FB_EVERY = 60, FB_SCALE = 4, FILL0 = 0.12;
   const fb = { every: FB_EVERY, rt: null, pbo: null, sync: null, buf: null, w: 0, h: 0, at: -1e9, eye: new THREE.Vector3(), f: 1, frame: 0, ms: 0, bins: new Float32Array(16), binN: new Float32Array(16), n: 0 };
   function priorPhi(d) { const i = Math.min(15, Math.floor(d / 10)); return fb.binN[i] > 3 ? fb.bins[i] / fb.binN[i] : 0.25; } // (before any measurement: a quarter)
+  const bandOf = (d) => Math.max(0, Math.floor(Math.log2(Math.max(1, d) / Math.max(5, env.ring.value.z || 25))));
+  const bandD = (b) => Math.max(5, env.ring.value.z || 25) * 2 ** b;
   function qOf(rec, px, d) {
     if (px < 48) return 1; // small on screen: cheap at full resolution, and too few feedback pixels to judge
     if (d < env.ring.value.z + 10) return Math.max(1, 1 / S.k); // near the mesh ring, where card and mesh swap: a texel per pixel, whatever the quality
@@ -4204,11 +4208,12 @@ function createCards(THREE, renderer, env) {
       const cx = ay * dz - az * dy, cy = az * dx - ax * dz, cz = ax * dy - ay * dx, sinT = Math.sqrt(cx * cx + cy * cy + cz * cz) / (la * d), dot = (ax * dx + ay * dy + az * dz) / (la * d);
       const ep = s / 2 * Math.atan2(sinT, dot);
       // resolution: the texels its long side should have now (k per seen screen pixel, the cap) against what it has
-      const px = r.card.pxb * r.card.Db / d, want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, px, d) * px)), ratio = r.card.Lb / want;
-      let e = ep / S.eps; if (ratio < 0.75) e = Math.max(e, 1 + Math.log(1 / ratio)); // (baked 1.3× finer than needed, so walking up to it is a while before it needs more)
+      // resolution: into a nearer band, or seen much more than when it was baked (its share φ rose): baked again. Into a
+      // farther band (10% past its edge, so a card on the edge does not flip): baked again smaller, when nothing is stale
+      const band = bandOf(d), cb = r.card.band, pxB = r.card.pxb * r.card.Db / bandD(cb), want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, pxB, d) * pxB)), ratio = r.card.Lb / want;
+      let e = ep / S.eps; if (band < cb || ratio < 0.7) e = Math.max(e, 1.5);
       if (vis) { if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } // (out of view: left as it is until seen)
-      else pr = 0;
-      if (!pr && ratio > 3 && want > 16 && frame - fullAt < 60) pr = 0.5; // a waste of texels while the pool is full: shrunk
+      if (!pr && vis && band > cb && d > bandD(cb + 1) * 1.1) pr = 0.5;
     }
     if (pr > 0) cand.set(r, pr); else cand.delete(r);
   }
