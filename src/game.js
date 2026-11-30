@@ -30,6 +30,65 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: settings.quality =
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.2;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+// ---- graphics memory: a tally of what this page asks the graphics driver to hold (buffers, textures, renderbuffers),
+// kept by wrapping the WebGL calls that allocate and free them. Browsers do not say how much the device has; this is
+// what we use, exact for our requests (the driver adds its own padding and copies on top).
+const gpuMem = (() => {
+  const gl = renderer.getContext(), buf = new Map(), texs = new Map(), rbs = new Map(), bBuf = new Map(), units = [new Map()];
+  let unit = 0, bRb = null;
+  const SIZED = { RGBA8: 4, SRGB8_ALPHA8: 4, RGB8: 3, SRGB8: 3, RGBA4: 2, RGB565: 2, RGB5_A1: 2, RGB10_A2: 4, R11F_G11F_B10F: 4, RGBA16F: 8, RGB16F: 6, RG16F: 4, R16F: 2, RGBA32F: 16, RGB32F: 12, RG32F: 8, R32F: 4, R8: 1, RG8: 2, RGBA8UI: 4, R32UI: 4, DEPTH_COMPONENT16: 2, DEPTH_COMPONENT24: 4, DEPTH_COMPONENT32F: 4, DEPTH24_STENCIL8: 4, DEPTH32F_STENCIL8: 8, STENCIL_INDEX8: 1 };
+  const bySized = new Map(Object.entries(SIZED).filter(([k]) => gl[k] !== undefined).map(([k, v]) => [gl[k], v]));
+  const chans = new Map([[gl.RGBA, 4], [gl.RGB, 3], [gl.RG, 2], [gl.RED, 1], [gl.LUMINANCE_ALPHA, 2], [gl.LUMINANCE, 1], [gl.ALPHA, 1], [gl.DEPTH_COMPONENT, 1], [gl.DEPTH_STENCIL, 1]]);
+  const tbytes = new Map([[gl.UNSIGNED_BYTE, 1], [gl.BYTE, 1], [gl.HALF_FLOAT, 2], [gl.FLOAT, 4], [gl.UNSIGNED_SHORT, 2], [gl.SHORT, 2], [gl.UNSIGNED_INT, 4], [gl.INT, 4], [gl.UNSIGNED_INT_24_8, 4]]);
+  const bpp = (ifmt, type) => bySized.get(ifmt) ?? (chans.get(ifmt) || 4) * (tbytes.get(type) || 1);
+  const isFace = (t) => t >= gl.TEXTURE_CUBE_MAP_POSITIVE_X && t <= gl.TEXTURE_CUBE_MAP_NEGATIVE_Z;
+  const boundTex = (target) => units[unit]?.get(isFace(target) ? gl.TEXTURE_CUBE_MAP : target);
+  const put = (t, key, bytes) => { if (!t) return; let m = texs.get(t); if (!m) texs.set(t, (m = new Map())); m.set(key, bytes); };
+  const wrap = (name, f) => { const o = gl[name].bind(gl); gl[name] = (...a) => { f(...a); return o(...a); }; };
+  wrap('bindBuffer', (target, b) => bBuf.set(target, b));
+  wrap('bufferData', (target, s) => { const b = bBuf.get(target); if (b) buf.set(b, typeof s === 'number' ? s : s?.byteLength || 0); });
+  wrap('deleteBuffer', (b) => buf.delete(b));
+  wrap('activeTexture', (u) => { unit = u - gl.TEXTURE0; if (!units[unit]) units[unit] = new Map(); });
+  wrap('bindTexture', (target, t) => units[unit].set(target, t));
+  wrap('texImage2D', (target, level, ifmt, ...a) => {
+    let w, h, type; if (a.length >= 6) { [w, h] = a; type = a[4]; } else { const s = a[2]; w = s?.width || s?.videoWidth || s?.naturalWidth || 0; h = s?.height || s?.videoHeight || s?.naturalHeight || 0; type = a[1]; }
+    put(boundTex(target), `${target}:${level}`, w * h * bpp(ifmt, type));
+  });
+  wrap('texImage3D', (target, level, ifmt, w, h, d, b, f, type) => put(boundTex(target), `${target}:${level}`, w * h * d * bpp(ifmt, type)));
+  const storage = (target, levels, ifmt, w, h, d = 1) => { let s = 0; for (let l = 0; l < levels; l++) s += Math.max(1, w >> l) * Math.max(1, h >> l) * d * bpp(ifmt); const t = boundTex(target); if (t) { texs.set(t, new Map([['storage', s * (target === gl.TEXTURE_CUBE_MAP ? 6 : 1)]])); } };
+  wrap('texStorage2D', (target, levels, ifmt, w, h) => storage(target, levels, ifmt, w, h));
+  wrap('texStorage3D', (target, levels, ifmt, w, h, d) => storage(target, levels, ifmt, w, h, d));
+  wrap('generateMipmap', (target) => { const m = texs.get(boundTex(target)); if (m && !m.has('storage')) { let l0 = 0; for (const [k, v] of m) if (k.endsWith(':0')) l0 += v; m.set('mips', l0 / 3); } });
+  wrap('deleteTexture', (t) => texs.delete(t));
+  wrap('bindRenderbuffer', (target, rb) => { bRb = rb; });
+  wrap('renderbufferStorage', (target, ifmt, w, h) => { if (bRb) rbs.set(bRb, w * h * bpp(ifmt)); });
+  wrap('renderbufferStorageMultisample', (target, samples, ifmt, w, h) => { if (bRb) rbs.set(bRb, w * h * Math.max(1, samples) * bpp(ifmt)); });
+  wrap('deleteRenderbuffer', (rb) => rbs.delete(rb));
+  const sum = (it) => { let s = 0; for (const v of it) s += v; return s; };
+  const texBytes = (t) => sum(texs.get(t)?.values() || []);
+  return {
+    totals() {
+      const c = renderer.domElement, aa = renderer.getContext().getContextAttributes()?.antialias ? 4 : 1;
+      return { buffers: sum(buf.values()), textures: sum([...texs.values()].map((m) => sum(m.values()))), renderbuffers: sum(rbs.values()), canvas: c.width * c.height * (4 * aa + 4 * aa + (aa > 1 ? 4 : 0)), nBuf: buf.size, nTex: texs.size };
+    },
+    of(texture) { const p = texture && renderer.properties.get(texture); return p?.__webglTexture ? texBytes(p.__webglTexture) : 0; },
+  };
+})();
+function gpuMemReport() {
+  const T = gpuMem.totals(), MB = (b) => (b / 1048576).toFixed(1), named = [];
+  const add = (label, texture) => { const b = gpuMem.of(texture); if (b) named.push([label, b]); };
+  if (typeof impAtlas !== 'undefined') add('distant tree cards', impAtlas?.texture);
+  if (typeof fimpAtlas !== 'undefined') add('fallen crown cards', fimpAtlas?.texture);
+  add('shadow map', sun.shadow.map?.texture);
+  if (typeof fieldWins !== 'undefined' && fieldWins) for (const [k, w] of Object.entries(fieldWins)) add(`ground field ${k}`, w.tex);
+  for (const [k, t] of Object.entries(tex)) add(`texture ${k}`, t);
+  named.sort((a, b) => b[1] - a[1]);
+  const shown = sum0(named.map((x) => x[1]));
+  return `graphics memory (what this page has asked for; the device's total is not available to a web page)
+  total ${MB(T.buffers + T.textures + T.renderbuffers + T.canvas)} MB: mesh buffers ${MB(T.buffers)} MB (${T.nBuf}), textures ${MB(T.textures)} MB (${T.nTex}), render buffers ${MB(T.renderbuffers)} MB, screen ${MB(T.canvas)} MB
+  largest textures: ${named.slice(0, 6).map(([l, b]) => `${l} ${MB(b)}`).join(' · ')} · other textures ${MB(T.textures - shown)}`;
+}
+function sum0(a) { let s = 0; for (const v of a) s += v; return s; }
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(68, 1, 0.1, 1400);
 camera.rotation.order = 'YXZ';
@@ -976,9 +1035,26 @@ function hidePatch(sh, origin, declare = false) {
     if (distance(${origin}, uNear.xy) < uNear.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     #endif`);
 }
+// The grown plant and its card dissolve into each other over a band of distance from you (not one frame's swap): within
+// the band both draw, through complementary screen-space dither masks, the card's share rising with distance. The band
+// ends 5 m inside the grown ring, so every tree in it has its grown plant (the ring is refilled when you have moved 5 m).
+const FADE_W = 6, uFade = { value: new THREE.Vector4(0, 0, -1, -1) }; // you (x, z), band start, band end
+function fadePatch(sh, origin, card) {
+  sh.uniforms.uFade = uFade;
+  sh.vertexShader = 'uniform vec4 uFade; varying float vFade;\n' + sh.vertexShader.replace('#include <project_vertex>', `#include <project_vertex>
+    #ifdef USE_INSTANCING
+    vFade = clamp((distance(${origin}, uFade.xy) - uFade.z) / max(uFade.w - uFade.z, 1e-3), 0.0, 1.0);
+    ${card ? 'if (vFade <= 0.0) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);' : ''}
+    #else
+    vFade = ${card ? '1.0' : '0.0'};
+    #endif`);
+  sh.fragmentShader = 'varying float vFade;\n' + sh.fragmentShader.replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>
+    { float ign = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))); // interleaved-gradient noise: an even dither
+      if (${card ? 'ign >= vFade' : 'ign < vFade'}) discard; }`);
+}
 function treeFoliage(map, alphaTest, near) {
   const m = foliageMaterial(map, { alphaTest, footR: near ? 0 : null }), base = m.onBeforeCompile;
-  m.onBeforeCompile = (sh) => { base(sh); if (near) bendPatch(sh); else hidePatch(sh, 'aBend.xy', true); };
+  m.onBeforeCompile = (sh) => { base(sh); if (near) { bendPatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', false); } else hidePatch(sh, 'aBend.xy', true); };
   m.customProgramCacheKey = () => (near ? 'treeNearFol' : 'treeFarFol');
   return m;
 }
@@ -989,8 +1065,8 @@ function treeDepth(bend, hide) {
   return m;
 }
 const treeMats = {
-  bark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); barkStylePatch(sh); }; m.customProgramCacheKey = () => 'treeNearBark'; return m; })(),
-  farBark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; m.customProgramCacheKey = () => 'treeFarBark'; return m; })(),
+  bark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); barkStylePatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', false); }; m.customProgramCacheKey = () => 'treeNearBark'; return m; })(),
+  farBark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', true); }; m.customProgramCacheKey = () => 'treeFarBark'; return m; })(),
   leaf: treeFoliage(tex.leaf, 0.42, true), needle: treeFoliage(tex.needle, 0.38, true),
   farLeaf: treeFoliage(tex.leaf, 0.42, false), farNeedle: treeFoliage(tex.needle, 0.38, false),
   nearFolDepth: treeDepth(true, null), farBarkDepth: treeDepth(true, 'instanceMatrix[3].xz'), farFolDepth: treeDepth(false, 'aBend.xy'),
@@ -1052,12 +1128,28 @@ function impPatch(sh) { // aImp = (the key's first cell: column, row, in cells; 
 let impMats = null, impAtlas = null;
 function impostorMaterials(tex) {
   const m = foliageMaterial(tex, { alphaTest: 0.5, wind: 0.004 }), base = m.onBeforeCompile;
-  m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; m.customProgramCacheKey = () => 'treeImp';
+  m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); fadePatch(sh, 'instanceMatrix[3].xz', true); }; m.customProgramCacheKey = () => 'treeImp';
   const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex, alphaTest: 0.5 });
   d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; d.customProgramCacheKey = () => 'treeImpDepth';
   return { leaf: m, depth: d };
 }
-// keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [u0, v0, wA, wB, top] and builds impAtlas / impMats.
+// Card bakes draw each view into a small scratch target (which has a depth buffer) and copy it into its atlas: an atlas
+// is only ever sampled, so it carries no depth buffer of its own (one atlas-sized depth buffer was ~50 MB of graphics
+// memory, needed only while baking).
+let bakeScratch = null; const EMPTY_SCENE = new THREE.Scene();
+function bakeShot(atlas, x, y, w, h, pad, scene, cam) { // caller has set autoClear off and the clear colour (alpha 0)
+  if (!bakeScratch || bakeScratch.width < w || bakeScratch.height < h) { const W2 = Math.max(w, bakeScratch?.width || 0), H2 = Math.max(h, bakeScratch?.height || 0); bakeScratch?.dispose(); bakeScratch = new THREE.WebGLRenderTarget(W2, H2, { generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter }); }
+  const S = bakeScratch; S.scissorTest = false; S.viewport.set(0, 0, w, h); renderer.setRenderTarget(S); renderer.clear(true, true, false);
+  S.viewport.set(pad, pad, w - 2 * pad, h - 2 * pad); renderer.setRenderTarget(S); renderer.render(scene, cam);
+  const gl = renderer.getContext(); renderer.state.bindTexture(gl.TEXTURE_2D, renderer.properties.get(atlas.texture).__webglTexture);
+  gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, x, y, 0, 0, w, h);
+}
+function atlasTarget(w, h) { const rt = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); renderer.initRenderTarget(rt); const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(); renderer.setClearColor(0x000000, 0); const pr = renderer.getRenderTarget(); renderer.setRenderTarget(rt); renderer.clear(true, false, false); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa); return rt; }
+function atlasMips(rt) { // the renderer builds a target's mip levels after a render into it: an empty one, into one pixel
+  const pr = renderer.getRenderTarget(), pa = renderer.autoClear; renderer.autoClear = false; rt.texture.generateMipmaps = true; rt.viewport.set(0, 0, 1, 1); rt.scissor.set(0, 0, 1, 1); rt.scissorTest = true;
+  renderer.setRenderTarget(rt); renderer.render(EMPTY_SCENE, camera); rt.texture.generateMipmaps = false; rt.scissorTest = false; rt.viewport.set(0, 0, rt.width, rt.height); renderer.setRenderTarget(pr); renderer.autoClear = pa;
+}
+// keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [column, row, wA, wB, top] and builds impAtlas / impMats.
 function bakeImpostors(keys, had = null) { // had: cells already baked (a patch's new keys are drawn into the same atlas, the rest kept)
   const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = hi ? 96 : 48, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = Math.floor(AW / (3 * cw));
   const list = [...keys.values()], need = Math.max(1, Math.ceil(list.length / perRow));
@@ -1066,7 +1158,7 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
   const keep = had && impAtlas && impAtlas.width === AW && impAtlas.rows >= need;
   const rows = keep ? impAtlas.rows : Math.min(Math.floor(8192 / ch), Math.max(need, Math.ceil((impAtlas?.rows || 0) * 1.5), 4)), AH = rows * ch;
   if (!keep) { impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose(); }
-  const rt = keep ? impAtlas : new THREE.WebGLRenderTarget(AW, AH, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); // mips once, after the last view
+  const rt = keep ? impAtlas : atlasTarget(AW, AH); // mips once, after the last view
   rt.rows = rows;
   const scene = new THREE.Scene(), out = keep ? new Map(had) : new Map(), avg = textureMeans().leaf;
   const leafM = { leaf: new THREE.MeshBasicMaterial({ map: tex.leaf, alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true }), needle: new THREE.MeshBasicMaterial({ map: tex.needle, alphaTest: 0.38, side: THREE.DoubleSide, vertexColors: true }) };
@@ -1090,16 +1182,15 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
       [[x0 + cw, y0, cw, ch], [50, 0, 0], [0, 1, 0], [-wB, wB, top, 0]],
       [[x0 + 2 * cw, y0, cw, cw], [0, 50, 0], [0, 0, -1], [-Math.max(wA, wB), Math.max(wA, wB), Math.max(wA, wB), -Math.max(wA, wB)]],
     ];
-    shots.forEach(([vp, p, up, f], si) => {
-      rt.texture.generateMipmaps = i === last && si === 2;
-      rt.viewport.set(vp[0] + pad, vp[1] + pad, vp[2] - 2 * pad, vp[3] - 2 * pad); rt.scissor.copy(rt.viewport); rt.scissorTest = true;
+    shots.forEach(([vp, p, up, f]) => {
       cam.left = f[0]; cam.right = f[1]; cam.top = f[2]; cam.bottom = f[3]; cam.position.set(...p); cam.up.set(...up); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
-      renderer.setRenderTarget(rt); renderer.clearDepth(); renderer.render(scene, cam);
+      bakeShot(rt, vp[0], vp[1], vp[2], vp[3], pad, scene, cam);
     });
     scene.remove(mb, ml); lm.dispose(); bm.dispose();
     out.set(`${k.sp}:${k.ci}:${k.shape}`, [col * 3, row, wA, wB, top]);
   });
-  rt.scissorTest = false; renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+  renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+  if (todo.length) atlasMips(rt);
   leafM.leaf.dispose(); leafM.needle.dispose(); barkM.dispose();
   impU.uCell.value.set(cw / AW, ch / AH); impU.uSq.value = cw / AH; impU.uPad.value.set(pad / AW, pad / AH);
   if (!keep) { impAtlas = rt; impMats = impostorMaterials(rt.texture); }
@@ -1208,10 +1299,9 @@ function* bakeFallenSteps(keys) {
   if (!todo.length) return;
   if (!fimpAtlas || need > fimpRows) {
     fimpRows = Math.max(2, need, Math.ceil(fimpRows * 1.5)); // (room to grow: a full atlas means every key baked again)
-    const rt = new THREE.WebGLRenderTarget(AW, fimpRows * block, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
+    const rt = atlasTarget(AW, fimpRows * block);
     const old = fimpAtlas; fimpAtlas = rt; if (fimpMat) fimpMat.map = rt.texture; else fimpMat = fallenCardMaterial(rt.texture); old?.dispose();
     todo = [...fimpVars.entries(), ...todo.filter(([k]) => !fimpVars.has(k))]; fimpCells = new Map(); // (everything again, into the new atlas)
-    fimpAtlas.fresh = true;
   }
   for (const [k, v] of todo) fimpVars.set(k, v);
   fimpU.uFBlock.value.set(block / AW, block / fimpAtlas.height); fimpU.uFPad.value = pad / cpx;
@@ -1232,24 +1322,18 @@ function* bakeFallenSteps(keys) {
     const idx = fimpCells.size, col = idx % perRow, row = Math.floor(idx / perRow);
     const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
     renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); renderer.setRenderTarget(fimpAtlas);
-    if (fimpAtlas.fresh) { fimpAtlas.scissorTest = false; fimpAtlas.viewport.set(0, 0, fimpAtlas.width, fimpAtlas.height); renderer.setRenderTarget(fimpAtlas); renderer.clear(); fimpAtlas.fresh = false; }
     for (let i = 0; i < FN; i++) for (let j = 0; j < FN; j++) {
       const d = octDecJS((i + 0.5) / FN, (j + 0.5) / FN), { u } = octBasisJS(d);
-      const x0 = col * block + i * cpx, y0 = row * block + j * cpx;
-      fimpAtlas.viewport.set(x0, y0, cpx, cpx); fimpAtlas.scissor.set(x0, y0, cpx, cpx); fimpAtlas.scissorTest = true;
-      renderer.setRenderTarget(fimpAtlas); renderer.clear(); // (this cell: empty, alpha 0)
-      fimpAtlas.viewport.set(x0 + pad, y0 + pad, cpx - 2 * pad, cpx - 2 * pad); fimpAtlas.scissor.copy(fimpAtlas.viewport);
       cam.position.copy(d).multiplyScalar(3); cam.up.copy(u); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
-      renderer.setRenderTarget(fimpAtlas); renderer.render(scene, cam);
+      bakeShot(fimpAtlas, col * block + i * cpx, row * block + j * cpx, cpx, cpx, pad, scene, cam);
     }
-    fimpAtlas.scissorTest = false; renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+    renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
     cr.bark.dispose(); cr.leaf.dispose(); lm.dispose(); bm.dispose();
     fimpCells.set(k, { col, row, c: cr.c, R: cr.R }); n++;
     if (n % 2 === 0) yield;
   }
   // mip levels for the whole atlas, once the cells are drawn
-  { const prevRT = renderer.getRenderTarget(); fimpAtlas.texture.generateMipmaps = true; fimpAtlas.viewport.set(0, 0, 1, 1); fimpAtlas.scissor.set(0, 0, 1, 1); fimpAtlas.scissorTest = true;
-    renderer.setRenderTarget(fimpAtlas); renderer.render(new THREE.Scene(), cam); fimpAtlas.texture.generateMipmaps = false; fimpAtlas.scissorTest = false; renderer.setRenderTarget(prevRT); } // (the renderer builds a target's mips after a render into it)
+  atlasMips(fimpAtlas);
 }
 // a fresh fallen tree's card: its instance matrix maps the crown's unit sphere onto the tree as logBranches lays it down
 function fallenCardMatrix(t, cr) {
@@ -5978,6 +6062,7 @@ function loop(now) {
 }
 function frameBody(dt, now, interval) { // one frame of the game (the loop's body; tests drive it with a fixed step)
   uTime.value = now / 1000;
+  uFade.value.set(player.x, player.z, PLANT_R > 0 ? PLANT_R - 5 - FADE_W : -1, PLANT_R > 0 ? PLANT_R - 5 : -1);
   if (bench.walk) { input.f = 1; input.run = true; player.yaw += dt * 0.12; player.pitch = bench.pitch; } // the benchmark walks a wide arc
   const c0 = performance.now();
   movePlayer(dt);
@@ -6010,7 +6095,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
     const f = fieldAt(player.x, player.z);
     if (W.gym) $('hudHere').textContent = gymStatus(); else $('hudHere').textContent = `elev ${ground(player.x, player.z).toFixed(0)} m · slope ${Math.round(Math.atan(f.sl) * 57.3)}° · sky ${Math.round(f.L * 100)}% · wet ${f.wet.toFixed(2)}`;
     if (!$('pMap').hidden) drawMapTop();
-    if (!$('pPerf').hidden) $('perfLive').textContent = perfSummary(120);
+    if (!$('pPerf').hidden) $('perfLive').textContent = `${perfSummary(120)}\n${gpuMemReport()}`;
   }
 }
 
@@ -6085,7 +6170,7 @@ function applyPerfOpt() {
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
 for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol']) $(id).addEventListener('change', applyPerfOpt);
-function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = perfSummary(120); } }
+function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${gpuMemReport()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
 addEventListener('keydown', (e) => { if (e.code === 'KeyP' && !keyTarget(e)) perfPanel(); });
@@ -6097,7 +6182,7 @@ screen   ${innerWidth}×${innerHeight} css px · devicePixelRatio ${devicePixelR
 world    ${W.gym ? 'gym' : `seed ${W.seed} · ${W.age} yr · ${W.opt.moisture} · ${W.opt.storms} · ${W.opt.geology}`} · at ${player.x.toFixed(0)}, ${player.z.toFixed(0)}`;
 }
 $('bPerfCopy').addEventListener('click', async () => {
-  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}`;
+  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}\n\n${gpuMemReport()}`;
   $('perfOut').value = txt;
   try { await navigator.clipboard.writeText(txt); $('bPerfCopy').textContent = 'Copied'; } catch (e) { $('perfOut').select(); $('bPerfCopy').textContent = 'Select and copy'; }
   setTimeout(() => { $('bPerfCopy').textContent = 'Copy report'; }, 2000);
@@ -6229,10 +6314,11 @@ window.foothold = {
   bio: { BIO, stats: bioStats, reset() { bioStats.n = 0; bioStats.over = {}; bioStats.peakT = {}; bioStats.peakS = {}; } },
   loco: { stemAt, stemUnder, assess, grade, holdsNear, placeContact, stability, quadAllows, limbAt, GAIT4, TRACTION, get need() { return body.need; }, get q() { return body.q; } }, col: { topOf, supportAt, ceilingAt, duckPosture, saplings: () => saplingCells, steerAround, stemPushOut, stemObstacles, footSupport, supportGrad, slopeAt, trunkHit, solids: () => solids }, rig,
   pause() { running = false; },
+  gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }),
   fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },
   view(x, y, z, tx, ty, tz) { // free camera for inspection: player stands at the target so near detail loads there
     player.x = tx; player.z = tz; this.renderOnce(); camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; renderer.render(scene, camera);
   },
-  renderOnce() { refreshNear(player.x, player.z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8); renderer.render(scene, camera); },
+  renderOnce() { uFade.value.set(player.x, player.z, PLANT_R > 0 ? PLANT_R - 5 - FADE_W : -1, PLANT_R > 0 ? PLANT_R - 5 : -1); refreshNear(player.x, player.z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8); renderer.render(scene, camera); },
 };
