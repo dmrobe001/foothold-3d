@@ -4995,7 +4995,7 @@ function fallenCrown(v, px = 60) { // px: the view's width in atlas pixels (twig
 // Bakes the crowns of `keys` (variant key -> variant) not yet in fimpCells; one key a step. A full atlas is replaced by one
 // twice the height and every key is baked again (cells are addressed in blocks, so instances placed earlier stay right).
 function* bakeFallenSteps(keys) {
-  const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cpx = hi ? 64 : 40, block = FN * cpx, perRow = Math.floor(AW / block), pad = 2;
+  const hi = settings.quality === 'high', AW = 2048, cpx = hi ? 64 : 48, block = FN * cpx, perRow = Math.floor(AW / block), pad = 2;
   const need = Math.ceil((fimpCells.size + [...keys.keys()].filter((k) => !fimpCells.has(k)).length) / perRow);
   let todo = [...keys.entries()].filter(([k]) => !fimpCells.has(k));
   if (!todo.length) return;
@@ -5016,7 +5016,10 @@ function* bakeFallenSteps(keys) {
   for (const [k, v] of todo) {
     const cr = fallenCrown(v, cpx - 2 * pad); if (!cr) { fimpCells.set(k, null); continue; }
     const conifer = isConifer(v.sp), lt = TINT.leaf[v.sp], bt = mix3(TINT.bark[v.sp], [0.55, 0.50, 0.44], 0.3); // as logBranches colours a tree in its first months
-    const lm = depthOut(new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: 0.3, side: THREE.DoubleSide, vertexColors: true }), 'fimpBakeLeaf'); // (a low cut-out: at atlas size the texture's mips average needles and leaf edges far below the near threshold, and the crown would come out bare)
+    const lm = depthOut(new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: 0.3, side: THREE.DoubleSide, vertexColors: true }), 'fimpBakeLeaf');
+    { const b1 = lm.onBeforeCompile; lm.onBeforeCompile = (sh) => { b1(sh); // the crown's volume: leaves facing the view lighter than those at its rim (the card itself is lit with one normal)
+      sh.vertexShader = 'varying vec3 vBN;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBN = normalMatrix * normal;');
+      sh.fragmentShader = 'varying vec3 vBN;\n' + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb *= 0.5 + 0.5 * abs(normalize(vBN).z);'); }; } // (a low cut-out: at atlas size the texture's mips average needles and leaf edges far below the near threshold, and the crown would come out bare)
     lm.color.setRGB(lt[0], lt[1], lt[2]);
     const bm = depthOut(new THREE.MeshBasicMaterial({ map: tex.bark }), 'fimpBakeBark'); bm.color.setRGB(lin(bt[0]) * 2, lin(bt[1]) * 2, lin(bt[2]) * 2);
     const scene = new THREE.Scene(), mb = new THREE.Mesh(cr.bark, bm), ml = new THREE.Mesh(cr.leaf, lm);
@@ -5193,16 +5196,21 @@ function refreshRoots(px, pz) {
       for (const r of rootCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= R2) { rootPick.push(r); r.d2 = d2; } }
   rootQueue = rootPick.filter((r) => !r.m).sort((a, b) => a.d2 - b.d2);
   rootDirty = true;
-  const L2 = (ROOT_R + 8) ** 2; logPick = []; uLogNear.value.set(px, pz, ROOT_R + 8);
-  for (let ci = Math.floor((px - ROOT_R - 8 + HALF) / 16); ci <= Math.floor((px + ROOT_R + 8 + HALF) / 16); ci++)
-    for (let cj = Math.floor((pz - ROOT_R - 8 + HALF) / 16); cj <= Math.floor((pz + ROOT_R + 8 + HALF) / 16); cj++)
-      for (const r of branchLogCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= L2) { logPick.push(r); r.d2 = d2; } }
+  // fallen trees with branches: grown within ROOT_R + 8 of you, and those with their leaves still on out to LEAFY_R (a
+  // crown in leaf is a big shape: as a card near you it was a blur; past LEAFY_R its card is small on screen). Their
+  // collision is only made within the near radius.
+  const L2 = (ROOT_R + 8) ** 2, LR2 = LEAFY_R ** 2; logPick = []; uLogNear.value.set(px, pz, LEAFY_R);
+  for (let ci = Math.floor((px - LEAFY_R + HALF) / 16); ci <= Math.floor((px + LEAFY_R + HALF) / 16); ci++)
+    for (let cj = Math.floor((pz - LEAFY_R + HALF) / 16); cj <= Math.floor((pz + LEAFY_R + HALF) / 16); cj++)
+      for (const r of branchLogCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= L2 || (d2 <= LR2 && r.t.t < 1)) { logPick.push(r); r.d2 = d2; r.near = d2 <= L2; if (r.near && r.m) logSolidsOn(r); } }
   logQueue = logPick.filter((r) => !r.m).sort((a, b) => a.d2 - b.d2); logDirty = true;
 }
+const LEAFY_R = 100;
+function logSolidsOn(r) { if (r.sol) return; r.sol = true; for (const o of r.m.solids) { o.lrec = r; addSolid(o, o.reach); } }
 function rootWork(budget) {
   const t0 = performance.now();
   while (rootQueue.length && performance.now() - t0 < budget) { const r = rootQueue.shift(); if (!r.m) { r.m = treeRoots(r); if (r.t._prec && !r.wad) limbSolids(r.t._prec); rootDirty = true; } }
-  while (logQueue.length && performance.now() - t0 < budget) { const r = logQueue.shift(); if (!r.m) { r.m = logBranches(r.t, r.gone); for (const o of r.m.solids) { o.lrec = r; addSolid(o, o.reach); } logDirty = true; } }
+  while (logQueue.length && performance.now() - t0 < budget) { const r = logQueue.shift(); if (!r.m) { r.m = logBranches(r.t, r.gone); r.sol = false; if (r.near) logSolidsOn(r); logDirty = true; } }
   if (logDirty && (!logQueue.length || budget === Infinity)) {
     logDirty = false; logAssemble();
   }
@@ -5402,7 +5410,7 @@ function logBreak(r, node, drop) {
   for (let i = 0; i < P.n; i++) if (g[i]) r.gone[i] = 1;
   for (const o of M.solids) removeSolid(o);
   if (drop) fallOrDrop({ trunkR: 0, src: logSources(M), toW: (x, y, z) => M.W3(x, y, z), nrm: (x, y, z) => [x * M.X.x + y * M.a.x + z * M.Z.x, x * M.X.y + y * M.a.y + z * M.Z.y, x * M.X.z + y * M.a.z + z * M.Z.z], ws: M.segs, xf, P, s: M.s, gone: fresh, node, tint: mix3(TINT.bark[r.t.sp], [0.55, 0.50, 0.44], 0.6).map(lin), conifer: isConifer(r.t.sp), leaves: M.T < 3 });
-  r.m = logBranches(r.t, r.gone); for (const o of r.m.solids) { o.lrec = r; addSolid(o, o.reach); }
+  r.m = logBranches(r.t, r.gone); r.sol = false; logSolidsOn(r);
   if (r.ph) { physRegroup(r, r.m.segs, (i) => r.m.segs[i * 7 + 6] > 0 && !r.gone[i]); logMesh(r); } // the rest keep moving where they are
   logDirty = true; rootWork(0);
 }
@@ -7012,7 +7020,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       if (b.imp.items.length > 300) yield;
       const m = b.imp.build(geos.imp, impMats.leaf, { form: true, extra: ['aImp', (c) => [c[0], c[1], c[2], c[3]]] });
       if (m) { m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; g.add(m); impMeshes.push(m); }
-      const f = b.fimp.build(geos.fimp, fimpMat, { cast: false, receive: false, form: true, extra: ['aFimp', (c) => c] }); // (fresh fallen crowns, beyond their near meshes)
+      const f = b.fimp.build(geos.fimp, fimpMat, { cast: false, form: true, extra: ['aFimp', (c) => c] }); // (fresh fallen crowns, beyond their near meshes)
       if (f) { f.boundingSphere.radius += 15; fimpMat.visible = foliageOn; g.add(f); }
     }
     {
