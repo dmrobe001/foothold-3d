@@ -4891,11 +4891,11 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
   const list = [...keys.values()], need = Math.max(1, Math.ceil(list.length / perRow));
   // the atlas keeps room to grow; when a patch brings more keys than it holds, a taller one is made and every key baked again
   // (cells are addressed in cell units, so trees placed earlier stay right)
-  const keep = had && impAtlas && impAtlas.width === AW && impAtlas.userData.rows >= need;
-  const rows = keep ? impAtlas.userData.rows : Math.min(Math.floor(8192 / ch), Math.max(need, Math.ceil((impAtlas?.userData.rows || 0) * 1.5), 4)), AH = rows * ch;
+  const keep = had && impAtlas && impAtlas.width === AW && impAtlas.rows >= need;
+  const rows = keep ? impAtlas.rows : Math.min(Math.floor(8192 / ch), Math.max(need, Math.ceil((impAtlas?.rows || 0) * 1.5), 4)), AH = rows * ch;
   if (!keep) { impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose(); }
   const rt = keep ? impAtlas : new THREE.WebGLRenderTarget(AW, AH, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); // mips once, after the last view
-  rt.userData.rows = rows;
+  rt.rows = rows;
   const scene = new THREE.Scene(), out = keep ? new Map(had) : new Map(), avg = textureMeans().leaf;
   const leafM = { leaf: new THREE.MeshBasicMaterial({ map: tex.leaf, alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true }), needle: new THREE.MeshBasicMaterial({ map: tex.needle, alphaTest: 0.38, side: THREE.DoubleSide, vertexColors: true }) };
   const barkM = new THREE.MeshBasicMaterial({ map: tex.bark }); barkM.onBeforeCompile = barkStylePatch; barkM.customProgramCacheKey = () => 'impBakeBark';
