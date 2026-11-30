@@ -160,6 +160,38 @@ const tex = {
     }
   }, { repeat: true }),
 };
+// Cut-out foliage keeps its coverage at a distance. Left to the graphics card, a texture's smaller mip levels average
+// each needle or leaf edge with the transparent black around it: colour darkens toward black, and opacity falls below the
+// cut-out threshold, so distant foliage thins to bare twigs. Instead the levels are built here: transparent texels take
+// the opaque texels' mean colour (no black to average in), levels are averaged in linear light weighted by opacity, and
+// each level's opacity is rescaled so the same share of texels passes the threshold as at full size (coverage-preserving
+// mips, after Castaño 2010).
+function coverageMips(t, thr) {
+  const c = t.image, W0 = c.width, H0 = c.height, d0 = c.getContext('2d').getImageData(0, 0, W0, H0).data, n0 = W0 * H0;
+  const toL = new Float32Array(256); for (let i = 0; i < 256; i++) toL[i] = Math.pow(i / 255, 2.2);
+  let L = { w: W0, h: H0, r: new Float32Array(n0), g: new Float32Array(n0), b: new Float32Array(n0), a: new Float32Array(n0) };
+  let mr = 0, mg = 0, mb = 0, mw = 0, cov = 0;
+  for (let i = 0; i < n0; i++) { const a = d0[i * 4 + 3] / 255; L.a[i] = a; L.r[i] = toL[d0[i * 4]]; L.g[i] = toL[d0[i * 4 + 1]]; L.b[i] = toL[d0[i * 4 + 2]]; if (a > 0.5) { mr += L.r[i]; mg += L.g[i]; mb += L.b[i]; mw++; } if (a >= thr) cov++; }
+  mr /= Math.max(1, mw); mg /= Math.max(1, mw); mb /= Math.max(1, mw); cov /= n0;
+  for (let i = 0; i < n0; i++) { const a = L.a[i]; if (a < 1) { L.r[i] = L.r[i] * a + mr * (1 - a); L.g[i] = L.g[i] * a + mg * (1 - a); L.b[i] = L.b[i] * a + mb * (1 - a); } } // (canvas colour at a soft edge is the stroke's: blend toward the mean where it is mostly empty)
+  const out = (M, alpha) => { const n = M.w * M.h, D = new Uint8ClampedArray(n * 4); for (let i = 0; i < n; i++) { D[i * 4] = 255 * Math.pow(M.r[i], 1 / 2.2); D[i * 4 + 1] = 255 * Math.pow(M.g[i], 1 / 2.2); D[i * 4 + 2] = 255 * Math.pow(M.b[i], 1 / 2.2); D[i * 4 + 3] = 255 * Math.min(1, alpha[i]); } return new ImageData(D, M.w, M.h); };
+  const levels = [out(L, L.a)];
+  while (L.w > 1 || L.h > 1) {
+    const w = Math.max(1, L.w >> 1), h = Math.max(1, L.h >> 1), n = w * h, M = { w, h, r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n), a: new Float32Array(n) };
+    const sx = L.w / w, sy = L.h / h;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, a = 0, k = 0;
+      for (let v = 0; v < sy; v++) for (let u = 0; u < sx; u++) { const j = (y * sy + v) * L.w + x * sx + u, wa = L.a[j] + 0.02; r += L.r[j] * wa; g += L.g[j] * wa; b += L.b[j] * wa; a += wa; k++; }
+      const i = y * w + x; M.r[i] = r / a; M.g[i] = g / a; M.b[i] = b / a; M.a[i] = (a - 0.02 * k) / k;
+    }
+    // the opacity scale that keeps the share of texels at or above the threshold: the (1 − coverage) quantile maps to thr
+    const s = Float32Array.from(M.a).sort(), q = s[Math.min(n - 1, Math.max(0, Math.floor((1 - cov) * n)))], k = q > 1e-4 ? thr / q : 1;
+    levels.push(out(M, Array.from(M.a, (a) => a * k)));
+    L = M; // (the next level averages the unscaled opacities: scaling compounds otherwise)
+  }
+  t.mipmaps = levels; t.generateMipmaps = false; t.minFilter = THREE.LinearMipmapLinearFilter; t.needsUpdate = true;
+}
+coverageMips(tex.leaf, 0.42); coverageMips(tex.shrub, 0.42); coverageMips(tex.needle, 0.38); coverageMips(tex.fern, 0.4); coverageMips(tex.grass, 0.35);
 tex.bark.repeat.set(1, 6);
 
 
@@ -1181,14 +1213,12 @@ function* bakeFallenSteps(keys) {
   for (const [k, v] of todo) fimpVars.set(k, v);
   fimpU.uFBlock.value.set(block / AW, block / fimpAtlas.height); fimpU.uFPad.value = pad / cpx;
   const avg = textureMeans().leaf, cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 5.5);
-  // (the foliage textures are drawn on transparent black, so at atlas size their mips are leaf colour times coverage: the
-  // colour is divided by the coverage again, or the crown comes out several times too dark)
-  const depthOut = (m, key) => { const b0 = m.onBeforeCompile; m.onBeforeCompile = (sh) => { b0?.(sh); sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', 'vec4 sdc = texture2D(map, vMapUv); diffuseColor.rgb *= sdc.rgb / max(sdc.a, 0.04); diffuseColor.a *= sdc.a;'); sh.vertexShader = 'varying float vBZ;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBZ = -mvPosition.z;'); sh.fragmentShader = 'varying float vBZ;\n' + sh.fragmentShader.replace('#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.a = 0.75 + 0.25 * clamp(3.0 - vBZ, -1.0, 1.0);'); }; m.customProgramCacheKey = () => key; return m; };
+  const depthOut = (m, key) => { const b0 = m.onBeforeCompile; m.onBeforeCompile = (sh) => { b0?.(sh); sh.vertexShader = 'varying float vBZ;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBZ = -mvPosition.z;'); sh.fragmentShader = 'varying float vBZ;\n' + sh.fragmentShader.replace('#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.a = 0.75 + 0.25 * clamp(3.0 - vBZ, -1.0, 1.0);'); }; m.customProgramCacheKey = () => key; return m; };
   let n = 0;
   for (const [k, v] of todo) {
     const cr = fallenCrown(v, cpx - 2 * pad); if (!cr) { fimpCells.set(k, null); continue; }
     const conifer = isConifer(v.sp), lt = TINT.leaf[v.sp], bt = mix3(TINT.bark[v.sp], [0.55, 0.50, 0.44], 0.3); // as logBranches colours a tree in its first months
-    const lm = depthOut(new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: 0.3, side: THREE.DoubleSide, vertexColors: true }), 'fimpBakeLeaf');
+    const lm = depthOut(new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: conifer ? 0.38 : 0.42, side: THREE.DoubleSide, vertexColors: true }), 'fimpBakeLeaf');
     { const b1 = lm.onBeforeCompile; lm.onBeforeCompile = (sh) => { b1(sh); // the crown's volume: leaves facing the view lighter than those at its rim (the card itself is lit with one normal)
       sh.vertexShader = 'varying vec3 vBN;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBN = normalMatrix * normal;');
       sh.fragmentShader = 'varying vec3 vBN;\n' + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb *= 0.5 + 0.5 * abs(normalize(vBN).z);'); }; } // (a low cut-out: at atlas size the texture's mips average needles and leaf edges far below the near threshold, and the crown would come out bare)
