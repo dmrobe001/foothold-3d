@@ -4430,7 +4430,7 @@ const sun = new THREE.DirectionalLight(new THREE.Color().setRGB(1.0, 0.93, 0.80,
 sun.shadow.camera.left = -48; sun.shadow.camera.right = 48; sun.shadow.camera.top = 48; sun.shadow.camera.bottom = -48;
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 320;
 sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
-scene.add(sun, sun.target);
+scene.add(sun, sun.target); sun.shadow.camera.layers.enable(2);
 
 // sky dome
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1200, 32, 16), new THREE.ShaderMaterial({
@@ -5362,6 +5362,10 @@ class NearBatch { // fixed-capacity instanced mesh refilled as the player moves
 // Beyond the ring, the tiles' card crowns draw them, and those hide the trees inside it (uNear), so each tree is drawn once.
 let PLANT_R = 25; const _dbs = new THREE.Vector2(); const PCLASS = [1.5, 4, 10, 20, 35, 60], PSHAPE = ['shaded', 'open', 'forked', 'one-sided'];
 const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+// Shadows: within SHADOW_R of you (the shadow map's reach) every live tree casts its grown plant's shadow, also beyond the
+// mesh ring (shadow-only meshes on layer 2, which only the sun's shadow camera draws), and the far versions cast none
+// there. So a card baked anywhere in that reach is shaded as its mesh would be: its own leaves' shadows, not a blob's.
+const SHADOW_R = 50, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
 // (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
 const cards = createCards(THREE, renderer, { lights: [sun, hemi], ring: uNear, scene, quality: settings.quality, onPage: (m) => scene.add(m) });
@@ -5374,8 +5378,8 @@ function repPatch(sh) {
     if (instanceColor.r < -0.5) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
     #endif`); // (at the end of main: other patches rewrite the projection)
 }
-function hidePatch(sh, origin, declare = false) {
-  sh.uniforms.uNear = uNear;
+function hidePatch(sh, origin, declare = false, U = uNear) {
+  sh.uniforms.uNear = U;
   sh.vertexShader = `uniform vec3 uNear;\n${declare ? 'attribute vec4 aBend;\n' : ''}` + sh.vertexShader.replace('#include <clipping_planes_vertex>', `#include <clipping_planes_vertex>
     #ifdef USE_INSTANCING
     if (distance(${origin}, uNear.xy) < uNear.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
@@ -5389,7 +5393,7 @@ function treeFoliage(map, alphaTest, near) {
 }
 function treeDepth(bend, hide) {
   const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-  m.onBeforeCompile = (sh) => { if (bend) bendPatch(sh); if (hide) hidePatch(sh, hide, hide === 'aBend.xy'); };
+  m.onBeforeCompile = (sh) => { if (bend) bendPatch(sh); if (hide) hidePatch(sh, hide, hide === 'aBend.xy', uShadowNear); }; // (far casters step aside where the grown plants cast)
   m.customProgramCacheKey = () => `treeDepth${bend}${hide}`;
   return m;
 }
@@ -5459,7 +5463,7 @@ function impostorMaterials(tex) {
   const m = foliageMaterial(tex, { alphaTest: 0.5, wind: 0.004 }), base = m.onBeforeCompile;
   m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); repPatch(sh); }; m.customProgramCacheKey = () => 'treeImp';
   const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex, alphaTest: 0.5 });
-  d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; d.customProgramCacheKey = () => 'treeImpDepth';
+  d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz', false, uShadowNear); }; d.customProgramCacheKey = () => 'treeImpDepth';
   return { leaf: m, depth: d };
 }
 // Card bakes draw each view into a small scratch target (which has a depth buffer) and copy it into its atlas: an atlas
@@ -5750,7 +5754,34 @@ function refreshPlants(px, pz, force) {
     if (v.n) { v.bark.instanceMatrix.needsUpdate = true; v.bark.instanceColor.needsUpdate = true; v.leaf.instanceColor.needsUpdate = true; v.bendA.needsUpdate = true; v.wobA.needsUpdate = true; }
   }
   uNear.value.set(px, pz, PLANT_R); shadowDirty = true;
+  refreshShadowPlants(px, pz);
   refreshRoots(px, pz);
+}
+function shadowMeshes(v, need) { // a variant's shadow-only instanced meshes (own instance attributes; layer 2: the shadow camera's only)
+  if (v.scap >= need) return;
+  if (v.sbark) { plantGroup.remove(v.sbark, v.sleaf); v.sbark.dispose(); v.sleaf.dispose(); }
+  const cap = Math.max(16, 1 << Math.ceil(Math.log2(need)));
+  const bend = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4), wob = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4);
+  const own = (geo) => { const g = new THREE.BufferGeometry(); for (const [k, a] of Object.entries(geo.attributes)) if (k !== 'aBend' && k !== 'aWob') g.setAttribute(k, a); g.setIndex(geo.index); g.setAttribute('aBend', bend); g.setAttribute('aWob', wob); g.userData.shared = true; return g; };
+  const conifer = isConifer(v.sp);
+  v.sbark = new THREE.InstancedMesh(own(v.barkGeo), treeMats.bark, cap); v.sleaf = new THREE.InstancedMesh(own(v.leafGeo), conifer ? treeMats.needle : treeMats.leaf, cap);
+  v.sleaf.instanceMatrix = v.sbark.instanceMatrix; v.sbark.customDepthMaterial = bendDepthMat; v.sleaf.customDepthMaterial = treeMats.nearFolDepth;
+  for (const m of [v.sbark, v.sleaf]) { m.layers.set(2); m.frustumCulled = false; m.castShadow = true; m.receiveShadow = false; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
+  v.scap = cap; v.sbendA = bend; v.swobA = wob; plantGroup.add(v.sbark, v.sleaf);
+}
+function refreshShadowPlants(px, pz) { // the trees between the ring and SHADOW_R: their grown plants, for the shadow map only
+  const R1 = PLANT_R * PLANT_R, R2 = SHADOW_R * SHADOW_R, pick = [];
+  const c0 = Math.floor((px - SHADOW_R + HALF) / 16), c1 = Math.floor((px + SHADOW_R + HALF) / 16), d0 = Math.floor((pz - SHADOW_R + HALF) / 16), d1 = Math.floor((pz + SHADOW_R + HALF) / 16);
+  for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) { const q = (r.x - px) ** 2 + (r.z - pz) ** 2; if (q >= R1 && q < R2 && !r.custom && r.v.cast) pick.push(r); }
+  for (const v of plantLib.values()) v.sn = 0;
+  for (const r of pick) r.v.sn++;
+  for (const v of plantLib.values()) { if (v.sn) shadowMeshes(v, v.sn); v.sfill = 0; }
+  for (const r of pick) { const v = r.v, i = v.sfill++; v.sbark.instanceMatrix.array.set(r.m, i * 16); v.sbendA.array.set(r.bend, i * 4); v.swobA.array.set(r.wob, i * 4); }
+  for (const v of plantLib.values()) if (v.sbark) {
+    v.sbark.count = v.sleaf.count = v.sn; v.sbark.visible = v.sleaf.visible = v.sn > 0;
+    if (v.sn) { v.sbark.instanceMatrix.needsUpdate = true; v.sbendA.needsUpdate = true; v.swobA.needsUpdate = true; }
+  }
+  uShadowNear.value.set(px, pz, SHADOW_R);
 }
 
 // ---- roots: grown per tree from its own site (soil, slope, wetness, rock), so they follow the ground it stands on.
