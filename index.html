@@ -176,6 +176,7 @@
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
     <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Cards baked from where you stand</option><option value="0">Old far versions (library cards, reduced meshes)</option></select></label>
     <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
+    <label for="qPool">Card memory<select id="qPool"><option value="5" selected>80 MB</option><option value="10">160 MB</option><option value="15">240 MB</option><option value="20">320 MB</option></select></label>
     <label for="qCardR">Cards out to<select id="qCardR"><option value="50">50 m</option><option value="71">71 m</option><option value="100">100 m</option><option value="120" selected>120 m</option></select></label>
     <label for="qFoliage">Foliage<select id="qFoliage"><option value="1">Shown</option><option value="0">Hidden (wood, rock and ground only)</option></select></label>
     <label for="qBodyCol">Body collisions<select id="qBodyCol"><option value="1">On</option><option value="0">Off (walk on the ground through everything)</option></select></label>
@@ -185,7 +186,7 @@
     <label for="qPR">Resolution<select id="qPR"><option value="auto">Default</option><option value="1">1× pixels</option><option value="0.75">0.75× pixels</option><option value="0.5">0.5× pixels</option></select></label>
   </div>
   <label class="check"><input type="checkbox" id="qWalk" checked> Walk during the benchmark (catches the stalls you feel when moving)</label>
-  <div class="actions"><button class="btn primary" id="bBench" type="button">Run benchmark (~1 min)</button><button class="btn" id="bBake" type="button">Bake benchmark (~10 s)</button><button class="btn" id="bPerfCopy" type="button">Copy report</button></div>
+  <div class="actions"><button class="btn primary" id="bBench" type="button">Run benchmark (~1 min)</button><button class="btn" id="bBake" type="button">Bake benchmark (~10 s)</button><button class="btn" id="bMem" type="button">Memory test (until it fails)</button><button class="btn" id="bPerfCopy" type="button">Copy report</button></div>
   <textarea id="perfOut" readonly></textarea>
 </section>
 

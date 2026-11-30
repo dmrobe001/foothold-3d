@@ -169,6 +169,7 @@
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
     <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Cards baked from where you stand</option><option value="0">Old far versions (library cards, reduced meshes)</option></select></label>
     <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
+    <label for="qPool">Card memory<select id="qPool"><option value="5" selected>80 MB</option><option value="10">160 MB</option><option value="15">240 MB</option><option value="20">320 MB</option></select></label>
     <label for="qCardR">Cards out to<select id="qCardR"><option value="50">50 m</option><option value="71">71 m</option><option value="100">100 m</option><option value="120" selected>120 m</option></select></label>
     <label for="qFoliage">Foliage<select id="qFoliage"><option value="1">Shown</option><option value="0">Hidden (wood, rock and ground only)</option></select></label>
     <label for="qBodyCol">Body collisions<select id="qBodyCol"><option value="1">On</option><option value="0">Off (walk on the ground through everything)</option></select></label>
@@ -178,7 +179,7 @@
     <label for="qPR">Resolution<select id="qPR"><option value="auto">Default</option><option value="1">1× pixels</option><option value="0.75">0.75× pixels</option><option value="0.5">0.5× pixels</option></select></label>
   </div>
   <label class="check"><input type="checkbox" id="qWalk" checked> Walk during the benchmark (catches the stalls you feel when moving)</label>
-  <div class="actions"><button class="btn primary" id="bBench" type="button">Run benchmark (~1 min)</button><button class="btn" id="bBake" type="button">Bake benchmark (~10 s)</button><button class="btn" id="bPerfCopy" type="button">Copy report</button></div>
+  <div class="actions"><button class="btn primary" id="bBench" type="button">Run benchmark (~1 min)</button><button class="btn" id="bBake" type="button">Bake benchmark (~10 s)</button><button class="btn" id="bMem" type="button">Memory test (until it fails)</button><button class="btn" id="bPerfCopy" type="button">Copy report</button></div>
   <textarea id="perfOut" readonly></textarea>
 </section>
 
@@ -10427,7 +10428,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
     const f = fieldAt(player.x, player.z);
     if (W.gym) $('hudHere').textContent = gymStatus(); else $('hudHere').textContent = `elev ${ground(player.x, player.z).toFixed(0)} m · slope ${Math.round(Math.atan(f.sl) * 57.3)}° · sky ${Math.round(f.L * 100)}% · wet ${f.wet.toFixed(2)}`;
     if (!$('pMap').hidden) drawMapTop();
-    if (!$('pPerf').hidden) $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}`;
+    if (!$('pPerf').hidden) $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`;
   }
 }
 
@@ -10503,15 +10504,15 @@ plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
-  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value;
+  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value;
   sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR']) $(id).addEventListener('change', applyPerfOpt);
-function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}`; } }
+for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool']) $(id).addEventListener('change', applyPerfOpt);
+function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
 addEventListener('keydown', (e) => { if (e.code === 'KeyP' && !keyTarget(e)) perfPanel(); });
@@ -10523,7 +10524,7 @@ screen   ${innerWidth}×${innerHeight} css px · devicePixelRatio ${devicePixelR
 world    ${W.gym ? 'gym' : `seed ${W.seed} · ${W.age} yr · ${W.opt.moisture} · ${W.opt.storms} · ${W.opt.geology}`} · at ${player.x.toFixed(0)}, ${player.z.toFixed(0)}`;
 }
 $('bPerfCopy').addEventListener('click', async () => {
-  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}\n\n${cardsReport()}\n\n${gpuMemReport()}`;
+  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}\n\n${cardsReport()}\n\n${gpuMemReport()}${memTestNote() ? `\n${memTestNote()}` : ''}`;
   $('perfOut').value = txt;
   try { await navigator.clipboard.writeText(txt); $('bPerfCopy').textContent = 'Copied'; } catch (e) { $('perfOut').select(); $('bPerfCopy').textContent = 'Select and copy'; }
   setTimeout(() => { $('bPerfCopy').textContent = 'Copy report'; }, 2000);
@@ -10597,6 +10598,48 @@ async function bakeBenchmark(log) {
   }
   return lines.join('\n');
 }
+// Graphics memory test: a web page cannot ask the device how much graphics memory it has, so this finds out the hard
+// way. It keeps adding 16 MB textures (each drawn into, so the memory is really taken, not only promised) until the
+// browser refuses one, the graphics context is lost, or you stop it. Each step is saved on the device first, so if the
+// app crashes the next load still says how far it got.
+const MEMTEST_KEY = 'foothold.memtest';
+function memTestNote() {
+  let r = null; try { r = JSON.parse(localStorage.getItem(MEMTEST_KEY) || 'null'); } catch (e) { /* ignore */ }
+  if (!r) return '';
+  const how = r.end || 'the page or app stopped (a crash, if you did not leave it)';
+  return `last memory test: reached ${r.mb} MB of test textures on top of ${r.base} MB already in use (total ${r.mb + r.base} MB) · ended: ${how} · ${new Date(r.t).toLocaleString()}`;
+}
+let memTest = null;
+$('bMem').addEventListener('click', async () => {
+  if (memTest) { memTest.stop = true; return; }
+  if (!confirm('This keeps taking graphics memory until something fails. The app may freeze or close; the result is saved and shown here next time. Start?')) return;
+  const was = running; running = false; memTest = { stop: false, targets: [] }; $('bMem').textContent = 'Stop memory test';
+  const gl = renderer.getContext(), T = gpuMem.totals(), base = Math.round((T.buffers + T.textures + T.renderbuffers + T.canvas) / 1048576);
+  const save = (mb, end) => { try { localStorage.setItem(MEMTEST_KEY, JSON.stringify({ mb, base, end, t: Date.now() })); } catch (e) { /* ignore */ } };
+  let lost = false; const onLost = () => { lost = true; }; canvas.addEventListener('webglcontextlost', onLost);
+  let mb = 0, end = null; save(0, null);
+  const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(), prt = renderer.getRenderTarget();
+  try {
+    while (!memTest.stop) {
+      const rt = new THREE.WebGLRenderTarget(2048, 2048, { depthBuffer: false, generateMipmaps: false });
+      renderer.setRenderTarget(rt); renderer.setClearColor(new THREE.Color(Math.random(), Math.random(), Math.random()), 1); renderer.clear(true, false, false);
+      const px = new Uint8Array(4); renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, px); // (waits for the GPU: the memory is really in use)
+      const err = gl.getError();
+      if (lost || gl.isContextLost()) { end = 'the graphics context was lost'; break; }
+      if (err === gl.OUT_OF_MEMORY) { end = 'the browser said out of memory'; rt.dispose(); break; }
+      memTest.targets.push(rt); mb += 16; save(mb, null);
+      $('perfLive').textContent = `memory test: ${mb} MB of test textures on top of ${base} MB (total ${mb + base} MB) · tap Stop to end`;
+      renderer.setRenderTarget(prt); renderer.setClearColor(pc, pa); renderer.render(scene, camera); // (the game still drawn, so a slowdown shows)
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (!end) end = 'stopped by you';
+  } catch (e) { end = `error: ${e.message}`; }
+  save(mb, end);
+  for (const rt of memTest.targets) rt.dispose();
+  renderer.setRenderTarget(prt); renderer.setClearColor(pc, pa); canvas.removeEventListener('webglcontextlost', onLost);
+  memTest = null; $('bMem').textContent = 'Memory test (until it fails)'; running = was;
+  $('perfLive').textContent = memTestNote();
+});
 $('bBake').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBake').disabled = true; const was = running; running = false;
   try { const txt = await bakeBenchmark((t) => { $('perfLive').textContent = t; }); $('perfOut').value = `${perfHeader()}\n\n${txt}\n\n${gpuMemReport()}`; }
@@ -10625,7 +10668,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
