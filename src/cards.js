@@ -125,18 +125,25 @@ export function createCards(THREE, renderer, env) {
         uniform sampler2D uPage; uniform mat4 projectionMatrix; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
         #include <fog_pars_fragment>
         void main() {
-          // bilinear over the four nearest texels, empty ones left out (so edges keep their colour and depth, not the
-          // background's); the card's own rectangle only
+          // bilinear over the four nearest texels, each weighted by how much of it the object covers (so edges keep their
+          // colour and depth, not the background's); the card's own rectangle only. A texel's alpha holds its coverage (in
+          // eighths) and its depth (31 steps): 0 is empty.
           vec2 p = vTex - 0.5, f = fract(p); ivec2 i0 = ivec2(floor(p)), lo = ivec2(vT.xy), hi = ivec2(vT.xy + vT.zw) - 1;
-          vec4 acc = vec4(0.0); float wsum = 0.0;
+          vec3 col = vec3(0.0); float cov = 0.0, dep = 0.0; bool part = false;
           for (int k = 0; k < 4; k++) {
             ivec2 o = ivec2(k & 1, k >> 1); vec4 s = texelFetch(uPage, clamp(i0 + o, lo, hi), 0);
             float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
-            if (s.a > 0.25) { acc += w * s; wsum += w; }
+            int a8 = int(s.a * 255.0 + 0.5); if (a8 == 0) continue;
+            float c = float((a8 >> 5) + 1) / 8.0, wc = w * c; part = part || c < 1.0;
+            col += wc * s.rgb; cov += wc; dep += wc * (float((a8 & 31) - 1) / 15.0 - 1.0);
           }
-          if (wsum < 0.5) discard;
-          acc /= wsum;
-          float dz = (acc.a - 0.75) * 4.0 * vE.w; // how far behind (+) or in front of the card plane, along the bake axis
+          // a texel the object only partly covers (seen from further than its texels are fine) keeps that share of its
+          // pixels, chosen by a pattern fixed to the card (so it moves with the object, not with the screen)
+          float th = 0.5;
+          if (part) { uvec2 q = uvec2(floor(vTex * 4.0)); uint h = q.x * 1664525u ^ q.y * 22695477u; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; th = (float(h & 0xffffu) + 0.5) / 65536.0; }
+          if (cov < th || cov <= 0.0) discard;
+          vec4 acc = vec4(col / cov, 0.0);
+          float dz = dep / cov * vE.w; // how far behind (+) or in front of the card plane, along the bake axis
           vec3 P = vE.xyz + (vQ - vE.xyz) * (1.0 + dz / vO.w); // the baked surface point, on the ray it was seen along
           vec4 cp = projectionMatrix * viewMatrix * vec4(P, 1.0); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
           gl_FragColor = vec4(pow(acc.rgb, vec3(2.2)) * 3.0, 1.0);
@@ -154,6 +161,21 @@ export function createCards(THREE, renderer, env) {
 
   // ---------------------------------------------------------------- baking
   const bakeScene = new THREE.Scene(); bakeScene.matrixWorldAutoUpdate = true;
+  const downU = { uSrc: { value: null }, uM: { value: 1 }, uOrigin: { value: new THREE.Vector2() } };
+  const downScene = new THREE.Scene(), downQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+    uniforms: downU, depthTest: false, depthWrite: false, blending: THREE.NoBlending, toneMapped: false,
+    vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+    fragmentShader: `uniform sampler2D uSrc; uniform int uM; uniform vec2 uOrigin;
+      void main() {
+        ivec2 o = ivec2(gl_FragCoord.xy - uOrigin) * uM; vec3 c = vec3(0.0); float d = 0.0, n = 0.0;
+        for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) { if (i >= uM || j >= uM) continue; vec4 s = texelFetch(uSrc, o + ivec2(i, j), 0); if (s.a > 0.25) { c += pow(s.rgb, vec3(2.2)); d += s.a; n += 1.0; } }
+        float cov = n / float(uM * uM); int c8 = int(round(cov * 8.0)); // (to the nearest eighth: rounding up thickened sparse foliage)
+        if (n == 0.0 || c8 == 0) { gl_FragColor = vec4(0.0); return; }
+        int c3 = clamp(c8 - 1, 0, 7), d5 = clamp(int(round(((d / n - 0.75) * 2.0 + 0.5) * 30.0)) + 1, 1, 31);
+        gl_FragColor = vec4(pow(c / n, vec3(1.0 / 2.2)), float(c3 * 32 + d5) / 255.0);
+      }`,
+  }));
+  downQuad.frustumCulled = false; downScene.add(downQuad);
   const bakeCam = new THREE.PerspectiveCamera();
   const bakeU = { uCardBake: { value: new THREE.Vector4(1, 100, 50, 10) } };
   const bakeMats = new Map(); // material -> its bake twin: the same program but for depth (and a wide range) in the output
@@ -207,7 +229,9 @@ export function createCards(THREE, renderer, env) {
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
     // render the object alone into the scratch target, then copy it into its slot
-    if (!scratch || scratch.width < w || scratch.height < h) { const W2 = Math.max(w, scratch?.width || 0, 256), H2 = Math.max(h, scratch?.height || 0, 256); scratch?.dispose(); scratch = new THREE.WebGLRenderTarget(W2, H2, { generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }); }
+    // supersampled when its texels are coarser than the screen's pixels, so its coverage of each texel is known
+    const kd = w / Math.max(1e-6, (r - l) * f); let m = Math.max(1, Math.min(4, Math.ceil(0.999 / kd))); while (m > 1 && Math.max(w, h) * m > 2048) m--;
+    if (!scratch || scratch.width < w * m || scratch.height < h * m) { const W2 = Math.max(w * m, scratch?.width || 0, 256), H2 = Math.max(h * m, scratch?.height || 0, 256); scratch?.dispose(); scratch = new THREE.WebGLRenderTarget(W2, H2, { generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }); }
     bakeCam.position.copy(eye); bakeCam.up.copy(_up); bakeCam.lookAt(c); bakeCam.updateMatrixWorld(true);
     bakeCam.projectionMatrix.makePerspective(l * zn, r * zn, t * zn, b * zn, zn, zf); bakeCam.projectionMatrixInverse.copy(bakeCam.projectionMatrix).invert();
     bakeU.uCardBake.value.set(zn, zf, Dc, Math.max(Dc - zn, zf - Dc, 0.05));
@@ -218,11 +242,13 @@ export function createCards(THREE, renderer, env) {
       const gb = s.geometry.attributes.aBend, gw = s.geometry.attributes.aWob; gb.array.set(p.bend || [0, 0, 0, 0]); gw.array.set(p.wob || [0, 1, 0, 1]); gb.needsUpdate = gw.needsUpdate = true;
       bakeScene.add(s); meshes.push(s);
     }
-    scratch.scissorTest = false; scratch.viewport.set(0, 0, w, h); renderer.setRenderTarget(scratch); renderer.clear(true, true, false);
+    scratch.scissorTest = false; scratch.viewport.set(0, 0, w * m, h * m); renderer.setRenderTarget(scratch); renderer.clear(true, true, false);
     renderer.render(bakeScene, bakeCam);
     for (const s of meshes) bakeScene.remove(s);
-    const gl = renderer.getContext(); renderer.state.bindTexture(gl.TEXTURE_2D, renderer.properties.get(slot.pg.rt.texture).__webglTexture);
-    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, slot.x, slot.y, 0, 0, w, h);
+    // into its slot: each texel from its m × m samples (coverage, the mean colour and depth of the covered ones)
+    downU.uSrc.value = scratch.texture; downU.uM.value = m; downU.uOrigin.value.set(slot.x, slot.y);
+    const prt = slot.pg.rt; prt.viewport.set(slot.x, slot.y, w, h); prt.scissor.set(slot.x, slot.y, w, h); prt.scissorTest = true; renderer.setRenderTarget(prt);
+    renderer.render(downScene, bakeCam); prt.scissorTest = false;
     // the card: its plane through the centre, square to the bake axis, and where it is in the pool
     const pg = slot.pg, inst = old && old.slot === slot ? old.inst : instIndex(pg), A = pg.attrs, j = inst * 4;
     A.aE.array.set([eye.x, eye.y, eye.z, Math.max(Dc - zn, zf - Dc, 0.05)], j);
@@ -245,10 +271,11 @@ export function createCards(THREE, renderer, env) {
   // are actually seen (the feedback pass of virtual texturing). A card gets k·√φ texels per pixel, φ the seen share of
   // what it covers, at least k/4; a card never measured takes the mean φ measured at its distance.
   const FB_EVERY = 30, FB_SCALE = 4, FILL0 = 0.12;
-  const fb = { rt: null, pbo: null, sync: null, buf: null, w: 0, h: 0, at: -1e9, eye: new THREE.Vector3(), f: 1, frame: 0, ms: 0, bins: new Float32Array(16), binN: new Float32Array(16), n: 0 };
+  const fb = { every: FB_EVERY, rt: null, pbo: null, sync: null, buf: null, w: 0, h: 0, at: -1e9, eye: new THREE.Vector3(), f: 1, frame: 0, ms: 0, bins: new Float32Array(16), binN: new Float32Array(16), n: 0 };
   function priorPhi(d) { const i = Math.min(15, Math.floor(d / 10)); return fb.binN[i] > 3 ? fb.bins[i] / fb.binN[i] : 0.25; } // (before any measurement: a quarter)
   function qOf(rec, px, d) {
     if (px < 48) return 1; // small on screen: cheap at full resolution, and too few feedback pixels to judge
+    if (d < env.ring.value.z + 10) return 1; // near the mesh ring, where card and mesh swap: full resolution
     const phi = rec.phi ?? priorPhi(d); return Math.min(1, Math.max(0.25, Math.sqrt(phi)));
   }
   const idMats = new Map();
@@ -400,5 +427,5 @@ export function createCards(THREE, renderer, env) {
   function memory() { return pages.length * PAGE * PAGE * 4; }
   function records() { const out = []; for (const a of cells.values()) out.push(...a); return out; }
   function clear() { for (const a of cells.values()) for (const r of a) { release(r); setShown(r, false); } cells.clear(); active = []; activeAt.x = Infinity; stats.records = 0; }
-  return { S, stats, fb, quality, add, remove, update, pages, memory, records, popMetric, clear, bakeNow: (rec, camera, viewH) => { lightsIn(); const pRT = renderer.getRenderTarget(); const ok = bake(rec, camera.getWorldPosition(new THREE.Vector3()), viewH / (camera.fov * Math.PI / 180)); lightsOut(); renderer.setRenderTarget(pRT); return ok; }, get active() { return active; } };
+  return { S, stats, fb, usage, quality, add, remove, update, pages, memory, records, popMetric, clear, bakeNow: (rec, camera, viewH) => { const pRT = renderer.getRenderTarget(), pAuto = renderer.autoClear, pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(); renderer.autoClear = false; renderer.setClearColor(0x000000, 0); lightsIn(); const ok = bake(rec, camera.getWorldPosition(new THREE.Vector3()), viewH / (camera.fov * Math.PI / 180)); lightsOut(); renderer.setRenderTarget(pRT); renderer.autoClear = pAuto; renderer.setClearColor(pc, pa); return ok; }, get active() { return active; } };
 }

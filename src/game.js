@@ -81,6 +81,7 @@ function gpuMemReport() {
   if (typeof impAtlas !== 'undefined') add('distant tree cards', impAtlas?.texture);
   if (typeof fimpAtlas !== 'undefined') add('fallen crown cards', fimpAtlas?.texture);
   add('shadow map', sun.shadow.map?.texture);
+  if (typeof cards !== 'undefined') { const b = sum0(cards.pages.map((pg) => gpuMem.of(pg.rt.texture))); if (b) named.push(['object cards', b]); }
   if (typeof fieldWins !== 'undefined' && fieldWins) for (const [k, w] of Object.entries(fieldWins)) add(`ground field ${k}`, w.tex);
   for (const [k, t] of Object.entries(tex)) add(`texture ${k}`, t);
   named.sort((a, b) => b[1] - a[1]);
@@ -6104,7 +6105,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
     const f = fieldAt(player.x, player.z);
     if (W.gym) $('hudHere').textContent = gymStatus(); else $('hudHere').textContent = `elev ${ground(player.x, player.z).toFixed(0)} m · slope ${Math.round(Math.atan(f.sl) * 57.3)}° · sky ${Math.round(f.L * 100)}% · wet ${f.wet.toFixed(2)}`;
     if (!$('pMap').hidden) drawMapTop();
-    if (!$('pPerf').hidden) $('perfLive').textContent = `${perfSummary(120)}\n${gpuMemReport()}`;
+    if (!$('pPerf').hidden) $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}`;
   }
 }
 
@@ -6161,6 +6162,14 @@ function perfStats(frames) { // over the last `frames` frames
     gpu: q(cols[8], 0.5), gpuShadow: q(gS, 0.5), gpuPlain: q(gN, 0.5) };
 }
 const f1 = (v) => (Number.isNaN(v) ? '—' : v.toFixed(1));
+function cardsReport() { // the card cache (src/cards.js): what it holds and what keeping it up to date costs
+  const st = cards.stats, S = cards.S, v = st.vis || [];
+  if (!S.on) return 'object cards: off (old far versions)';
+  const seen = [[2, '20–30'], [3, '30–40'], [5, '50–60'], [8, '80–90'], [11, '110–120']].filter(([i]) => v[i] != null).map(([i, l]) => `${l} m ${Math.round(v[i] * 100)}%`).join(' · ');
+  return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · k ${S.k} · out to ${S.cardR} m
+  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · bake CPU ${st.bakeMs.toFixed(2)} ms/frame · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB · evicted ${st.evicted} · no room ${st.failed}
+  seen share of each object (feedback, every ${cards.fb.every} frames, ${cards.fb.ms.toFixed(1)} ms): ${seen || 'not measured yet'}`;
+}
 function perfSummary(frames) {
   const s = perfStats(frames);
   return `frame   median ${f1(s.med)} ms (${Math.round(1000 / s.med)} fps) · 95% ${f1(s.p95)} · worst ${f1(s.max)}
@@ -6172,14 +6181,15 @@ plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
+  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.quality(settings.quality); if ($('qK').value !== 'auto') cards.S.k = +$('qK').value; cards.S.cardR = +$('qCardR').value;
   sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol']) $(id).addEventListener('change', applyPerfOpt);
-function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${gpuMemReport()}`; } }
+for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qK', 'qCardR']) $(id).addEventListener('change', applyPerfOpt);
+function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
 addEventListener('keydown', (e) => { if (e.code === 'KeyP' && !keyTarget(e)) perfPanel(); });
@@ -6191,7 +6201,7 @@ screen   ${innerWidth}×${innerHeight} css px · devicePixelRatio ${devicePixelR
 world    ${W.gym ? 'gym' : `seed ${W.seed} · ${W.age} yr · ${W.opt.moisture} · ${W.opt.storms} · ${W.opt.geology}`} · at ${player.x.toFixed(0)}, ${player.z.toFixed(0)}`;
 }
 $('bPerfCopy').addEventListener('click', async () => {
-  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}\n\n${gpuMemReport()}`;
+  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}\n\n${cardsReport()}\n\n${gpuMemReport()}`;
   $('perfOut').value = txt;
   try { await navigator.clipboard.writeText(txt); $('bPerfCopy').textContent = 'Copied'; } catch (e) { $('perfOut').select(); $('bPerfCopy').textContent = 'Select and copy'; }
   setTimeout(() => { $('bPerfCopy').textContent = 'Copy report'; }, 2000);
@@ -6292,7 +6302,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qK', 'qCardR'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
@@ -6400,8 +6410,8 @@ window.foothold = {
   loco: { stemAt, stemUnder, assess, grade, holdsNear, placeContact, stability, quadAllows, limbAt, GAIT4, TRACTION, get need() { return body.need; }, get q() { return body.q; } }, col: { topOf, supportAt, ceilingAt, duckPosture, saplings: () => saplingCells, steerAround, stemPushOut, stemObstacles, footSupport, supportGrad, slopeAt, trunkHit, solids: () => solids }, rig,
   pause() { running = false; },
   gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }), bakeBenchmark: () => bakeBenchmark(() => {}),
-  truth(R) { // a reference: every grown tree and full mesh out to R (or back to normal with R = 0)
-    tilesAllHi = R > 0; PLANT_R = R > 0 ? R : +$('qRing').value; plantNear.cx = 1e9; refreshPlants(player.x, player.z, true); updateTiles(); },
+  truth(R, allHi = true) { // a reference: every grown tree (and every tile's full meshes) out to R (or back to normal with R = 0)
+    tilesAllHi = R > 0 && allHi; PLANT_R = R > 0 ? R : +$('qRing').value; plantNear.cx = 1e9; refreshPlants(player.x, player.z, true); updateTiles(); },
   frameAt(x, z, yaw, pitch) { player.x = x; player.z = z; player.yaw = yaw; player.pitch = pitch; player.eye = ground(x, z) + 1.65; if (body.eye) Object.assign(body.eye, { x, y: player.eye, z }); refreshNear(x, z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); },
   cards, cardsStep() { cards.update(camera, renderer.getDrawingBufferSize(_dbs).y); }, uNear, player: () => player, camera: () => camera, renderer: () => renderer,
   fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)

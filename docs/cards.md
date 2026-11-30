@@ -1,6 +1,6 @@
 # Distant objects as cards baked from where you stand: implementation plan
 
-Status: plan, not built. Main stays on Version 80 until this replaces the current cards in the preview.
+Status: built (phases 0–6, first pass), on the preview branch. See "As built" at the end for what changed from this plan and the measurements.
 
 ## The problem
 
