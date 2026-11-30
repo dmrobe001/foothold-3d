@@ -168,7 +168,7 @@
     <label for="qShadow">Shadows<select id="qShadow"><option value="1">Every frame</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame</option><option value="0">Off</option></select></label>
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
     <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Cards baked from where you stand</option><option value="0">Old far versions (library cards, reduced meshes)</option></select></label>
-    <label for="qEps">Card error before it is baked again<select id="qEps"><option value="0.5">0.5 pixel</option><option value="1" selected>1 pixel</option><option value="2">2 pixels</option><option value="4">4 pixels</option></select></label>
+    <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
     <label for="qK">Card texels per seen pixel<select id="qK"><option value="auto" selected>Default (1 high quality, ½ low)</option><option value="1">1</option><option value="0.5">½</option><option value="0.25">¼</option></select></label>
     <label for="qCardR">Cards out to<select id="qCardR"><option value="60">60 m</option><option value="120" selected>120 m</option></select></label>
     <label for="qFoliage">Foliage<select id="qFoliage"><option value="1">Shown</option><option value="0">Hidden (wood, rock and ground only)</option></select></label>
@@ -3851,7 +3851,7 @@ const GEN_WORKER_SOURCE = "// Foothold world generation: terrain + hydrology + a
 // No three.js import: the game passes its THREE in, so the bundle and the module page share one copy.
 function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
-  const S = { eps: 1, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
+  const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
     Object.assign(S, q === 'high' ? { k: 1, maxBakes: 12, maxTex: 1024, maxPages: 4 } : { k: 0.5, maxBakes: 6, maxTex: 512, maxPages: 2 });
   }
@@ -3889,12 +3889,13 @@ function createCards(THREE, renderer, env) {
   // the far representation is hidden by a negative instance colour (its colour material collapses such instances; its
   // shadow pass reads no colour, so the far version still casts the object's shadow)
   const dirty = new Set();
+  function flushDirty() { for (const C of dirty) { if (C.updateRanges.length >= 64) C.clearUpdateRanges(); C.needsUpdate = true; } dirty.clear(); }
   function setShown(rec, on) {
     if (rec.shown === on) return; rec.shown = on;
     for (const I of farOf(rec)) {
       const C = I.mesh.instanceColor; if (!C) continue; const A = C.array, j = I.i * 3;
       if (on) { if (A[j] >= 0) { I.saved = [A[j], A[j + 1], A[j + 2]]; A[j] = -1; } } else if (A[j] < 0) { const s = I.saved || [1, 1, 1]; A[j] = s[0]; A[j + 1] = s[1]; A[j + 2] = s[2]; }
-      dirty.add(C);
+      if (C.updateRanges.length < 64) C.addUpdateRange(j, 3); dirty.add(C); // (only what changed is uploaded; past 64 changes, the whole buffer)
     }
   }
 
@@ -3956,8 +3957,12 @@ function createCards(THREE, renderer, env) {
         varying vec3 vQ; varying vec2 vTex; flat out vec4 vE; flat out vec4 vO; flat out vec4 vT;
         #include <fog_pars_vertex>
         void main() {
-          vec3 Q = aO.xyz + aR.xyz * (aR.w + uv.x * aS.x) + aU.xyz * (aU.w + uv.y * aS.y);
-          vQ = Q; vTex = aT.xy + uv * aT.zw; vE = aE; vO = aO; vT = aT;
+          // between bakes the card turns about the object's centre to face you (the rotation taking the bake's line of sight
+          // to yours), with the eye it was baked from turned alongside, so the depth of each texel stays along its own ray
+          vec3 C = aO.xyz, f0 = normalize(C - aE.xyz), f1 = normalize(C - cameraPosition), v = cross(f0, f1); float cs = dot(f0, f1);
+          mat3 K = mat3(0.0, v.z, -v.y, -v.z, 0.0, v.x, v.y, -v.x, 0.0), Rm = cs > -0.9 ? mat3(1.0) + K + K * K / (1.0 + cs) : mat3(1.0);
+          vec3 Q = C + Rm * (aR.xyz * (aR.w + uv.x * aS.x) + aU.xyz * (aU.w + uv.y * aS.y));
+          vQ = Q; vTex = aT.xy + uv * aT.zw; vE = vec4(C + Rm * (aE.xyz - C), aE.w); vO = aO; vT = aT;
           vec4 mvPosition = viewMatrix * vec4(Q, 1.0); gl_Position = projectionMatrix * mvPosition;
           if (aT.z <= 0.0 || distance(aS.zw, uRing.xy) < uRing.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); // a free slot, or the object is a mesh now
           #include <fog_vertex>
@@ -3970,18 +3975,19 @@ function createCards(THREE, renderer, env) {
           // colour and depth, not the background's); the card's own rectangle only. A texel's alpha holds its coverage (in
           // eighths) and its depth (31 steps): 0 is empty.
           vec2 p = vTex - 0.5, f = fract(p); ivec2 i0 = ivec2(floor(p)), lo = ivec2(vT.xy), hi = ivec2(vT.xy + vT.zw) - 1;
-          vec3 col = vec3(0.0); float cov = 0.0, dep = 0.0; bool part = false;
+          vec3 col = vec3(0.0); float cov = 0.0, dep = 0.0, cmax = 0.0;
           for (int k = 0; k < 4; k++) {
             ivec2 o = ivec2(k & 1, k >> 1); vec4 s = texelFetch(uPage, clamp(i0 + o, lo, hi), 0);
             float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
             int a8 = int(s.a * 255.0 + 0.5); if (a8 == 0) continue;
-            float c = float((a8 >> 5) + 1) / 8.0, wc = w * c; part = part || c < 1.0;
+            float c = float((a8 >> 5) + 1) / 8.0, wc = w * c; cmax = max(cmax, c);
             col += wc * s.rgb; cov += wc; dep += wc * (float((a8 & 31) - 1) / 15.0 - 1.0);
           }
-          // a texel the object only partly covers (seen from further than its texels are fine) keeps that share of its
-          // pixels, chosen by a pattern fixed to the card (so it moves with the object, not with the screen)
+          // an edge (any of the four texels at least half covered) is cut at half coverage: clean, like the mesh's. Only where
+          // every texel is mostly empty (sparse twigs and leaves, finer than the texels) does each keep its share of
+          // pixels, chosen by a pattern fixed to the card
           float th = 0.5;
-          if (part) { uvec2 q = uvec2(floor(vTex * 4.0)); uint h = q.x * 1664525u ^ q.y * 22695477u; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; th = (float(h & 0xffffu) + 0.5) / 65536.0; }
+          if (cmax < 0.5) { uvec2 q = uvec2(floor(vTex * 4.0)); uint h = q.x * 1664525u ^ q.y * 22695477u; h ^= h >> 13; h *= 0x5bd1e995u; h ^= h >> 15; th = (float(h & 0xffffu) + 0.5) / 65536.0; }
           if (cov < th || cov <= 0.0) discard;
           vec4 acc = vec4(col / cov, 0.0);
           float dz = dep / cov * vE.w; // how far behind (+) or in front of the card plane, along the bake axis
@@ -4026,6 +4032,7 @@ function createCards(THREE, renderer, env) {
     b.onBeforeCompile = (sh, r) => {
       if (base) base.call(mat, sh, r);
       sh.uniforms.uCardBake = bakeU.uCardBake;
+      if (sh.uniforms.uWind) sh.uniforms.uWind = { value: 0 }; // baked at rest: a card holding one moment of the sway steps with every bake
       sh.fragmentShader = 'uniform vec4 uCardBake;\n' + sh.fragmentShader.replace('#include <dithering_fragment>', `#include <dithering_fragment>
         { float zn = gl_FragCoord.z * 2.0 - 1.0, n = uCardBake.x, fa = uCardBake.y, vz = 2.0 * n * fa / (fa + n - zn * (fa - n));
           gl_FragColor = vec4(pow(clamp(gl_FragColor.rgb / 3.0, 0.0, 1.0), vec3(1.0 / 2.2)), 0.75 + 0.25 * clamp((vz - uCardBake.z) / uCardBake.w, -1.0, 1.0)); }`);
@@ -4060,7 +4067,7 @@ function createCards(THREE, renderer, env) {
     zn = Math.max(0.05, zn * 0.98); zf *= 1.02;
     // its size: k texels per screen pixel, the largest side capped (and halved while the pool has no room)
     const q = qOf(rec, Math.max(r - l, t - b) * f, Dc);
-    let w = Math.ceil((r - l) * f * S.k * q), h = Math.ceil((t - b) * f * S.k * q); const big = Math.max(w, h); if (big > S.maxTex) { w = Math.ceil(w * S.maxTex / big); h = Math.ceil(h * S.maxTex / big); }
+    let w = Math.ceil((r - l) * f * S.k * q * 1.3), h = Math.ceil((t - b) * f * S.k * q * 1.3); const big = Math.max(w, h); if (big > S.maxTex) { w = Math.ceil(w * S.maxTex / big); h = Math.ceil(h * S.maxTex / big); }
     w = Math.max(4, Math.min(w, S.maxTex)); h = Math.max(4, Math.min(h, S.maxTex));
     let slot = null; const old = rec.card;
     if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
@@ -4198,18 +4205,18 @@ function createCards(THREE, renderer, env) {
       const ep = s / 2 * Math.atan2(sinT, dot);
       // resolution: the texels its long side should have now (k per seen screen pixel, the cap) against what it has
       const px = r.card.pxb * r.card.Db / d, want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, px, d) * px)), ratio = r.card.Lb / want;
-      let e = ep / S.eps; if (ratio < 0.67) e = Math.max(e, 1 + Math.log(1 / ratio));
+      let e = ep / S.eps; if (ratio < 0.75) e = Math.max(e, 1 + Math.log(1 / ratio)); // (baked 1.3× finer than needed, so walking up to it is a while before it needs more)
       if (vis) { if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } // (out of view: left as it is until seen)
       else pr = 0;
-      if (!pr && ratio > 2.5 && want > 16 && frame - fullAt < 60) pr = 0.5; // a waste of texels while the pool is full: shrunk
+      if (!pr && ratio > 3 && want > 16 && frame - fullAt < 60) pr = 0.5; // a waste of texels while the pool is full: shrunk
     }
     if (pr > 0) cand.set(r, pr); else cand.delete(r);
   }
   function update(camera, viewH) {
     frame++;
     const tu = performance.now();
-    for (const C of dirty) C.needsUpdate = true; dirty.clear();
-    if (!S.on) { for (const pg of pages) pg.mesh.visible = false; for (const r of active) setShown(r, false); cand.clear(); for (const C of dirty) C.needsUpdate = true; dirty.clear(); return; }
+    flushDirty();
+    if (!S.on) { for (const pg of pages) pg.mesh.visible = false; for (const r of active) setShown(r, false); cand.clear(); flushDirty(); return; }
     for (const pg of pages) pg.mesh.visible = true;
     const eye = camera.getWorldPosition(_eye), ring = env.ring.value, R0 = S.cardR;
     if (Math.hypot(eye.x - activeAt.x, eye.z - activeAt.z) > 4) { // the records within reach
@@ -4241,7 +4248,7 @@ function createCards(THREE, renderer, env) {
       }
       lightsOut(); renderer.setRenderTarget(pRT); renderer.autoClear = pAuto; renderer.setClearColor(pCol, pA); renderer.shadowMap.needsUpdate = pSh; renderer.shadowMap.autoUpdate = pAutoSh;
     }
-    for (const C of dirty) C.needsUpdate = true; dirty.clear();
+    flushDirty();
     const ms = performance.now() - t0;
     feedback(camera, f);
     Object.assign(stats, { frameBakes: n, queued: cand.size, active: active.length });
