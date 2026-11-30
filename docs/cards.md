@@ -184,3 +184,38 @@ Each phase is committed separately and checked under three.js 0.160, the version
 - **Moving objects** (logs simulated by physics, falling pieces) stay meshes. Their records are marked dynamic.
 - **Region bundles** (ground and far tiles as one picture) need the scene organised by region first, because a region
   bake currently draws nearly everything. They are a later step, not part of this plan.
+
+## As built (first pass)
+
+Code: `src/cards.js` (the whole pipeline; it knows nothing about object types) and its hooks in `src/game.js`
+(`cardRecs`, `repPatch`, `cards.update` each frame). Every tile batch item with a ref becomes a record: live trees
+(parts: their own grown plant), snags, stumps, log pieces, outcrops, root plates. Not yet: root wads (merged
+geometry) and fallen crowns' branches (their meshes reach 100 m and the old crown cards remain beyond).
+
+What changed from the plan:
+
+- **Hiding the far version** uses a negative instance colour, not a new attribute. The colour pass collapses the
+  instance, while the shadow pass reads no colour, so objects in the card band keep their shadows.
+- **Texels where they are seen.** Measured in the first test view (seed 1): k = 1 for every object in the band would
+  need about 745 MB at an 800 × 500 canvas. Along a line of sight from 25 to 120 m there are tens of crowns. A feedback
+  pass (a 1/16-size render with each card writing its id, read back asynchronously about once a second) measures the
+  seen share φ of each card. A card gets k·√φ texels per pixel, at least k/4. Full k applies within 10 m of the mesh
+  ring and for anything under 48 px. Measured seen share: about 20% at 20–30 m, 6–10% at 30–50 m, 1–3% beyond. The whole
+  band in every direction (about 3,300 objects) then used about 12 MB of texels.
+- **Coverage per texel.** Bakes coarser than the screen are rendered at up to 4× and reduced. Each texel keeps its
+  coverage in eighths, plus its depth in 31 steps, in alpha. A partly covered texel keeps that share of its pixels,
+  chosen by a pattern fixed to the card, so it moves with the object rather than with the screen.
+- **Mesh ring 25 m**, and the dithered crossfade is removed.
+
+Measured (headless software renderer, so timings are not meaningful; images and coverage are):
+
+- **Whole frame against a reference** (every tree and full mesh out to 120 m), share of pixels differing by more than
+  24/255: old far versions 2.6%, cards 1.6%.
+- **Single objects at 26–31 m**, card against mesh from the same eye at their real screen size: covered pixels agree
+  to within 0–5%. 18–34% of silhouette pixels differ in colour by more than 24/255; that is individual leaves landing
+  on different pixels.
+- **The frame-level swap test** (ring 25 m against 35 m) changes the same hazy regions for old and new alike, so it is
+  confounded by the test itself. It is not yet a valid pop measure.
+
+Open: timings on a phone (bake CPU per frame, feedback cost), wind (the card holds the sway of its bake), cards for
+fallen crowns and root wads, region bundles beyond 120 m.
