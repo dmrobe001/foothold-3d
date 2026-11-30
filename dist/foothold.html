@@ -4899,6 +4899,161 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
   return out;
 }
 
+// ---- fresh fallen trees far off: cards seen from all round
+// Near you a fresh fallen tree (its first months, while its leaves are on) is its library variant laid along the log
+// (logBranches). Beyond that ring it is one card that turns to face you, showing the variant's crown (without the main
+// stem: the log draws that) as seen from your direction. The crown is photographed from FN × FN directions over the
+// whole sphere, laid out as an octahedral map (the sphere folded onto an octahedron, opened out flat into a square), and
+// the card blends the four views nearest yours. Each view also records, in its alpha, how far each pixel lies in front of
+// or behind the crown's centre, and the card writes that depth: the ground then cuts the crown where the crown itself
+// meets it, not along the line where a flat card would. (The card shows the branches the near mesh leaves out as crushed.)
+const FN = 6;
+const fimpU = { uFBlock: { value: new THREE.Vector2(1, 1) }, uFPad: { value: 0 }, uFDbg: { value: 0 } };
+const uLogNear = { value: new THREE.Vector3(1e9, 1e9, 0) }; // logs within this of you have their near mesh (refreshRoots)
+let fimpAtlas = null, fimpMat = null, fimpCells = new Map(), fimpVars = new Map(), fimpRows = 0;
+const OCTA_GLSL = `
+vec2 octEnc(vec3 d) { d /= abs(d.x) + abs(d.y) + abs(d.z); vec2 p = d.xz; if (d.y < 0.0) p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0); return p * 0.5 + 0.5; }
+vec3 octDec(vec2 u) { vec2 f = u * 2.0 - 1.0; vec3 n = vec3(f.x, 1.0 - abs(f.x) - abs(f.y), f.y); float t = max(-n.y, 0.0); n.x += n.x >= 0.0 ? -t : t; n.z += n.z >= 0.0 ? -t : t; return normalize(n); }
+void octBasis(vec3 d, out vec3 r, out vec3 u) { vec3 a = abs(d.y) > 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0); u = normalize(a - d * dot(a, d)); r = cross(u, d); }
+`;
+function octDecJS(u, v) {
+  const fx = u * 2 - 1, fz = v * 2 - 1; let x = fx, y = 1 - Math.abs(fx) - Math.abs(fz), z = fz; const t = Math.max(-y, 0);
+  x += x >= 0 ? -t : t; z += z >= 0 ? -t : t; const l = Math.hypot(x, y, z); return new THREE.Vector3(x / l, y / l, z / l);
+}
+function octBasisJS(d) { const a = Math.abs(d.y) > 0.999 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0); const u = a.clone().addScaledVector(d, -a.dot(d)).normalize(); return { u, r: new THREE.Vector3().crossVectors(u, d) }; }
+geos.fimp = (() => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2)); g.setIndex([0, 1, 2, 0, 2, 3]); return g; })();
+function fallenCardMaterial(tex) {
+  const m = new THREE.MeshLambertMaterial({ map: tex, vertexColors: false });
+  m.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, fimpU); sh.uniforms.uLogNear = uLogNear;
+    sh.vertexShader = `#define FN ${FN}\nattribute vec4 aFimp; uniform vec3 uLogNear; varying vec3 vFP; varying vec3 vFC; varying vec4 vFClip; varying vec4 vFClipC; varying vec2 vFG; varying vec2 vFAt;\n${OCTA_GLSL}` + sh.vertexShader
+      .replace('#include <begin_vertex>', `vec3 transformed = vec3(position);
+      mat4 fIM = modelMatrix * instanceMatrix; vec3 fC;
+      { // the camera in the crown's frame (the crown's bounding sphere is the unit sphere), and a card facing it
+        mat3 m3 = mat3(fIM); float k2 = dot(m3[0], m3[0]);
+        fC = transpose(m3) * (cameraPosition - fIM[3].xyz) / k2;
+        float dist = max(length(fC), 1.5); vec3 d = fC / length(fC);
+        vec3 up = transpose(m3) * vec3(0.0, 1.0, 0.0); up -= d * dot(up, d); up = length(up) > 1e-4 ? normalize(up) : normalize(cross(d, vec3(1.0, 0.0, 0.0)));
+        vec3 rt = cross(up, d);
+        float hs = 1.08 * (dist - 0.9) / sqrt(dist * dist - 1.0); // covers the sphere as seen from the camera
+        transformed = d * 0.9 + (rt * position.x + up * position.y) * hs;
+        vFP = transformed; vFC = fC; vFG = octEnc(d) * float(FN) - 0.5; vFAt = aFimp.xy;
+        vNormal = normalize(normalMatrix * (mat3(instanceMatrix) * normalize(up * 0.8 + d * 0.3))); // lit as a heap lying in the open
+      }`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+      vFClip = gl_Position; vFClipC = projectionMatrix * viewMatrix * fIM * vec4(fC, 1.0);
+      if (distance(aFimp.zw, uLogNear.xy) < uLogNear.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);`);
+    sh.fragmentShader = `#define FN ${FN}\nuniform vec2 uFBlock; uniform float uFPad; uniform float uFDbg; varying vec3 vFP; varying vec3 vFC; varying vec4 vFClip; varying vec4 vFClipC; varying vec2 vFG; varying vec2 vFAt;\n${OCTA_GLSL}` + sh.fragmentShader
+      .replace('#include <map_fragment>', `{
+        vec3 ray = vFP - vFC; vec2 g0 = floor(vFG), fr = vFG - g0; vec2 cell = uFBlock / float(FN);
+        vec4 acc = vec4(0.0); float tz = 0.0;
+        for (int k = 0; k < 4; k++) {
+          vec2 o = vec2(float(k & 1), float(k >> 1)), g = clamp(g0 + o, 0.0, float(FN - 1));
+          float w = mix(1.0 - fr.x, fr.x, o.x) * mix(1.0 - fr.y, fr.y, o.y);
+          vec3 dk = octDec((g + 0.5) / float(FN)), rk, uk; octBasis(dk, rk, uk);
+          float den = dot(ray, dk); den = abs(den) < 1e-5 ? -1e-5 : den;
+          float t = -dot(vFC, dk) / den; vec3 hit = vFC + ray * t;
+          vec2 uv = vec2(dot(hit, rk), dot(hit, uk)) * 0.5 + 0.5;
+          vec4 s = texture2D(map, vFAt * uFBlock + (g + uFPad + clamp(uv, 0.0, 1.0) * (1.0 - 2.0 * uFPad)) * cell);
+          float on = (s.a > 0.3 && uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0) ? w : 0.0;
+          acc += on * vec4(s.rgb, 1.0); tz += on * (t + (s.a - 0.75) * 4.0 / den); // the pixel's point, moved along your ray to its recorded depth
+        }
+        if (acc.a < 0.5) discard;
+        diffuseColor.rgb *= acc.rgb / acc.a;
+        vec4 cp = mix(vFClipC, vFClip, tz / acc.a); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
+      }`).replace('#include <dithering_fragment>', `#include <dithering_fragment>
+      if (uFDbg > 0.5) gl_FragColor = vec4(uFDbg > 1.5 ? normalize(vNormal) * 0.5 + 0.5 : pow(diffuseColor.rgb, vec3(1.0 / 2.2)), 1.0);`);
+  };
+  m.customProgramCacheKey = () => 'fallImp';
+  return m;
+}
+// The part of a variant a fresh fallen tree keeps (everything but the main stem below any fork: logBranches at age 0,
+// before the ground takes its share), as geometry in the variant's unit-height frame, with its bounding sphere.
+function fallenCrown(v, px = 60) { // px: the view's width in atlas pixels (twigs thinner than a third of a pixel are left out: drawn whole, they would bloat to a pixel)
+  const P = v.P, keep = new Uint8Array(P.n);
+  for (let i = 0; i < P.n; i++) {
+    const leader = P.ord[i] === 0 && P.axis[i] !== 0; if (P.ord[i] < 1 && !leader) continue;
+    const par = P.par[i]; if (par >= 0 && (P.ord[par] >= 1 || P.axis[par] !== 0) && !keep[par]) continue;
+    keep[i] = 1;
+  }
+  const fb = fullBark(v), bi = [], pos = new Float32Array(fb.pos.length); for (let k = 0; k < pos.length; k++) pos[k] = fb.pos[k] / v.hRep;
+  const G = v.leafGeo, LI = G.index.array, LN = G.attributes.aNode.array, li = [];
+  for (let k = 0; k < LI.length; k += 3) if (keep[LN[LI[k]]] && keep[LN[LI[k + 1]]] && keep[LN[LI[k + 2]]]) li.push(LI[k], LI[k + 1], LI[k + 2]);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity], each = (A, I, f) => { for (const i of I) f(A[i * 3], A[i * 3 + 1], A[i * 3 + 2]); };
+  const box = (x, y, z) => { lo[0] = Math.min(lo[0], x); lo[1] = Math.min(lo[1], y); lo[2] = Math.min(lo[2], z); hi[0] = Math.max(hi[0], x); hi[1] = Math.max(hi[1], y); hi[2] = Math.max(hi[2], z); };
+  const all = []; for (let k = 0; k < fb.idx.length; k += 3) if (keep[fb.node[fb.idx[k]]] && keep[fb.node[fb.idx[k + 1]]] && keep[fb.node[fb.idx[k + 2]]]) all.push(fb.idx[k], fb.idx[k + 1], fb.idx[k + 2]);
+  each(pos, all, box); each(G.attributes.position.array, li, box);
+  if (lo[0] === Infinity) return null;
+  const rMin = (Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / px) / 3 * v.hRep; // (plant metres)
+  for (let k = 0; k < all.length; k += 3) if (P.r0[fb.node[all[k]]] >= rMin) bi.push(all[k], all[k + 1], all[k + 2]);
+  const bark = new THREE.BufferGeometry(); bark.setAttribute('position', new THREE.BufferAttribute(pos, 3)); bark.setAttribute('normal', new THREE.Float32BufferAttribute(fb.nor, 3)); bark.setAttribute('uv', new THREE.Float32BufferAttribute(fb.uv, 2)); bark.setIndex(bi);
+  const leaf = new THREE.BufferGeometry(); for (const n of ['position', 'normal', 'uv', 'color']) { const A = G.attributes[n]; leaf.setAttribute(n, new THREE.BufferAttribute(A.array, A.itemSize)); } leaf.setIndex(li);
+  const c = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2); let R = 0.01;
+  const rad = (x, y, z) => { R = Math.max(R, Math.hypot(x - c.x, y - c.y, z - c.z)); }; each(pos, bi, rad); each(G.attributes.position.array, li, rad);
+  return { bark, leaf, c, R: R * 1.02 };
+}
+// Bakes the crowns of `keys` (variant key -> variant) not yet in fimpCells; one key a step. A full atlas is replaced by one
+// twice the height and every key is baked again (cells are addressed in blocks, so instances placed earlier stay right).
+function* bakeFallenSteps(keys) {
+  const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cpx = hi ? 64 : 40, block = FN * cpx, perRow = Math.floor(AW / block), pad = 2;
+  const need = Math.ceil((fimpCells.size + [...keys.keys()].filter((k) => !fimpCells.has(k)).length) / perRow);
+  let todo = [...keys.entries()].filter(([k]) => !fimpCells.has(k));
+  if (!todo.length) return;
+  if (!fimpAtlas || need > fimpRows) {
+    fimpRows = Math.max(2, need, Math.ceil(fimpRows * 1.5)); // (room to grow: a full atlas means every key baked again)
+    const rt = new THREE.WebGLRenderTarget(AW, fimpRows * block, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter });
+    const old = fimpAtlas; fimpAtlas = rt; if (fimpMat) fimpMat.map = rt.texture; else fimpMat = fallenCardMaterial(rt.texture); old?.dispose();
+    todo = [...fimpVars.entries(), ...todo.filter(([k]) => !fimpVars.has(k))]; fimpCells = new Map(); // (everything again, into the new atlas)
+    fimpAtlas.fresh = true;
+  }
+  for (const [k, v] of todo) fimpVars.set(k, v);
+  fimpU.uFBlock.value.set(block / AW, block / fimpAtlas.height); fimpU.uFPad.value = pad / cpx;
+  const avg = textureMeans().leaf, cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 5.5);
+  // (the foliage textures are drawn on transparent black, so at atlas size their mips are leaf colour times coverage: the
+  // colour is divided by the coverage again, or the crown comes out several times too dark)
+  const depthOut = (m, key) => { const b0 = m.onBeforeCompile; m.onBeforeCompile = (sh) => { b0?.(sh); sh.fragmentShader = sh.fragmentShader.replace('#include <map_fragment>', 'vec4 sdc = texture2D(map, vMapUv); diffuseColor.rgb *= sdc.rgb / max(sdc.a, 0.04); diffuseColor.a *= sdc.a;'); sh.vertexShader = 'varying float vBZ;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBZ = -mvPosition.z;'); sh.fragmentShader = 'varying float vBZ;\n' + sh.fragmentShader.replace('#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.a = 0.75 + 0.25 * clamp(3.0 - vBZ, -1.0, 1.0);'); }; m.customProgramCacheKey = () => key; return m; };
+  let n = 0;
+  for (const [k, v] of todo) {
+    const cr = fallenCrown(v, cpx - 2 * pad); if (!cr) { fimpCells.set(k, null); continue; }
+    const conifer = isConifer(v.sp), lt = TINT.leaf[v.sp], bt = mix3(TINT.bark[v.sp], [0.55, 0.50, 0.44], 0.3); // as logBranches colours a tree in its first months
+    const lm = depthOut(new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: 0.3, side: THREE.DoubleSide, vertexColors: true }), 'fimpBakeLeaf'); // (a low cut-out: at atlas size the texture's mips average needles and leaf edges far below the near threshold, and the crown would come out bare)
+    lm.color.setRGB(lt[0], lt[1], lt[2]);
+    const bm = depthOut(new THREE.MeshBasicMaterial({ map: tex.bark }), 'fimpBakeBark'); bm.color.setRGB(lin(bt[0]) * 2, lin(bt[1]) * 2, lin(bt[2]) * 2);
+    const scene = new THREE.Scene(), mb = new THREE.Mesh(cr.bark, bm), ml = new THREE.Mesh(cr.leaf, lm);
+    for (const m of [mb, ml]) { m.scale.setScalar(1 / cr.R); m.position.copy(cr.c).multiplyScalar(-1 / cr.R); scene.add(m); }
+    const idx = fimpCells.size, col = idx % perRow, row = Math.floor(idx / perRow);
+    const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
+    renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); renderer.setRenderTarget(fimpAtlas);
+    if (fimpAtlas.fresh) { fimpAtlas.scissorTest = false; fimpAtlas.viewport.set(0, 0, fimpAtlas.width, fimpAtlas.height); renderer.setRenderTarget(fimpAtlas); renderer.clear(); fimpAtlas.fresh = false; }
+    for (let i = 0; i < FN; i++) for (let j = 0; j < FN; j++) {
+      const d = octDecJS((i + 0.5) / FN, (j + 0.5) / FN), { u } = octBasisJS(d);
+      const x0 = col * block + i * cpx, y0 = row * block + j * cpx;
+      fimpAtlas.viewport.set(x0, y0, cpx, cpx); fimpAtlas.scissor.set(x0, y0, cpx, cpx); fimpAtlas.scissorTest = true;
+      renderer.setRenderTarget(fimpAtlas); renderer.clear(); // (this cell: empty, alpha 0)
+      fimpAtlas.viewport.set(x0 + pad, y0 + pad, cpx - 2 * pad, cpx - 2 * pad); fimpAtlas.scissor.copy(fimpAtlas.viewport);
+      cam.position.copy(d).multiplyScalar(3); cam.up.copy(u); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
+      renderer.setRenderTarget(fimpAtlas); renderer.render(scene, cam);
+    }
+    fimpAtlas.scissorTest = false; renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+    cr.bark.dispose(); cr.leaf.dispose(); lm.dispose(); bm.dispose();
+    fimpCells.set(k, { col, row, c: cr.c, R: cr.R }); n++;
+    if (n % 2 === 0) yield;
+  }
+  // mip levels for the whole atlas, once the cells are drawn
+  { const prevRT = renderer.getRenderTarget(); fimpAtlas.texture.generateMipmaps = true; fimpAtlas.viewport.set(0, 0, 1, 1); fimpAtlas.scissor.set(0, 0, 1, 1); fimpAtlas.scissorTest = true;
+    renderer.setRenderTarget(fimpAtlas); renderer.render(new THREE.Scene(), cam); fimpAtlas.texture.generateMipmaps = false; fimpAtlas.scissorTest = false; renderer.setRenderTarget(prevRT); } // (the renderer builds a target's mips after a render into it)
+}
+// a fresh fallen tree's card: its instance matrix maps the crown's unit sphere onto the tree as logBranches lays it down
+function fallenCardMatrix(t, cr) {
+  const q = t.rest.pieces[0], L = Math.hypot(q.x1 - q.x0, q.y1 - q.y0, q.z1 - q.z0), rnd = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 113));
+  rnd(); // (logBranches draws the variant's growth first)
+  const a = new THREE.Vector3(q.x1 - q.x0, q.y1 - q.y0, q.z1 - q.z0).normalize(), e1 = new THREE.Vector3().crossVectors(a, new THREE.Vector3(0, 1, 0)).normalize(), e2 = new THREE.Vector3().crossVectors(e1, a);
+  const ph = rnd() * 6.283, X = e1.clone().multiplyScalar(Math.cos(ph)).addScaledVector(e2, Math.sin(ph)), Z = e1.clone().multiplyScalar(-Math.sin(ph)).addScaledVector(e2, Math.cos(ph));
+  const k = L * cr.R, o = new THREE.Vector3(q.x0, q.y0, q.z0).addScaledVector(X, L * cr.c.x).addScaledVector(a, L * cr.c.y).addScaledVector(Z, L * cr.c.z);
+  return new THREE.Matrix4().makeBasis(X.multiplyScalar(k), a.clone().multiplyScalar(k), Z.multiplyScalar(k)).setPosition(o);
+}
+function fallenVariant(t) { const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 113)); return plantVariant(t.sp, plantClass(Math.max(1, t.d)), 1, r() < 0.5 ? 0 : 1); }
+
 // ---- seasons: leaf colour, and the flowers and fruit each species shows in its months (ARCH.show)
 const SEASON_MONTH = { spring: 5, summer: 7, autumn: 10 };
 const AUTUMN = { 2: [0.95, 0.28, 0.12], 3: [0.98, 0.82, 0.28], 5: [0.70, 0.40, 0.18], 6: [1.0, 0.76, 0.16], 7: [0.86, 0.82, 0.36], 9: [0.92, 0.34, 0.16], 10: [0.95, 0.30, 0.12], 11: [0.78, 0.58, 0.28], 16: [0.95, 0.74, 0.24] }; // deciduous species: maple red, birch yellow, oak russet, aspen gold, willow, cherry, rowan, plane, larch gold
@@ -5038,7 +5193,7 @@ function refreshRoots(px, pz) {
       for (const r of rootCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= R2) { rootPick.push(r); r.d2 = d2; } }
   rootQueue = rootPick.filter((r) => !r.m).sort((a, b) => a.d2 - b.d2);
   rootDirty = true;
-  const L2 = (ROOT_R + 8) ** 2; logPick = [];
+  const L2 = (ROOT_R + 8) ** 2; logPick = []; uLogNear.value.set(px, pz, ROOT_R + 8);
   for (let ci = Math.floor((px - ROOT_R - 8 + HALF) / 16); ci <= Math.floor((px + ROOT_R + 8 + HALF) / 16); ci++)
     for (let cj = Math.floor((pz - ROOT_R - 8 + HALF) / 16); cj <= Math.floor((pz + ROOT_R + 8 + HALF) / 16); cj++)
       for (const r of branchLogCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= L2) { logPick.push(r); r.d2 = d2; } }
@@ -5207,7 +5362,7 @@ function setBodyCollide(on) { PHYS.body = !!on; applyCollide(); }
 let foliageOn = true;
 function setFoliage(on) {
   foliageOn = !!on;
-  for (const m of [mats.leaf, mats.needle, mats.leafStill, mats.needleStill, mats.shrub, mats.fern, mats.grass, mats.litter, treeMats.leaf, treeMats.needle, treeMats.farLeaf, treeMats.farNeedle, impMats?.leaf, ...ownerLeafMats]) if (m) m.visible = foliageOn;
+  for (const m of [mats.leaf, mats.needle, mats.leafStill, mats.needleStill, mats.shrub, mats.fern, mats.grass, mats.litter, treeMats.leaf, treeMats.needle, treeMats.farLeaf, treeMats.farNeedle, impMats?.leaf, fimpMat, ...ownerLeafMats]) if (m) m.visible = foliageOn;
   treeMats.farBark.visible = !foliageOn;
   renderer.shadowMap.needsUpdate = true;
   if (!foliageOn) for (const o of [...modal.owners]) if (o.md?.kind === 'plant') modalOff(o); // ground cover stops bending
@@ -6610,7 +6765,7 @@ let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes =
 function buildWorld() {
   if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
-  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null; solidTiles.clear(); skirtH.clear(); buildSkirt.pos = null;
+  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; fimpAtlas?.dispose(); fimpAtlas = null; fimpCells = new Map(); fimpVars = new Map(); fimpRows = 0; skirtMesh = null; solidTiles.clear(); skirtH.clear(); buildSkirt.pos = null;
   patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; revealQueue.length = 0; genReset();
   Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
   patchData.set(pkey(W.pi, W.pj), W);
@@ -6698,8 +6853,8 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
 
   // trees, snags, logs, root plates, outcrops — batched into 64 m tiles so whole tiles can be culled
   const TILE = 64, NT = WORLD / TILE;
-  const impItems = [];
-  const B = Array.from({ length: NT * NT }, () => ({ imp: new Batch(), live: new Batch(), trunk: new Batch(), piece: new Batch(), butt: new Batch(), broad: new Batch(), cone: new Batch(), pine: new Batch(), plate: new Batch(), stumpLo: new Batch(), stumpHi: new Batch(), wad: { pos: [], nor: [], uv: [], col: [], idx: [] }, rk: [new Batch(), new Batch(), new Batch(), new Batch()] }));
+  const impItems = [], fimpItems = [];
+  const B = Array.from({ length: NT * NT }, () => ({ imp: new Batch(), fimp: new Batch(), live: new Batch(), trunk: new Batch(), piece: new Batch(), butt: new Batch(), broad: new Batch(), cone: new Batch(), pine: new Batch(), plate: new Batch(), stumpLo: new Batch(), stumpHi: new Batch(), wad: { pos: [], nor: [], uv: [], col: [], idx: [] }, rk: [new Batch(), new Batch(), new Batch(), new Batch()] }));
   const tileOf = (x, z) => clamp(Math.floor((z - oz + HALF) / TILE), 0, NT - 1) * NT + clamp(Math.floor((x - ox + HALF) / TILE), 0, NT - 1);
   const ckey = (ci, cj) => ci * 4096 + cj;
   const pushCol = (map, x, z, item, cs = 8) => { const k = ckey(Math.floor((x + HALF) / cs), Math.floor((z + HALF) / cs)); let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(item); live.cells.push(map, k, item); };
@@ -6805,7 +6960,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
           for (let s2 = 0; s2 <= steps; s2++) { const f2 = s2 / steps; pushCol(logCells, p.x0 + (p.x1 - p.x0) * f2, p.z0 + (p.z1 - p.z0) * f2, log); }
         }
       }
-      if (t.d >= 12 && t.t < 30 && R.pieces.length === 1 && R.pieces[0].u0 === 0 && R.pieces[0].u1 === 1) { const q = R.pieces[0], rb = { t, x: (q.x0 + q.x1) / 2, z: (q.z0 + q.z1) / 2 }; t._blog = rb; pushCol(branchLogCells, rb.x, rb.z, rb, 16); }
+      if (t.d >= 12 && t.t < 30 && R.pieces.length === 1 && R.pieces[0].u0 === 0 && R.pieces[0].u1 === 1) { const q = R.pieces[0], rb = { t, x: (q.x0 + q.x1) / 2, z: (q.z0 + q.z1) / 2 }; t._blog = rb; pushCol(branchLogCells, rb.x, rb.z, rb, 16); if (t.t < 1) fimpItems.push({ b, t, rb }); }
       if (t.up && t.t < 70) {
         // the plate is what the root graph had inside the plate radius (the same radius as the pit it left), turned up with
         // the stem: a soil clump round the collar with the roots that tore out with it, broken off at its rim
@@ -6827,6 +6982,12 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       if (impMats !== mats0) for (const m of impMeshes) { m.material = impMats.leaf; m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; }
       W.impostors = { keys: impKeysAll.size, ms: Math.round(performance.now() - t0), growMs: bakeImpostors.growMs, atlas: [impAtlas.width, impAtlas.height] };
       yield;
+    }
+    { // fresh fallen trees: their crowns' cards (new variants baked into the atlas, a couple a slice)
+      const keys = new Map(); for (const it of fimpItems) { it.v = fallenVariant(it.t); keys.set(it.v.key, it.v); }
+      const t0 = performance.now(); for (const _ of bakeFallenSteps(keys)) if (staged) yield;
+      if (fimpItems.length) W.fallenCards = { trees: fimpItems.length, keys: fimpCells.size, ms: Math.round(performance.now() - t0), atlas: [fimpAtlas.width, fimpAtlas.height] };
+      for (const it of fimpItems) { const c = fimpCells.get(it.v.key); if (c) it.b.fimp.add(fallenCardMatrix(it.t, c), 1, 1, 1, it.t.d, null, null, null, [c.col, c.row, it.rb.x, it.rb.z]); }
     }
     for (const it of impItems) {
       const c = impCells.get(it.fkey), [sp, ci, shape] = it.fkey.split(':').map(Number), v = plantVariant(sp, ci, shape, 0), sx = v.hRep * (it.cr / v.crRep);
@@ -6851,6 +7012,8 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
       if (b.imp.items.length > 300) yield;
       const m = b.imp.build(geos.imp, impMats.leaf, { form: true, extra: ['aImp', (c) => [c[0], c[1], c[2], c[3]]] });
       if (m) { m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; g.add(m); impMeshes.push(m); }
+      const f = b.fimp.build(geos.fimp, fimpMat, { cast: false, receive: false, form: true, extra: ['aFimp', (c) => c] }); // (fresh fallen crowns, beyond their near meshes)
+      if (f) { f.boundingSphere.radius += 15; fimpMat.visible = foliageOn; g.add(f); }
     }
     {
       const hi = b.live.build(geos.trunk, treeMats.farBark, { farMin: 9, form: true });
@@ -9853,6 +10016,7 @@ window.foothold = {
   bio: { BIO, stats: bioStats, reset() { bioStats.n = 0; bioStats.over = {}; bioStats.peakT = {}; bioStats.peakS = {}; } },
   loco: { stemAt, stemUnder, assess, grade, holdsNear, placeContact, stability, quadAllows, limbAt, GAIT4, TRACTION, get need() { return body.need; }, get q() { return body.q; } }, col: { topOf, supportAt, ceilingAt, duckPosture, saplings: () => saplingCells, steerAround, stemPushOut, stemObstacles, footSupport, supportGrad, slopeAt, trunkHit, solids: () => solids }, rig,
   pause() { running = false; },
+  fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },
   view(x, y, z, tx, ty, tz) { // free camera for inspection: player stands at the target so near detail loads there
     player.x = tx; player.z = tz; this.renderOnce(); camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; renderer.render(scene, camera);
