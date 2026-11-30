@@ -10609,10 +10609,12 @@ function memTestNote() {
   const how = r.end || 'the page or app stopped (a crash, if you did not leave it)';
   return `last memory test: reached ${r.mb} MB of test textures on top of ${r.base} MB already in use (total ${r.mb + r.base} MB) · ended: ${how} · ${new Date(r.t).toLocaleString()}`;
 }
-let memTest = null;
+let memTest = null, memArmed = false;
 $('bMem').addEventListener('click', async () => {
   if (memTest) { memTest.stop = true; return; }
-  if (!confirm('This keeps taking graphics memory until something fails. The app may freeze or close; the result is saved and shown here next time. Start?')) return;
+  // (asked on the button itself: the page's host may block pop-up dialogs, and a blocked confirm() answers no)
+  if (!memArmed) { memArmed = true; $('bMem').textContent = 'Tap again to start (the app may freeze or close)'; setTimeout(() => { if (memArmed && !memTest) { memArmed = false; $('bMem').textContent = 'Memory test (until it fails)'; } }, 5000); return; }
+  memArmed = false;
   const was = running; running = false; memTest = { stop: false, targets: [] }; $('bMem').textContent = 'Stop memory test';
   const gl = renderer.getContext(), T = gpuMem.totals(), base = Math.round((T.buffers + T.textures + T.renderbuffers + T.canvas) / 1048576);
   const save = (mb, end) => { try { localStorage.setItem(MEMTEST_KEY, JSON.stringify({ mb, base, end, t: Date.now() })); } catch (e) { /* ignore */ } };
