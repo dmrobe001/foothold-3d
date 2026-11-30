@@ -3853,7 +3853,7 @@ function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
   const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
-    Object.assign(S, q === 'high' ? { k: 1, maxBakes: 12, maxTex: 1024, maxPages: 4 } : { k: 0.5, maxBakes: 6, maxTex: 512, maxPages: 2 });
+    Object.assign(S, q === 'high' ? { k: 1, maxBakes: 12, maxTex: 1024, maxPages: 4 } : { k: 0.5, maxBakes: 6, maxTex: 768, maxPages: 2 });
   }
   quality(env.quality);
   const PAGE = 2048, CAP = 2048; // page side; card instances per page
@@ -3909,7 +3909,7 @@ function createCards(THREE, renderer, env) {
     pg.mesh = cardMesh(pg); pages.push(pg); env.onPage?.(pg.mesh);
     return pg;
   }
-  const hClass = (h) => Math.max(16, 1 << Math.ceil(Math.log2(h)));
+  const H_CLASSES = [16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024], hClass = (h) => H_CLASSES.find((c) => c >= h) || 1024; // (steps of 1.5: less height wasted per shelf than doubling)
   function allocIn(pg, w, h) {
     const H = hClass(h);
     for (const sh of pg.shelves) {
@@ -3917,6 +3917,9 @@ function createCards(THREE, renderer, env) {
       for (let k = 0; k < sh.gaps.length; k++) { const g = sh.gaps[k]; if (g[1] - g[0] >= w) { const x = g[0]; g[0] += w; if (g[0] >= g[1]) sh.gaps.splice(k, 1); return { pg, sh, x, y: sh.y, w, h }; } }
     }
     if (pg.top + H <= PAGE) { const sh = { y: pg.top, h: H, gaps: [[w, PAGE]] }; pg.top += H; pg.shelves.push(sh); return { pg, sh, x: 0, y: sh.y, w, h }; }
+    { let best = null, bg = -1; // room on a taller shelf (a little height wasted, rather than no card)
+      for (const sh of pg.shelves) if (sh.h > H && sh.h <= 2 * H && (!best || sh.h < best.h)) for (let k = 0; k < sh.gaps.length; k++) if (sh.gaps[k][1] - sh.gaps[k][0] >= w) { best = sh; bg = k; break; }
+      if (best) { const g = best.gaps[bg], x = g[0]; g[0] += w; if (g[0] >= g[1]) best.gaps.splice(bg, 1); return { pg, sh: best, x, y: best.y, w, h }; } }
     for (const sh of pg.shelves) if (sh.h > H && sh.gaps.length === 1 && sh.gaps[0][0] === 0 && sh.gaps[0][1] === PAGE) { sh.h0 ??= sh.h; sh.h = H; sh.gaps = [[w, PAGE]]; return { pg, sh, x: 0, y: sh.y, w, h }; } // an empty shelf taken over by a lower class (its height is kept for later)
     return null;
   }
@@ -4075,7 +4078,7 @@ function createCards(THREE, renderer, env) {
     if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
     if (!slot) {
       if (old) release(rec);
-      for (let tries = 0; tries < 3 && !slot; tries++) { slot = alloc(w, h) || (vis ? evictFor(w, h, rec) : null); if (!slot) { w = Math.max(4, w >> 1); h = Math.max(4, h >> 1); } }
+      for (let tries = 0; tries < 3 && !slot; tries++) { slot = alloc(w, h) || (vis ? evictFor(w, h, rec) : null); if (!slot) { w = Math.max(4, w >> 1); h = Math.max(4, h >> 1); stats.halved = (stats.halved || 0) + 1; } }
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
     // render the object alone into the scratch target, then copy it into its slot
@@ -4126,8 +4129,8 @@ function createCards(THREE, renderer, env) {
   const bandOf = (d) => Math.max(0, Math.floor(Math.log2(Math.max(1, d) / Math.max(5, env.ring.value.z || 25))));
   const bandD = (b) => Math.max(5, env.ring.value.z || 25) * 2 ** b;
   function qOf(rec, px, d) {
-    if (px < 48) return 1; // small on screen: cheap at full resolution, and too few feedback pixels to judge
     if (d < env.ring.value.z + 10) return Math.max(1, 1 / S.k); // near the mesh ring, where card and mesh swap: a texel per pixel, whatever the quality
+    if (px < 48) return 1; // small on screen: cheap at full resolution, and too few feedback pixels to judge
     const phi = rec.phi ?? priorPhi(d); return Math.min(1, Math.max(0.25, Math.sqrt(phi))); // (k·q texels per pixel)
   }
   const FB_LAYER = 1, fbCam = new THREE.PerspectiveCamera(); // the feedback render draws only what is on this layer: the ground, the grown plants and the cards (the main occluders), not every batch
@@ -4199,11 +4202,15 @@ function createCards(THREE, renderer, env) {
     _sph.center.copy(r.c); _sph.radius = r.R; const vis = frustum.intersectsSphere(_sph); r.vis = vis;
     if (vis) acc.inView++;
     if (r.card && vis) r.card.seen = frame;
-    if ((r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z) { setShown(r, false); cand.delete(r); return; } // a mesh (its card kept for when it leaves the ring)
+    const inRing = (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z;
+    if (inRing) { // a mesh. Within 3 m of leaving the ring (measured from you), its card is made ready, hidden: the snapshot it becomes
+      setShown(r, false);
+      if (Math.hypot(r.at[0] - eye.x, r.at[1] - eye.z) < ring.z - 3) { cand.delete(r); return; }
+    }
     let pr = 0;
-    if (!r.card) pr = vis ? 1e6 - d : usage() < 0.5 ? 1e3 - d : 0; // none yet: nearest first; out of view only while the pool is half empty
+    if (!r.card) pr = vis ? (inRing ? 2e6 : 1e6) - d : usage() < 0.5 ? 1e3 - d : 0; // none yet: nearest first; out of view only while the pool is half empty
     else {
-      setShown(r, true);
+      if (!inRing) setShown(r, true);
       const s = 2 * r.R * f / Math.max(d, 1e-3), e0 = r.card.e0, ax = r.c.x - e0.x, ay = r.c.y - e0.y, az = r.c.z - e0.z, la = Math.sqrt(ax * ax + ay * ay + az * az);
       const cx = ay * dz - az * dy, cy = az * dx - ax * dz, cz = ax * dy - ay * dx, sinT = Math.sqrt(cx * cx + cy * cy + cz * cz) / (la * d), dot = (ax * dx + ay * dy + az * dz) / (la * d);
       const ep = s / 2 * Math.atan2(sinT, dot);
@@ -4212,7 +4219,7 @@ function createCards(THREE, renderer, env) {
       // farther band (10% past its edge, so a card on the edge does not flip): baked again smaller, when nothing is stale
       const band = bandOf(d), cb = r.card.band, pxB = r.card.pxb * r.card.Db / bandD(cb), want = Math.min(S.maxTex, Math.max(4, S.k * qOf(r, pxB, d) * pxB)), ratio = r.card.Lb / want;
       let e = ep / S.eps; if (band < cb || ratio < 0.7) e = Math.max(e, 1.5);
-      if (vis) { if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } // (out of view: left as it is until seen)
+      if (vis && !inRing) { if (e > 1) acc.stale++; acc.maxErr = Math.max(acc.maxErr, ep); pr = e > 1 ? e : 0; } else if (vis && e > 1) pr = e; // (out of view: left as it is until seen)
       if (!pr && vis && band > cb && d > bandD(cb + 1) * 1.1) pr = 0.5;
     }
     if (pr > 0) cand.set(r, pr); else cand.delete(r);
