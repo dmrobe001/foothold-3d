@@ -2,7 +2,7 @@
 import * as THREE from 'three';
 import { generateWorld, generatePatch, rawTerrain, predRecord, predecessors, patchRank, unpackTrees, TREE_STRIDE, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
 import { settleDeadfallSteps, trunkProfile } from './deadfall.js';
-import { buildGymWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
+import { buildGymWorld, buildLodWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
 import * as SK from './skeleton.js';
 import * as PL from './plants.js';
 import * as PH from './physics.js';
@@ -17,7 +17,7 @@ const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in win
 // ---------------------------------------------------------------- settings
 const settings = { forces: 'limited', seed: 1, age: 160, moisture: 'mesic', storms: 'occasional', geology: 'granite', region: 'temperate', season: 'summer', quality: isTouch ? 'low' : 'high', motion: 'full', view: 'first', body: 'hidden', place: 'forest' };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('foothold.settings') || '{}')); } catch (e) { /* storage unavailable */ }
-try { if (/(^|[?#&])gym\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'gym'; } catch (e) { /* no location */ }
+try { if (/(^|[?#&])gym\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'gym'; if (/(^|[?#&])lod\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'lod'; } catch (e) { /* no location */ }
 try { // world settings in the link, e.g. #region=mediterranean&season=autumn&seed=4 (shareable, and used by tests)
   const q = new URLSearchParams(location.hash.slice(1));
   for (const k of ['region', 'season', 'moisture', 'geology', 'storms']) if (q.get(k)) settings[k] = q.get(k);
@@ -1083,7 +1083,7 @@ const treeMats = {
 };
 const plantLib = new Map(); // key -> { P, hRep, crRep, barkGeo, leafGeo, bark, leaf, cap, n }
 let plantCells = new Map(), plantGroup = null;
-const plantNear = { cx: 1e9, cz: 1e9 };
+const plantNear = { cx: 1e9, cz: 1e9, pick: [], keep: [], keepUntil: 0 }; const CARD_FADE = 0.4;
 function plantClass(d) { let best = 0; for (let i = 1; i < PCLASS.length; i++) if (Math.abs(Math.log(d / PCLASS[i])) < Math.abs(Math.log(d / PCLASS[best]))) best = i; return best; }
 // Live crown length as a share of height. Grown in a stand, a tree sheds its shaded lower limbs (the species
 // fraction from worldgen); a young one in the open keeps live limbs nearly to the ground, how nearly depending on
@@ -1411,12 +1411,15 @@ function plantMeshes(v, need) { // (re)allocate a variant's instanced meshes to 
   for (const m of [v.bark, v.leaf]) { m.layers.enable(1); m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
   v.cap = cap; v.bendA = bend; v.wobA = wob; plantGroup.add(v.bark, v.leaf);
 }
-function refreshPlants(px, pz, force) {
+function refreshPlants(px, pz, force, expire = false) { // expire: only to drop the meshes kept for a crossfade
   if (!force && Math.hypot(px - plantNear.cx, pz - plantNear.cz) < 5) return;
   plantNear.cx = px; plantNear.cz = pz;
   if (PLANT_R <= 0) { for (const v of plantLib.values()) if (v.bark) v.bark.visible = v.leaf.visible = false; uNear.value.set(px, pz, 0); refreshRoots(px, pz); return; }
   const pick = [], R2 = PLANT_R * PLANT_R, c0 = Math.floor((px - PLANT_R + HALF) / 16), c1 = Math.floor((px + PLANT_R + HALF) / 16), d0 = Math.floor((pz - PLANT_R + HALF) / 16), d1 = Math.floor((pz + PLANT_R + HALF) / 16);
   for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) if ((r.x - px) ** 2 + (r.z - pz) ** 2 < R2 && !r.custom) pick.push(r);
+  // trees that have just left the ring keep their meshes while their cards fade in over them (CARD_FADE seconds)
+  if (!expire) { const now = new Set(pick); plantNear.keep = cards.S.fade ? (plantNear.pick || []).filter((r) => !now.has(r) && !r.custom) : []; plantNear.keepUntil = performance.now() + CARD_FADE * 1000 + 60; }
+  plantNear.pick = pick.slice(); for (const r of plantNear.keep || []) pick.push(r);
   for (const r of brokenTrees) { const on = (r.x - px) ** 2 + (r.z - pz) ** 2 < R2; r.custom.bark.visible = r.custom.leaf.visible = on; }
   for (const v of plantLib.values()) v.n = 0;
   for (const r of pick) r.v.n++;
@@ -3605,6 +3608,7 @@ function buildGymExtras(rocks) {
   });
 }
 function gymCell(ci, cj) { // a little grass and litter, plus captured near-field items in this cell
+  if (W.lod) return []; // (the LOD line: bare ground)
   const r = mulberry32(hash3(ci, cj, 5)), items = [], x0 = ci * NC - HALF, z0 = cj * NC - HALF;
   for (let k = 0; k < 26; k++) { const s = 0.2 + 0.3 * r(); items.push(['grass', x0 + r() * NC, z0 + r() * NC, r() * 6.28, s * 1.6, s, 0.8 + 0.3 * r(), r()]); }
   for (let k = 0; k < 8; k++) { const s = 0.35 + 0.5 * r(); items.push(['litter', x0 + r() * NC, z0 + r() * NC, r() * 6.28, s, s, 0.8 + 0.35 * r(), r()]); }
@@ -3612,14 +3616,16 @@ function gymCell(ci, cj) { // a little grass and litter, plus captured near-fiel
   return items;
 }
 function goStation(i) {
+  if (W.lod) { const t = W.trees[0]; player.x = t.x - 20; player.z = t.z + 6; player.yaw = -Math.PI / 2; player.pitch = -0.02; showStation(); return; } // (the LOD line: start off its first tree, looking along it)
   const n = W.gym.stations.length; gymAt = ((i % n) + n) % n;
   const [x, z] = gymToWorld(gymAt, 0, -4);
   player.x = x; player.z = z; player.yaw = 0; player.pitch = W.gym.stations[gymAt].pitch ?? -0.12;
   refreshNear(x, z, true); resetRig(); showStation();
 }
-function showStation() { const s = W.gym.stations[gymAt]; $('hudWorld').textContent = `Gym ${gymAt + 1}/${W.gym.stations.length} · ${s.name}`; $('hudHere').textContent = gymStatus(); }
+function showStation() { if (W.lod) { $('hudWorld').textContent = `LOD line · ${W.trees.length} trees`; $('hudHere').textContent = 'every species at two sizes, along x'; return; }
+ const s = W.gym.stations[gymAt]; $('hudWorld').textContent = `Gym ${gymAt + 1}/${W.gym.stations.length} · ${s.name}`; $('hudHere').textContent = gymStatus(); }
 const gymProgress = () => { const [, oz] = stationOrigin(gymAt); return oz - player.z; };
-function gymStatus() { const s = W.gym.stations[gymAt]; return `intended: ${s.plan || '—'} · [ ] or ◀ ▶ to change, R or ↺ to restart`; }
+function gymStatus() { if (W.lod) return 'every species at two sizes, along x'; const s = W.gym.stations[gymAt]; return `intended: ${s.plan || '—'} · [ ] or ◀ ▶ to change, R or ↺ to restart`; }
 // How deep the body is in any gym solid: each of its capsules (sampled along) against the exact boxes and the rails.
 const _gp = new THREE.Vector3();
 function gymPen() {
@@ -6110,6 +6116,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   const c1 = performance.now();
   patchTick(dt); followFields(player.x, player.z);
   refreshNear(player.x, player.z);
+  if (plantNear.keep.length && performance.now() > plantNear.keepUntil) { plantNear.keep = []; refreshPlants(plantNear.cx, plantNear.cz, true, true); } // (the crossfade is over: those meshes go)
   const c2 = performance.now();
   applyCamera();
   breakTarget(); pushUpdate(dt);
@@ -6212,14 +6219,14 @@ plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
-  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value;
+  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
   sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -6378,7 +6385,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
@@ -6442,6 +6449,7 @@ async function start() {
   try {
     applyQuality();
     if (settings.place === 'gym') W = buildGymWorld(loadCaptures());
+    else if (settings.place === 'lod') W = buildLodWorld();
     else W = await generateWorld({ seed: settings.seed, age: settings.age, moisture: settings.moisture, storms: settings.storms, geology: settings.geology, region: settings.region, season: settings.season }, async (msg, p) => {
       stage.textContent = msg; fill.style.width = `${Math.round(p * 100)}%`; await nextFrame();
     });

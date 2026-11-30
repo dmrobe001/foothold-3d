@@ -10,7 +10,7 @@
 // No three.js import: the game passes its THREE in, so the bundle and the module page share one copy.
 export function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
-  const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
+  const S = { fade: true, eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
     Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 40 }); // one texel per screen pixel at every quality; up to 640 MB of cards, in 16 MB pages made as needed (a phone, Mali-G715, ran out near 2.5–3 GB in all)
   }
@@ -65,7 +65,7 @@ export function createCards(THREE, renderer, env) {
     const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(), pr = renderer.getRenderTarget();
     renderer.setClearColor(0x000000, 0); renderer.setRenderTarget(rt); renderer.clear(true, false, false); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa);
     const pg = { rt, cols: [{ shelves: [], rows: [], top: 0 }, { shelves: [], rows: [], top: 0 }], n: 0, free: [], used: 0, mesh: null, attrs: null, recs: [], index: pages.length };
-    pg.mesh = cardMesh(pg); pages.push(pg); env.onPage?.(pg.mesh);
+    pg.mesh = cardMesh(pg); pages.push(pg); env.onPage?.(pg.mesh); env.onPage?.(pg.blend);
     return pg;
   }
   const H_CLASSES = [16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024], hClass = (h) => H_CLASSES.find((c) => c >= h) || 1024; // (steps of 1.5: less height wasted per shelf than doubling)
@@ -137,7 +137,7 @@ export function createCards(THREE, renderer, env) {
 
   // ---------------------------------------------------------------- drawing cards
   const quad = new THREE.PlaneGeometry(1, 1).translate(0.5, 0.5, 0);
-  const cardU = { uRing: env.ring, uTint: { value: 0 } };
+  const cardU = { uRing: env.ring, uTint: { value: 0 }, uNow: { value: 0 }, uFadeDur: { value: 0.4 } }; // (a crossfade lasts uFadeDur seconds)
   function cardMesh(pg) {
     const g = new THREE.InstancedBufferGeometry(); g.index = quad.index; g.setAttribute('position', quad.attributes.position); g.setAttribute('uv', quad.attributes.uv);
     const A = {}; for (const k of ['aE', 'aO', 'aR', 'aU', 'aS', 'aT', 'aK']) { A[k] = new THREE.InstancedBufferAttribute(new Float32Array(CAP * 4), 4); A[k].setUsage(THREE.DynamicDrawUsage); g.setAttribute(k, A[k]); }
@@ -145,7 +145,7 @@ export function createCards(THREE, renderer, env) {
     const m = new THREE.ShaderMaterial({
       uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog]), fog: true,
       vertexShader: `
-        attribute vec4 aE, aO, aR, aU, aS, aT, aK; uniform vec3 uRing; flat out vec4 vK;
+        attribute vec4 aE, aO, aR, aU, aS, aT, aK; uniform vec3 uRing; uniform float uNow, uFadeDur; flat out vec4 vK; out float vAlpha;
         varying vec3 vQ; varying vec2 vTex; flat out vec4 vE; flat out vec4 vO; flat out vec4 vT;
         #include <fog_pars_vertex>
         void main() {
@@ -156,11 +156,22 @@ export function createCards(THREE, renderer, env) {
           vec3 Q = C + Rm * (aR.xyz * (aR.w + uv.x * aS.x) + aU.xyz * (aU.w + uv.y * aS.y));
           vQ = Q; vTex = aT.xy + uv * aT.zw; vE = vec4(C + Rm * (aE.xyz - C), aE.w); vO = aO; vT = aT; vK = aK;
           vec4 mvPosition = viewMatrix * vec4(Q, 1.0); gl_Position = projectionMatrix * mvPosition;
-          if (aT.z <= 0.0 || distance(aS.zw, uRing.xy) < uRing.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); // a free slot, or the object is a mesh now
+          // crossfades (aK.y: when it began, seconds; aK.z: 1 coming in, 2 going out). A card coming in (its object leaving the
+          // mesh ring, or a fresh bake) is blended over what it replaces, which still draws; one going out is blended over
+          // what replaces it (also inside the ring, over the mesh)
+          float ft = clamp((uNow - aK.y) / uFadeDur, 0.0, 1.0); bool fading = aK.z > 0.5 && ft < 1.0;
+          vAlpha = aK.z > 1.5 ? 1.0 - ft : ft;
+          bool hidden = aT.z <= 0.0 || (distance(aS.zw, uRing.xy) < uRing.z && !(fading && aK.z > 1.5)) || (aK.z > 1.5 && !fading);
+          #ifdef BLEND
+          if (!fading) hidden = true;
+          #else
+          if (fading) hidden = true;
+          #endif
+          if (hidden) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); // a free slot, the object is a mesh now, faded out, or drawn by the other pass
           #include <fog_vertex>
         }`,
       fragmentShader: `
-        uniform sampler2D uPage; uniform float uTint; uniform mat4 projectionMatrix; flat in vec4 vK; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
+        uniform sampler2D uPage; uniform float uTint; uniform mat4 projectionMatrix; flat in vec4 vK; in float vAlpha; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
         #include <fog_pars_fragment>
         void main() {
           // bilinear over the four nearest texels, each weighted by how much of it the object covers (so edges keep their
@@ -184,7 +195,12 @@ export function createCards(THREE, renderer, env) {
           vec4 acc = vec4(col / cov, 0.0);
           float dz = dep / cov * vE.w; // how far behind (+) or in front of the card plane, along the bake axis
           vec3 P = vE.xyz + (vQ - vE.xyz) * (1.0 + dz / vO.w); // the baked surface point, on the ray it was seen along
-          vec4 cp = projectionMatrix * viewMatrix * vec4(P, 1.0); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
+          #ifdef BLEND
+          vec3 Pd = P + normalize(cameraPosition - P) * 0.3; // (a blended card sits a little in front of what it fades over, so it is not lost behind it)
+          #else
+          vec3 Pd = P;
+          #endif
+          vec4 cp = projectionMatrix * viewMatrix * vec4(Pd, 1.0); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
           gl_FragColor = vec4(pow(acc.rgb, vec3(2.2)) * 3.0, 1.0);
           if (uTint > 0.5) gl_FragColor.rgb = mix(gl_FragColor.rgb, vK.x > 1.5 ? vec3(0.8, 0.05, 0.05) : vK.x > 0.5 ? vec3(0.05, 0.1, 0.9) : vec3(0.05, 0.8, 0.1), 0.45); // (debug: how it was baked)
           #include <tonemapping_fragment>
@@ -192,11 +208,27 @@ export function createCards(THREE, renderer, env) {
           #ifdef USE_FOG
           { float fd = -(viewMatrix * vec4(P, 1.0)).z; gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, 1.0 - exp(-fogDensity * fogDensity * fd * fd)); }
           #endif
+          #ifdef BLEND
+          gl_FragColor.a = vAlpha;
+          #endif
         }`,
     });
-    m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; m.uniforms.uTint = cardU.uTint; // (set after the merge: merging clones textures, and a clone is not the target's)
+    m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; m.uniforms.uTint = cardU.uTint; m.uniforms.uNow = cardU.uNow; m.uniforms.uFadeDur = cardU.uFadeDur; // (set after the merge: merging clones textures, and a clone is not the target's)
     const mesh = new THREE.Mesh(g, m); mesh.layers.enable(1); mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.renderOrder = 0; mesh.userData.cards = true;
+    // the same instances again, for those in a crossfade: blended, after everything opaque
+    const mb = m.clone(); mb.uniforms = m.uniforms; mb.defines = { BLEND: 1 }; mb.transparent = true; mb.depthWrite = false;
+    pg.blend = new THREE.Mesh(g, mb); pg.blend.frustumCulled = false; pg.blend.castShadow = false; pg.blend.renderOrder = 10;
     return mesh;
+  }
+
+  // ---------------------------------------------------------------- crossfades
+  const dying = []; // old cards fading out after a rebake: [page, instance, slot, until]
+  function setMode(card, mode) { const A = card.slot.pg.attrs.aK; A.array[card.inst * 4 + 1] = cardU.uNow.value; A.array[card.inst * 4 + 2] = mode; A.needsUpdate = true; }
+  function retire() {
+    for (let i = dying.length - 1; i >= 0; i--) {
+      const [pg, inst, slot, until] = dying[i]; if (cardU.uNow.value < until) continue;
+      dying.splice(i, 1); freeSlot(slot); pg.attrs.aT.array[inst * 4 + 2] = 0; pg.attrs.aT.needsUpdate = true; pg.free.push(inst); pg.used -= slot.w * slot.h;
+    }
   }
 
   // ---------------------------------------------------------------- baking
@@ -265,9 +297,11 @@ export function createCards(THREE, renderer, env) {
     let w = Math.ceil((r - l) * f * up * S.k * q), h = Math.ceil((t - b) * f * up * S.k * q); const big = Math.max(w, h); if (big > S.maxTex) { w = Math.ceil(w * S.maxTex / big); h = Math.ceil(h * S.maxTex / big); }
     w = Math.max(4, Math.min(w, S.maxTex)); h = Math.max(4, Math.min(h, S.maxTex));
     let slot = null; const old = rec.card;
-    if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
+    const fadeOld = old && S.fade && rec.shown && vis; // (a card on screen is replaced by a crossfade: the new one is baked into a new slot)
+    if (old && !fadeOld && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
     if (!slot) {
-      if (old) release(rec);
+      if (old && fadeOld) { old.slot.sh.recs?.delete(rec); old.slot.pg.recs[old.inst] = null; rec.card = null; stats.cards--; setMode(old, 2); dying.push([old.slot.pg, old.inst, old.slot, cardU.uNow.value + cardU.uFadeDur.value + 0.05]); }
+      else if (old) release(rec);
       slot = alloc(w, h) || (vis ? evictFor(w, h, rec, Dc) : null); // (never smaller: no room means the far version stays)
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
@@ -301,7 +335,7 @@ export function createCards(THREE, renderer, env) {
     A.aS.array.set([(r - l) * Dc, (t - b) * Dc, rec.at[0], rec.at[1]], j);
     A.aT.array.set([slot.x, slot.y, w, h], j);
     { const ring = env.ring.value, inRing = (rec.at[0] - ring.x) ** 2 + (rec.at[1] - ring.y) ** 2 < ring.z * ring.z; // how it was baked (the debug tint): 0 a mesh in the ring, 1 within shadow range, 2 beyond
-      A.aK.array.set([inRing ? 0 : Math.hypot(rec.at[0] - eye.x, rec.at[1] - eye.z) < (env.shadowR || 50) ? 1 : 2, frame % 1000, 0, 0], j); }
+      A.aK.array.set([inRing ? 0 : Math.hypot(rec.at[0] - eye.x, rec.at[1] - eye.z) < (env.shadowR || 50) ? 1 : 2, cardU.uNow.value, 0, 0], j); }
     for (const a of Object.values(A)) a.needsUpdate = true;
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
@@ -424,8 +458,9 @@ export function createCards(THREE, renderer, env) {
     frame++;
     const tu = performance.now();
     flushDirty();
-    if (!S.on) { for (const pg of pages) pg.mesh.visible = false; for (const r of active) setShown(r, false); cand.clear(); flushDirty(); return; }
-    for (const pg of pages) pg.mesh.visible = true;
+    if (!S.on) { for (const pg of pages) pg.mesh.visible = pg.blend.visible = false; for (const r of active) setShown(r, false); cand.clear(); flushDirty(); return; }
+    for (const pg of pages) pg.mesh.visible = pg.blend.visible = true;
+    cardU.uNow.value = performance.now() / 1000; retire();
     const eye = camera.getWorldPosition(_eye), ring = env.ring.value, R0 = S.cardR;
     if (Math.hypot(eye.x - activeAt.x, eye.z - activeAt.z) > 4) { // the records within reach
       activeAt.x = eye.x; activeAt.z = eye.z; const R1 = R0 + 8, prev = active; active = [];
@@ -435,7 +470,15 @@ export function createCards(THREE, renderer, env) {
     }
     _pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse); frustum.setFromProjectionMatrix(_pm);
     const f = viewH / (camera.fov * Math.PI / 180);
-    if (!ringAt.equals(ring)) { ringAt.copy(ring); for (const r of active) { if (r.card && (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 >= ring.z * ring.z) setShown(r, true); else setShown(r, false); } } // (the ring moved: every flag at once, so nothing shows twice or not at all)
+    if (!ringAt.equals(ring)) { // the ring moved: every flag at once, so nothing shows twice or not at all; cards fade in over the
+      // meshes of what left the ring (they are kept a moment: see the plants' ring) and out over those of what entered it
+      ringAt.copy(ring);
+      for (const r of active) {
+        const inRing = (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z;
+        if (r.card && r._inRing !== undefined && inRing !== r._inRing && S.fade) setMode(r.card, inRing ? 2 : 1);
+        r._inRing = inRing; setShown(r, !!r.card && !inRing);
+      }
+    }
     const per = Math.ceil(active.length / SLICES);
     for (let k = 0; k < per && active.length; k++) {
       if (cursor >= active.length) { cursor = 0; Object.assign(stats, { stale: acc.stale, inView: acc.inView, maxErr: +acc.maxErr.toFixed(2), reach: Math.round(acc.reach), missing: acc.missing }); acc = { stale: 0, inView: 0, maxErr: 0, reach: 0, missing: 0 }; }

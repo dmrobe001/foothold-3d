@@ -27,7 +27,7 @@
 //   plan:  the intended way through, in words; mode: the traversal the station's numbers call for (reported, not scored yet)
 //   camera: the camera (a 0.1 m ball at the eye) never inside any solid, all the way (the body itself is soft)
 // pitch: where you look while walking it (radians, + up; default -0.12). Over-or-under choices follow the gaze.
-import { N, NF, WORLD, HALF, GEOLOGY, SPECIES, standStats, treeHeight, clamp } from './worldgen.js';
+import { N, NF, WORLD, HALF, GEOLOGY, SPECIES, standStats, treeHeight, crownRadius, clamp } from './worldgen.js';
 import { trunkProfile } from './deadfall.js';
 import { CAPTURED } from './captured.js';
 
@@ -156,6 +156,30 @@ export function buildGymWorld(extra = []) {
     gym: { stations, blocks, nearItems, wads, rocks }, seed: 1, age: 0, opt: { geology: 'granite', moisture: 'mesic', storms: 'none' }, geology: GEOLOGY.granite,
     H, HF, hmax: 2, slope: fill(N, 0), wet: fill(N, 0.3), stream: fill(N, 0), moist: fill(N, 0.5), rock: fill(N, 0), north: fill(N, 0), soil: fill(N, 0.6),
     light: fill(LN, 0.7), conShare: fill(LN, 0), LN, trees, pits: [], windDir: [1, 0], stats: null, genMs: 0, deadfall: { gym: true, ms: 0 },
+  };
+  world.stats = standStats(world); world.stats.storms = 0;
+  return world;
+}
+
+// The LOD line: a level clearing with no ground cover, and one long line of grown trees, every species at two sizes
+// (their variants follow from where each stands), spaced so no two crowns touch. For judging how a tree looks as its mesh,
+// its card and its far version, one at a time against open ground and sky. Rows run along x; a full row turns back
+// 60 m further along z.
+export function buildLodWorld() {
+  const H = new Float32Array(N * N), HF = new Float32Array(NF * NF), trees = [];
+  let x = -HALF + 30, z = -30, prev = 0;
+  SPECIES.forEach((S, sp) => {
+    for (const d of [Math.min(25, S.dmax * 0.4), Math.min(55, S.dmax * 0.75)]) {
+      const r = crownRadius(sp, d) * 1.15; x += prev + r + 4; prev = r;
+      if (x > HALF - 30) { x = -HALF + 30 + r; z += 60; }
+      trees.push({ st: 0, sp, x, z, d, h: treeHeight(sp, d), L: 1, t: 0, gym: true });
+    }
+  });
+  const fill = (n, v) => new Float32Array(n * n).fill(v), LN = 129;
+  const world = {
+    gym: { stations: [], blocks: [], nearItems: [], wads: [], rocks: [], lod: true }, lod: true, seed: 1, age: 0, opt: { geology: 'granite', moisture: 'mesic', storms: 'none' }, geology: GEOLOGY.granite,
+    H, HF, hmax: 1, slope: fill(N, 0), wet: fill(N, 0.3), stream: fill(N, 0), moist: fill(N, 0.5), rock: fill(N, 0), north: fill(N, 0), soil: fill(N, 0.6),
+    light: fill(LN, 1), conShare: fill(LN, 0), LN, trees, pits: [], windDir: [1, 0], stats: null, genMs: 0, deadfall: { gym: true, ms: 0 },
   };
   world.stats = standStats(world); world.stats.storms = 0;
   return world;

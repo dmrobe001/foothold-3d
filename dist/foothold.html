@@ -133,7 +133,7 @@
   <h2>World</h2>
   <p class="sub">Every world is reproducible from these settings. Regenerating re-runs terrain, hydrology and the forest simulation.</p>
   <div class="form">
-    <label for="fPlace">Place<select id="fPlace"><option value="forest">Forest</option><option value="gym">Testing gym</option></select></label>
+    <label for="fPlace">Place<select id="fPlace"><option value="forest">Forest</option><option value="gym">Testing gym</option><option value="lod">LOD line (trees on bare ground)</option></select></label>
     <label for="fSeed">Seed<span class="seedrow"><input id="fSeed" type="number" inputmode="numeric" min="1" max="999999"><button class="btn" id="bDice" type="button" aria-label="Random seed">↻</button></span></label>
     <label for="fAge">Years since fire<select id="fAge"><option value="40">40 · young</option><option value="90">90</option><option value="160">160 · mature</option><option value="300">300 · old growth</option></select></label>
     <label for="fRegion">Region<select id="fRegion"><option value="temperate">Cool temperate</option><option value="mediterranean">Mediterranean</option><option value="mountain">Mountain</option></select></label>
@@ -168,6 +168,7 @@
     <label for="qShadow">Shadows<select id="qShadow"><option value="1">Every frame</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame</option><option value="0">Off</option></select></label>
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
     <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Cards baked from where you stand</option><option value="0">Old far versions (library cards, reduced meshes)</option></select></label>
+    <label for="qFade">Crossfade (mesh to card, old card to new)<select id="qFade"><option value="1" selected>On (0.4 s blend)</option><option value="0">Off (hard swap)</option></select></label>
     <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
     <label for="qPool">Card memory<select id="qPool"><option value="10">160 MB</option><option value="20">320 MB</option><option value="40" selected>640 MB</option><option value="80">1280 MB</option></select></label>
     <label for="qTint">Card debug tint<select id="qTint"><option value="0" selected>Off</option><option value="1">By how baked: green snapshot in the ring, blue outside it, red beyond shadows</option></select></label>
@@ -1439,6 +1440,30 @@ function buildGymWorld(extra = []) {
     gym: { stations, blocks, nearItems, wads, rocks }, seed: 1, age: 0, opt: { geology: 'granite', moisture: 'mesic', storms: 'none' }, geology: GEOLOGY.granite,
     H, HF, hmax: 2, slope: fill(N, 0), wet: fill(N, 0.3), stream: fill(N, 0), moist: fill(N, 0.5), rock: fill(N, 0), north: fill(N, 0), soil: fill(N, 0.6),
     light: fill(LN, 0.7), conShare: fill(LN, 0), LN, trees, pits: [], windDir: [1, 0], stats: null, genMs: 0, deadfall: { gym: true, ms: 0 },
+  };
+  world.stats = standStats(world); world.stats.storms = 0;
+  return world;
+}
+
+// The LOD line: a level clearing with no ground cover, and one long line of grown trees, every species at two sizes
+// (their variants follow from where each stands), spaced so no two crowns touch. For judging how a tree looks as its mesh,
+// its card and its far version, one at a time against open ground and sky. Rows run along x; a full row turns back
+// 60 m further along z.
+function buildLodWorld() {
+  const H = new Float32Array(N * N), HF = new Float32Array(NF * NF), trees = [];
+  let x = -HALF + 30, z = -30, prev = 0;
+  SPECIES.forEach((S, sp) => {
+    for (const d of [Math.min(25, S.dmax * 0.4), Math.min(55, S.dmax * 0.75)]) {
+      const r = crownRadius(sp, d) * 1.15; x += prev + r + 4; prev = r;
+      if (x > HALF - 30) { x = -HALF + 30 + r; z += 60; }
+      trees.push({ st: 0, sp, x, z, d, h: treeHeight(sp, d), L: 1, t: 0, gym: true });
+    }
+  });
+  const fill = (n, v) => new Float32Array(n * n).fill(v), LN = 129;
+  const world = {
+    gym: { stations: [], blocks: [], nearItems: [], wads: [], rocks: [], lod: true }, lod: true, seed: 1, age: 0, opt: { geology: 'granite', moisture: 'mesic', storms: 'none' }, geology: GEOLOGY.granite,
+    H, HF, hmax: 1, slope: fill(N, 0), wet: fill(N, 0.3), stream: fill(N, 0), moist: fill(N, 0.5), rock: fill(N, 0), north: fill(N, 0), soil: fill(N, 0.6),
+    light: fill(LN, 1), conShare: fill(LN, 0), LN, trees, pits: [], windDir: [1, 0], stats: null, genMs: 0, deadfall: { gym: true, ms: 0 },
   };
   world.stats = standStats(world); world.stats.storms = 0;
   return world;
@@ -3852,7 +3877,7 @@ const GEN_WORKER_SOURCE = "// Foothold world generation: terrain + hydrology + a
 // No three.js import: the game passes its THREE in, so the bundle and the module page share one copy.
 function createCards(THREE, renderer, env) {
   // env: { lights: [Object3D], ring: {value: Vector3(x, z, R)}, gpuMem?, quality: 'high' | 'low' }
-  const S = { eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
+  const S = { fade: true, eps: 3, budgetMs: 2, cardR: 120, on: true }; // ε: the error a card may reach before it is baked again, in screen pixels; per frame, CPU time submitting bakes; beyond cardR the far representation draws
   function quality(q) { // k: texels per screen pixel, per axis; a cap on bakes a frame; the largest card side; 2048² pages (16 MB each)
     Object.assign(S, { k: 1, maxBakes: q === 'high' ? 12 : 8, maxTex: 1024, maxPages: 40 }); // one texel per screen pixel at every quality; up to 640 MB of cards, in 16 MB pages made as needed (a phone, Mali-G715, ran out near 2.5–3 GB in all)
   }
@@ -3907,7 +3932,7 @@ function createCards(THREE, renderer, env) {
     const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(), pr = renderer.getRenderTarget();
     renderer.setClearColor(0x000000, 0); renderer.setRenderTarget(rt); renderer.clear(true, false, false); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa);
     const pg = { rt, cols: [{ shelves: [], rows: [], top: 0 }, { shelves: [], rows: [], top: 0 }], n: 0, free: [], used: 0, mesh: null, attrs: null, recs: [], index: pages.length };
-    pg.mesh = cardMesh(pg); pages.push(pg); env.onPage?.(pg.mesh);
+    pg.mesh = cardMesh(pg); pages.push(pg); env.onPage?.(pg.mesh); env.onPage?.(pg.blend);
     return pg;
   }
   const H_CLASSES = [16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024], hClass = (h) => H_CLASSES.find((c) => c >= h) || 1024; // (steps of 1.5: less height wasted per shelf than doubling)
@@ -3979,7 +4004,7 @@ function createCards(THREE, renderer, env) {
 
   // ---------------------------------------------------------------- drawing cards
   const quad = new THREE.PlaneGeometry(1, 1).translate(0.5, 0.5, 0);
-  const cardU = { uRing: env.ring, uTint: { value: 0 } };
+  const cardU = { uRing: env.ring, uTint: { value: 0 }, uNow: { value: 0 }, uFadeDur: { value: 0.4 } }; // (a crossfade lasts uFadeDur seconds)
   function cardMesh(pg) {
     const g = new THREE.InstancedBufferGeometry(); g.index = quad.index; g.setAttribute('position', quad.attributes.position); g.setAttribute('uv', quad.attributes.uv);
     const A = {}; for (const k of ['aE', 'aO', 'aR', 'aU', 'aS', 'aT', 'aK']) { A[k] = new THREE.InstancedBufferAttribute(new Float32Array(CAP * 4), 4); A[k].setUsage(THREE.DynamicDrawUsage); g.setAttribute(k, A[k]); }
@@ -3987,7 +4012,7 @@ function createCards(THREE, renderer, env) {
     const m = new THREE.ShaderMaterial({
       uniforms: THREE.UniformsUtils.merge([THREE.UniformsLib.fog]), fog: true,
       vertexShader: `
-        attribute vec4 aE, aO, aR, aU, aS, aT, aK; uniform vec3 uRing; flat out vec4 vK;
+        attribute vec4 aE, aO, aR, aU, aS, aT, aK; uniform vec3 uRing; uniform float uNow, uFadeDur; flat out vec4 vK; out float vAlpha;
         varying vec3 vQ; varying vec2 vTex; flat out vec4 vE; flat out vec4 vO; flat out vec4 vT;
         #include <fog_pars_vertex>
         void main() {
@@ -3998,11 +4023,22 @@ function createCards(THREE, renderer, env) {
           vec3 Q = C + Rm * (aR.xyz * (aR.w + uv.x * aS.x) + aU.xyz * (aU.w + uv.y * aS.y));
           vQ = Q; vTex = aT.xy + uv * aT.zw; vE = vec4(C + Rm * (aE.xyz - C), aE.w); vO = aO; vT = aT; vK = aK;
           vec4 mvPosition = viewMatrix * vec4(Q, 1.0); gl_Position = projectionMatrix * mvPosition;
-          if (aT.z <= 0.0 || distance(aS.zw, uRing.xy) < uRing.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); // a free slot, or the object is a mesh now
+          // crossfades (aK.y: when it began, seconds; aK.z: 1 coming in, 2 going out). A card coming in (its object leaving the
+          // mesh ring, or a fresh bake) is blended over what it replaces, which still draws; one going out is blended over
+          // what replaces it (also inside the ring, over the mesh)
+          float ft = clamp((uNow - aK.y) / uFadeDur, 0.0, 1.0); bool fading = aK.z > 0.5 && ft < 1.0;
+          vAlpha = aK.z > 1.5 ? 1.0 - ft : ft;
+          bool hidden = aT.z <= 0.0 || (distance(aS.zw, uRing.xy) < uRing.z && !(fading && aK.z > 1.5)) || (aK.z > 1.5 && !fading);
+          #ifdef BLEND
+          if (!fading) hidden = true;
+          #else
+          if (fading) hidden = true;
+          #endif
+          if (hidden) gl_Position = vec4(0.0, 0.0, -2.0, 1.0); // a free slot, the object is a mesh now, faded out, or drawn by the other pass
           #include <fog_vertex>
         }`,
       fragmentShader: `
-        uniform sampler2D uPage; uniform float uTint; uniform mat4 projectionMatrix; flat in vec4 vK; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
+        uniform sampler2D uPage; uniform float uTint; uniform mat4 projectionMatrix; flat in vec4 vK; in float vAlpha; varying vec3 vQ; varying vec2 vTex; flat in vec4 vE; flat in vec4 vO; flat in vec4 vT;
         #include <fog_pars_fragment>
         void main() {
           // bilinear over the four nearest texels, each weighted by how much of it the object covers (so edges keep their
@@ -4026,7 +4062,12 @@ function createCards(THREE, renderer, env) {
           vec4 acc = vec4(col / cov, 0.0);
           float dz = dep / cov * vE.w; // how far behind (+) or in front of the card plane, along the bake axis
           vec3 P = vE.xyz + (vQ - vE.xyz) * (1.0 + dz / vO.w); // the baked surface point, on the ray it was seen along
-          vec4 cp = projectionMatrix * viewMatrix * vec4(P, 1.0); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
+          #ifdef BLEND
+          vec3 Pd = P + normalize(cameraPosition - P) * 0.3; // (a blended card sits a little in front of what it fades over, so it is not lost behind it)
+          #else
+          vec3 Pd = P;
+          #endif
+          vec4 cp = projectionMatrix * viewMatrix * vec4(Pd, 1.0); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
           gl_FragColor = vec4(pow(acc.rgb, vec3(2.2)) * 3.0, 1.0);
           if (uTint > 0.5) gl_FragColor.rgb = mix(gl_FragColor.rgb, vK.x > 1.5 ? vec3(0.8, 0.05, 0.05) : vK.x > 0.5 ? vec3(0.05, 0.1, 0.9) : vec3(0.05, 0.8, 0.1), 0.45); // (debug: how it was baked)
           #include <tonemapping_fragment>
@@ -4034,11 +4075,27 @@ function createCards(THREE, renderer, env) {
           #ifdef USE_FOG
           { float fd = -(viewMatrix * vec4(P, 1.0)).z; gl_FragColor.rgb = mix(gl_FragColor.rgb, fogColor, 1.0 - exp(-fogDensity * fogDensity * fd * fd)); }
           #endif
+          #ifdef BLEND
+          gl_FragColor.a = vAlpha;
+          #endif
         }`,
     });
-    m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; m.uniforms.uTint = cardU.uTint; // (set after the merge: merging clones textures, and a clone is not the target's)
+    m.uniforms.uRing = cardU.uRing; m.uniforms.uPage = { value: pg.rt.texture }; m.uniforms.uTint = cardU.uTint; m.uniforms.uNow = cardU.uNow; m.uniforms.uFadeDur = cardU.uFadeDur; // (set after the merge: merging clones textures, and a clone is not the target's)
     const mesh = new THREE.Mesh(g, m); mesh.layers.enable(1); mesh.frustumCulled = false; mesh.castShadow = false; mesh.receiveShadow = false; mesh.renderOrder = 0; mesh.userData.cards = true;
+    // the same instances again, for those in a crossfade: blended, after everything opaque
+    const mb = m.clone(); mb.uniforms = m.uniforms; mb.defines = { BLEND: 1 }; mb.transparent = true; mb.depthWrite = false;
+    pg.blend = new THREE.Mesh(g, mb); pg.blend.frustumCulled = false; pg.blend.castShadow = false; pg.blend.renderOrder = 10;
     return mesh;
+  }
+
+  // ---------------------------------------------------------------- crossfades
+  const dying = []; // old cards fading out after a rebake: [page, instance, slot, until]
+  function setMode(card, mode) { const A = card.slot.pg.attrs.aK; A.array[card.inst * 4 + 1] = cardU.uNow.value; A.array[card.inst * 4 + 2] = mode; A.needsUpdate = true; }
+  function retire() {
+    for (let i = dying.length - 1; i >= 0; i--) {
+      const [pg, inst, slot, until] = dying[i]; if (cardU.uNow.value < until) continue;
+      dying.splice(i, 1); freeSlot(slot); pg.attrs.aT.array[inst * 4 + 2] = 0; pg.attrs.aT.needsUpdate = true; pg.free.push(inst); pg.used -= slot.w * slot.h;
+    }
   }
 
   // ---------------------------------------------------------------- baking
@@ -4107,9 +4164,11 @@ function createCards(THREE, renderer, env) {
     let w = Math.ceil((r - l) * f * up * S.k * q), h = Math.ceil((t - b) * f * up * S.k * q); const big = Math.max(w, h); if (big > S.maxTex) { w = Math.ceil(w * S.maxTex / big); h = Math.ceil(h * S.maxTex / big); }
     w = Math.max(4, Math.min(w, S.maxTex)); h = Math.max(4, Math.min(h, S.maxTex));
     let slot = null; const old = rec.card;
-    if (old && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
+    const fadeOld = old && S.fade && rec.shown && vis; // (a card on screen is replaced by a crossfade: the new one is baked into a new slot)
+    if (old && !fadeOld && w <= old.slot.w && h <= old.slot.h && w * h >= 0.6 * old.slot.w * old.slot.h) { slot = old.slot; w = slot.w; h = slot.h; } // the same slot, baked over
     if (!slot) {
-      if (old) release(rec);
+      if (old && fadeOld) { old.slot.sh.recs?.delete(rec); old.slot.pg.recs[old.inst] = null; rec.card = null; stats.cards--; setMode(old, 2); dying.push([old.slot.pg, old.inst, old.slot, cardU.uNow.value + cardU.uFadeDur.value + 0.05]); }
+      else if (old) release(rec);
       slot = alloc(w, h) || (vis ? evictFor(w, h, rec, Dc) : null); // (never smaller: no room means the far version stays)
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
@@ -4143,7 +4202,7 @@ function createCards(THREE, renderer, env) {
     A.aS.array.set([(r - l) * Dc, (t - b) * Dc, rec.at[0], rec.at[1]], j);
     A.aT.array.set([slot.x, slot.y, w, h], j);
     { const ring = env.ring.value, inRing = (rec.at[0] - ring.x) ** 2 + (rec.at[1] - ring.y) ** 2 < ring.z * ring.z; // how it was baked (the debug tint): 0 a mesh in the ring, 1 within shadow range, 2 beyond
-      A.aK.array.set([inRing ? 0 : Math.hypot(rec.at[0] - eye.x, rec.at[1] - eye.z) < (env.shadowR || 50) ? 1 : 2, frame % 1000, 0, 0], j); }
+      A.aK.array.set([inRing ? 0 : Math.hypot(rec.at[0] - eye.x, rec.at[1] - eye.z) < (env.shadowR || 50) ? 1 : 2, cardU.uNow.value, 0, 0], j); }
     for (const a of Object.values(A)) a.needsUpdate = true;
     pg.mesh.geometry.instanceCount = Math.max(pg.mesh.geometry.instanceCount, inst + 1);
     if (!(old && old.slot === slot)) { pg.used += slot.w * slot.h; stats.cards++; }
@@ -4266,8 +4325,9 @@ function createCards(THREE, renderer, env) {
     frame++;
     const tu = performance.now();
     flushDirty();
-    if (!S.on) { for (const pg of pages) pg.mesh.visible = false; for (const r of active) setShown(r, false); cand.clear(); flushDirty(); return; }
-    for (const pg of pages) pg.mesh.visible = true;
+    if (!S.on) { for (const pg of pages) pg.mesh.visible = pg.blend.visible = false; for (const r of active) setShown(r, false); cand.clear(); flushDirty(); return; }
+    for (const pg of pages) pg.mesh.visible = pg.blend.visible = true;
+    cardU.uNow.value = performance.now() / 1000; retire();
     const eye = camera.getWorldPosition(_eye), ring = env.ring.value, R0 = S.cardR;
     if (Math.hypot(eye.x - activeAt.x, eye.z - activeAt.z) > 4) { // the records within reach
       activeAt.x = eye.x; activeAt.z = eye.z; const R1 = R0 + 8, prev = active; active = [];
@@ -4277,7 +4337,15 @@ function createCards(THREE, renderer, env) {
     }
     _pm.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse); frustum.setFromProjectionMatrix(_pm);
     const f = viewH / (camera.fov * Math.PI / 180);
-    if (!ringAt.equals(ring)) { ringAt.copy(ring); for (const r of active) { if (r.card && (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 >= ring.z * ring.z) setShown(r, true); else setShown(r, false); } } // (the ring moved: every flag at once, so nothing shows twice or not at all)
+    if (!ringAt.equals(ring)) { // the ring moved: every flag at once, so nothing shows twice or not at all; cards fade in over the
+      // meshes of what left the ring (they are kept a moment: see the plants' ring) and out over those of what entered it
+      ringAt.copy(ring);
+      for (const r of active) {
+        const inRing = (r.at[0] - ring.x) ** 2 + (r.at[1] - ring.y) ** 2 < ring.z * ring.z;
+        if (r.card && r._inRing !== undefined && inRing !== r._inRing && S.fade) setMode(r.card, inRing ? 2 : 1);
+        r._inRing = inRing; setShown(r, !!r.card && !inRing);
+      }
+    }
     const per = Math.ceil(active.length / SLICES);
     for (let k = 0; k < per && active.length; k++) {
       if (cursor >= active.length) { cursor = 0; Object.assign(stats, { stale: acc.stale, inView: acc.inView, maxErr: +acc.maxErr.toFixed(2), reach: Math.round(acc.reach), missing: acc.missing }); acc = { stale: 0, inView: 0, maxErr: 0, reach: 0, missing: 0 }; }
@@ -4350,7 +4418,7 @@ const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in win
 // ---------------------------------------------------------------- settings
 const settings = { forces: 'limited', seed: 1, age: 160, moisture: 'mesic', storms: 'occasional', geology: 'granite', region: 'temperate', season: 'summer', quality: isTouch ? 'low' : 'high', motion: 'full', view: 'first', body: 'hidden', place: 'forest' };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('foothold.settings') || '{}')); } catch (e) { /* storage unavailable */ }
-try { if (/(^|[?#&])gym\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'gym'; } catch (e) { /* no location */ }
+try { if (/(^|[?#&])gym\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'gym'; if (/(^|[?#&])lod\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'lod'; } catch (e) { /* no location */ }
 try { // world settings in the link, e.g. #region=mediterranean&season=autumn&seed=4 (shareable, and used by tests)
   const q = new URLSearchParams(location.hash.slice(1));
   for (const k of ['region', 'season', 'moisture', 'geology', 'storms']) if (q.get(k)) settings[k] = q.get(k);
@@ -5416,7 +5484,7 @@ const treeMats = {
 };
 const plantLib = new Map(); // key -> { P, hRep, crRep, barkGeo, leafGeo, bark, leaf, cap, n }
 let plantCells = new Map(), plantGroup = null;
-const plantNear = { cx: 1e9, cz: 1e9 };
+const plantNear = { cx: 1e9, cz: 1e9, pick: [], keep: [], keepUntil: 0 }; const CARD_FADE = 0.4;
 function plantClass(d) { let best = 0; for (let i = 1; i < PCLASS.length; i++) if (Math.abs(Math.log(d / PCLASS[i])) < Math.abs(Math.log(d / PCLASS[best]))) best = i; return best; }
 // Live crown length as a share of height. Grown in a stand, a tree sheds its shaded lower limbs (the species
 // fraction from worldgen); a young one in the open keeps live limbs nearly to the ground, how nearly depending on
@@ -5744,12 +5812,15 @@ function plantMeshes(v, need) { // (re)allocate a variant's instanced meshes to 
   for (const m of [v.bark, v.leaf]) { m.layers.enable(1); m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
   v.cap = cap; v.bendA = bend; v.wobA = wob; plantGroup.add(v.bark, v.leaf);
 }
-function refreshPlants(px, pz, force) {
+function refreshPlants(px, pz, force, expire = false) { // expire: only to drop the meshes kept for a crossfade
   if (!force && Math.hypot(px - plantNear.cx, pz - plantNear.cz) < 5) return;
   plantNear.cx = px; plantNear.cz = pz;
   if (PLANT_R <= 0) { for (const v of plantLib.values()) if (v.bark) v.bark.visible = v.leaf.visible = false; uNear.value.set(px, pz, 0); refreshRoots(px, pz); return; }
   const pick = [], R2 = PLANT_R * PLANT_R, c0 = Math.floor((px - PLANT_R + HALF) / 16), c1 = Math.floor((px + PLANT_R + HALF) / 16), d0 = Math.floor((pz - PLANT_R + HALF) / 16), d1 = Math.floor((pz + PLANT_R + HALF) / 16);
   for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) if ((r.x - px) ** 2 + (r.z - pz) ** 2 < R2 && !r.custom) pick.push(r);
+  // trees that have just left the ring keep their meshes while their cards fade in over them (CARD_FADE seconds)
+  if (!expire) { const now = new Set(pick); plantNear.keep = cards.S.fade ? (plantNear.pick || []).filter((r) => !now.has(r) && !r.custom) : []; plantNear.keepUntil = performance.now() + CARD_FADE * 1000 + 60; }
+  plantNear.pick = pick.slice(); for (const r of plantNear.keep || []) pick.push(r);
   for (const r of brokenTrees) { const on = (r.x - px) ** 2 + (r.z - pz) ** 2 < R2; r.custom.bark.visible = r.custom.leaf.visible = on; }
   for (const v of plantLib.values()) v.n = 0;
   for (const r of pick) r.v.n++;
@@ -7938,6 +8009,7 @@ function buildGymExtras(rocks) {
   });
 }
 function gymCell(ci, cj) { // a little grass and litter, plus captured near-field items in this cell
+  if (W.lod) return []; // (the LOD line: bare ground)
   const r = mulberry32(hash3(ci, cj, 5)), items = [], x0 = ci * NC - HALF, z0 = cj * NC - HALF;
   for (let k = 0; k < 26; k++) { const s = 0.2 + 0.3 * r(); items.push(['grass', x0 + r() * NC, z0 + r() * NC, r() * 6.28, s * 1.6, s, 0.8 + 0.3 * r(), r()]); }
   for (let k = 0; k < 8; k++) { const s = 0.35 + 0.5 * r(); items.push(['litter', x0 + r() * NC, z0 + r() * NC, r() * 6.28, s, s, 0.8 + 0.35 * r(), r()]); }
@@ -7945,14 +8017,16 @@ function gymCell(ci, cj) { // a little grass and litter, plus captured near-fiel
   return items;
 }
 function goStation(i) {
+  if (W.lod) { const t = W.trees[0]; player.x = t.x - 20; player.z = t.z + 6; player.yaw = -Math.PI / 2; player.pitch = -0.02; showStation(); return; } // (the LOD line: start off its first tree, looking along it)
   const n = W.gym.stations.length; gymAt = ((i % n) + n) % n;
   const [x, z] = gymToWorld(gymAt, 0, -4);
   player.x = x; player.z = z; player.yaw = 0; player.pitch = W.gym.stations[gymAt].pitch ?? -0.12;
   refreshNear(x, z, true); resetRig(); showStation();
 }
-function showStation() { const s = W.gym.stations[gymAt]; $('hudWorld').textContent = `Gym ${gymAt + 1}/${W.gym.stations.length} · ${s.name}`; $('hudHere').textContent = gymStatus(); }
+function showStation() { if (W.lod) { $('hudWorld').textContent = `LOD line · ${W.trees.length} trees`; $('hudHere').textContent = 'every species at two sizes, along x'; return; }
+ const s = W.gym.stations[gymAt]; $('hudWorld').textContent = `Gym ${gymAt + 1}/${W.gym.stations.length} · ${s.name}`; $('hudHere').textContent = gymStatus(); }
 const gymProgress = () => { const [, oz] = stationOrigin(gymAt); return oz - player.z; };
-function gymStatus() { const s = W.gym.stations[gymAt]; return `intended: ${s.plan || '—'} · [ ] or ◀ ▶ to change, R or ↺ to restart`; }
+function gymStatus() { if (W.lod) return 'every species at two sizes, along x'; const s = W.gym.stations[gymAt]; return `intended: ${s.plan || '—'} · [ ] or ◀ ▶ to change, R or ↺ to restart`; }
 // How deep the body is in any gym solid: each of its capsules (sampled along) against the exact boxes and the rails.
 const _gp = new THREE.Vector3();
 function gymPen() {
@@ -10443,6 +10517,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   const c1 = performance.now();
   patchTick(dt); followFields(player.x, player.z);
   refreshNear(player.x, player.z);
+  if (plantNear.keep.length && performance.now() > plantNear.keepUntil) { plantNear.keep = []; refreshPlants(plantNear.cx, plantNear.cz, true, true); } // (the crossfade is over: those meshes go)
   const c2 = performance.now();
   applyCamera();
   breakTarget(); pushUpdate(dt);
@@ -10545,14 +10620,14 @@ plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.
 }
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
-  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value;
+  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
   sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -10711,7 +10786,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
@@ -10775,6 +10850,7 @@ async function start() {
   try {
     applyQuality();
     if (settings.place === 'gym') W = buildGymWorld(loadCaptures());
+    else if (settings.place === 'lod') W = buildLodWorld();
     else W = await generateWorld({ seed: settings.seed, age: settings.age, moisture: settings.moisture, storms: settings.storms, geology: settings.geology, region: settings.region, season: settings.season }, async (msg, p) => {
       stage.textContent = msg; fill.style.width = `${Math.round(p * 100)}%`; await nextFrame();
     });
