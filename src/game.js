@@ -108,6 +108,10 @@ sun.shadow.camera.left = -48; sun.shadow.camera.right = 48; sun.shadow.camera.to
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 320;
 sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
 scene.add(sun, sun.target); sun.shadow.camera.layers.enable(2);
+// Shadows fade out toward the edge of the shadow map (from 70% to 95% of the way out from its centre, in the light's
+// frame) instead of stopping at it: the map follows you, and a hard edge drew a moving line of light across the ground
+THREE.ShaderChunk.shadowmap_pars_fragment = THREE.ShaderChunk.shadowmap_pars_fragment.replace('\t\treturn shadow;', '\t\treturn mix( shadow, 1.0, smoothstep( 0.7, 0.95, 2.0 * length( shadowCoord.xy - 0.5 ) ) );');
+if (!THREE.ShaderChunk.shadowmap_pars_fragment.includes('smoothstep( 0.7, 0.95')) console.error('shadow edge fade: the shader chunk did not match');
 
 // sky dome
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1200, 32, 16), new THREE.ShaderMaterial({
@@ -1042,7 +1046,7 @@ const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // Shadows: within SHADOW_R of you (the shadow map's reach) every live tree casts its grown plant's shadow, also beyond the
 // mesh ring (shadow-only meshes on layer 2, which only the sun's shadow camera draws), and the far versions cast none
 // there. So a card baked anywhere in that reach is shaded as its mesh would be: its own leaves' shadows, not a blob's.
-const SHADOW_R = 50, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+const SHADOW_R = 50, shadowAt = { x: 1e9, z: 1e9 }, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
 // (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
 const cards = createCards(THREE, renderer, { lights: [sun, hemi], ring: uNear, scene, shadowR: 50, quality: settings.quality, onPage: (m) => scene.add(m) });
@@ -1449,10 +1453,11 @@ function shadowMeshes(v, need) { // a variant's shadow-only instanced meshes (ow
   for (const m of [v.sbark, v.sleaf]) { m.layers.set(2); m.frustumCulled = false; m.castShadow = true; m.receiveShadow = false; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
   v.scap = cap; v.sbendA = bend; v.swobA = wob; plantGroup.add(v.sbark, v.sleaf);
 }
-function refreshShadowPlants(px, pz) { // the trees between the ring and SHADOW_R: their grown plants, for the shadow map only
-  const R1 = PLANT_R * PLANT_R, R2 = SHADOW_R * SHADOW_R, pick = [];
+function refreshShadowPlants(px, pz) { // the trees between the ring and SHADOW_R of you: their grown plants, for the shadow map only
+  // (redone every metre you move, so trees switch from their far version's shadow to their own a few at a time, not a ring at once)
+  const R1 = PLANT_R * PLANT_R, R2 = SHADOW_R * SHADOW_R, pick = [], rx = plantNear.cx, rz = plantNear.cz; shadowAt.x = px; shadowAt.z = pz;
   const c0 = Math.floor((px - SHADOW_R + HALF) / 16), c1 = Math.floor((px + SHADOW_R + HALF) / 16), d0 = Math.floor((pz - SHADOW_R + HALF) / 16), d1 = Math.floor((pz + SHADOW_R + HALF) / 16);
-  for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) { const q = (r.x - px) ** 2 + (r.z - pz) ** 2; if (q >= R1 && q < R2 && !r.custom && r.v.cast) pick.push(r); }
+  for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) { const q = (r.x - px) ** 2 + (r.z - pz) ** 2; if (q < R2 && (r.x - rx) ** 2 + (r.z - rz) ** 2 >= R1 && !r.custom && r.v.cast) pick.push(r); }
   for (const v of plantLib.values()) v.sn = 0;
   for (const r of pick) r.v.sn++;
   for (const v of plantLib.values()) { if (v.sn) shadowMeshes(v, v.sn); v.sfill = 0; }
@@ -6116,6 +6121,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   const c1 = performance.now();
   patchTick(dt); followFields(player.x, player.z);
   refreshNear(player.x, player.z);
+  if (PLANT_R > 0 && Math.hypot(player.x - shadowAt.x, player.z - shadowAt.z) > 1) { refreshShadowPlants(player.x, player.z); shadowDirty = true; }
   if (plantNear.keep.length && performance.now() > plantNear.keepUntil) { plantNear.keep = []; refreshPlants(plantNear.cx, plantNear.cz, true, true); } // (the crossfade is over: those meshes go)
   const c2 = performance.now();
   applyCamera();
