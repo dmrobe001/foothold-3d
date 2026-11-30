@@ -4114,8 +4114,9 @@ function createCards(THREE, renderer, env) {
       if (!slot) { stats.failed++; fullAt = frame; return false; }
     }
     // render the object alone into the scratch target, then copy it into its slot
-    // supersampled when its texels are coarser than the screen's pixels, so its coverage of each texel is known
-    const kd = w / Math.max(1e-6, (r - l) * f); let m = Math.max(1, Math.min(4, Math.ceil(0.999 / kd))); while (m > 1 && Math.max(w, h) * m > 2048) m--;
+    // supersampled (at least 2 × 2, more when its texels are coarser than the screen's pixels), so each texel's colour
+    // is the mean of what it covers and its coverage is known
+    const kd = w / Math.max(1e-6, (r - l) * f); let m = Math.max(2, Math.min(4, Math.ceil(0.999 / kd))); while (m > 1 && Math.max(w, h) * m > 2048) m--; // (always at least 2 × 2 samples a texel: a card drawn once per texel, as one baked from just past a band's edge was, shaded and edged differently from its neighbours)
     if (!scratch || scratch.width < w * m || scratch.height < h * m) { const W2 = Math.max(w * m, scratch?.width || 0, 256), H2 = Math.max(h * m, scratch?.height || 0, 256); scratch?.dispose(); scratch = new THREE.WebGLRenderTarget(W2, H2, { generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }); }
     bakeCam.position.copy(eye); bakeCam.up.copy(_up); bakeCam.lookAt(c); bakeCam.updateMatrixWorld(true);
     bakeCam.projectionMatrix.makePerspective(l * zn, r * zn, t * zn, b * zn, zn, zf); bakeCam.projectionMatrixInverse.copy(bakeCam.projectionMatrix).invert();
