@@ -6187,6 +6187,81 @@ $('bPerfCopy').addEventListener('click', async () => {
   try { await navigator.clipboard.writeText(txt); $('bPerfCopy').textContent = 'Copied'; } catch (e) { $('perfOut').select(); $('bPerfCopy').textContent = 'Select and copy'; }
   setTimeout(() => { $('bPerfCopy').textContent = 'Copy report'; }, 2000);
 });
+// The bake benchmark: what one bake costs on this device, to choose the error threshold, the texels per pixel and how far
+// meshes reach. Each case is timed by making the graphics card finish (reading back one pixel) and subtracting the cost
+// of that read alone; a case runs inside one task, so the game's own frames do not interleave. Cases:
+//   objects: a grown sapling, a mid tree and a big tree, each baked at 32, 128 and 512 px (fixed cost and triangles
+//            against pixels)
+//   switching: 16 mid-tree bakes into 16 separate targets, against the same 16 into one atlas (one target)
+//   empty: 16 target switches that only clear (the fixed cost alone)
+//   region: everything in a 64 m square of the world 100 m and 250 m ahead, baked as one picture at 256 to 1024 px
+async function bakeBenchmark(log) {
+  const gl = renderer.getContext(), px = new Uint8Array(4), sync = (rt) => renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, px);
+  const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevShadow = renderer.shadowMap.needsUpdate;
+  renderer.autoClear = false; renderer.shadowMap.needsUpdate = false;
+  const targets = new Map(), target = (w, h) => { const k = `${w}x${h}`; if (!targets.has(k)) targets.set(k, new THREE.WebGLRenderTarget(w, h, { generateMipmaps: false })); return targets.get(k); };
+  const time1 = (rt, n, f) => { sync(rt); const t0 = performance.now(); for (let i = 0; i < n; i++) f(i); sync(rt); return (performance.now() - t0) / n; };
+  const time = (rt, n, f) => Math.min(time1(rt, n, f), time1(rt, n, f), time1(rt, n, f)); // (best of three: the first can carry a compile or an upload)
+  const idle = (rt) => time(rt, 1, () => {}); // a bare sync
+  const pause = () => new Promise((r) => setTimeout(r, 30));
+  const lines = []; const say = (s) => { lines.push(s); log(lines.join('\n')); };
+  // a species the world has plenty of
+  const counts = new Map(); for (const t of W.trees) if (t.st === 0) counts.set(t.sp, (counts.get(t.sp) || 0) + 1);
+  const sp = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  const obj = (ci) => { const v = plantVariant(sp, ci, 1, 0), s = new THREE.Scene(), conifer = isConifer(sp);
+    const lm = new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: 0.4, side: THREE.DoubleSide, vertexColors: true }), bm = new THREE.MeshBasicMaterial({ map: tex.bark });
+    s.add(new THREE.Mesh(v.barkGeo, bm), new THREE.Mesh(v.leafGeo, lm)); const tris = (v.barkGeo.index.count + v.leafGeo.index.count) / 3; return { s, tris, mats: [lm, bm] }; };
+  const ocam = new THREE.OrthographicCamera(-0.6, 0.6, 1.05, -0.05, 0.1, 10); ocam.position.set(0, 0.5, 5); ocam.lookAt(0, 0.5, 0);
+  try {
+    say(`bake benchmark · species ${SPECIES[sp].name ?? sp} · ${renderer.domElement.width}×${renderer.domElement.height} canvas`);
+    const one = target(512, 512); idle(one); const base = Math.min(idle(one), idle(one), idle(one));
+    say(`a bare sync (subtracted below): ${base.toFixed(2)} ms`);
+    for (const [name, ci] of [['sapling', 1], ['mid tree', 3], ['big tree', 5]]) {
+      const O = obj(ci); const row = [];
+      for (const S of [32, 128, 512]) {
+        const rt = target(S, S); renderer.setRenderTarget(rt); renderer.render(O.s, ocam); sync(rt); // (compile, upload)
+        const ms = time(rt, 8, () => { renderer.setRenderTarget(rt); renderer.clear(true, true, false); renderer.render(O.s, ocam); }) - base / 8;
+        row.push(`${S} px ${ms.toFixed(2)} ms`);
+      }
+      say(`${name} (${Math.round(O.tris)} triangles): ${row.join(' · ')}`); O.mats.forEach((m) => m.dispose()); await pause();
+    }
+    { // switching: 16 targets against one atlas
+      const O = obj(3), sep = Array.from({ length: 16 }, () => new THREE.WebGLRenderTarget(128, 128, { generateMipmaps: false })), atlas = target(512, 512);
+      for (const rt of sep) { renderer.setRenderTarget(rt); renderer.render(O.s, ocam); } sync(sep[15]);
+      const a = time(sep[15], 1, () => { for (const rt of sep) { renderer.setRenderTarget(rt); renderer.clear(true, true, false); renderer.render(O.s, ocam); } }) - base;
+      const b = time(atlas, 1, () => { for (let i = 0; i < 16; i++) { atlas.viewport.set((i % 4) * 128, Math.floor(i / 4) * 128, 128, 128); atlas.scissor.copy(atlas.viewport); atlas.scissorTest = true; renderer.setRenderTarget(atlas); renderer.clear(true, true, false); renderer.render(O.s, ocam); } atlas.scissorTest = false; atlas.viewport.set(0, 0, 512, 512); }) - base;
+      const e = time(sep[15], 1, () => { for (const rt of sep) { renderer.setRenderTarget(rt); renderer.clear(true, true, false); } }) - base;
+      say(`16 mid-tree bakes at 128 px: 16 targets ${a.toFixed(1)} ms (${(a / 16).toFixed(2)} each) · one atlas ${b.toFixed(1)} ms (${(b / 16).toFixed(2)} each) · 16 empty target switches ${e.toFixed(2)} ms`);
+      sep.forEach((rt) => rt.dispose()); O.mats.forEach((m) => m.dispose()); await pause();
+    }
+    { // a region of the world as one picture
+      const fx = -Math.sin(player.yaw), fz = -Math.cos(player.yaw), eye = new THREE.Vector3(player.x, ground(player.x, player.z) + 1.7, player.z);
+      for (const d of [100, 250]) {
+        const cx = player.x + fx * d, cz = player.z + fz * d, cy = farGround(cx, cz) + 8, cam = new THREE.PerspectiveCamera(2 * Math.atan(46 / d) * 180 / Math.PI, 1, Math.max(1, d - 50), d + 50);
+        cam.position.copy(eye); cam.lookAt(cx, cy, cz); cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+        const row = [];
+        for (const S of [256, 512, 1024]) {
+          const rt = target(S, S); renderer.setRenderTarget(rt); renderer.render(scene, cam); sync(rt);
+          const ms = time1(rt, 2, () => { renderer.setRenderTarget(rt); renderer.clear(true, true, false); renderer.render(scene, cam); }) - base / 2;
+          row.push(`${S} px ${ms.toFixed(1)} ms`);
+        }
+        renderer.setRenderTarget(target(256, 256)); renderer.render(scene, cam); const I = renderer.info.render;
+        say(`64 m of world ${d} m ahead (${Math.round(I.triangles / 1000)}k triangles, ${I.calls} draws): ${row.join(' · ')}`); await pause();
+      }
+    }
+    say('times are per bake, after the graphics card has finished it; the game draws ~60 frames a second at 16 ms each');
+  } finally {
+    for (const rt of targets.values()) rt.dispose();
+    renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.shadowMap.needsUpdate = prevShadow || true;
+  }
+  return lines.join('\n');
+}
+$('bBake').addEventListener('click', async () => {
+  if (benching) return; benching = true; $('bBake').disabled = true; const was = running; running = false;
+  try { const txt = await bakeBenchmark((t) => { $('perfLive').textContent = t; }); $('perfOut').value = `${perfHeader()}\n\n${txt}\n\n${gpuMemReport()}`; }
+  catch (e) { $('perfLive').textContent = `bake benchmark failed: ${e.message}`; }
+  benching = false; $('bBake').disabled = false; running = was;
+});
 // The benchmark: stand still, then for each configuration settle for 1.5 s (shader compiles, refills) and measure 3 s.
 const BENCH = [
   ['baseline (your settings)', {}],
@@ -6314,7 +6389,7 @@ window.foothold = {
   bio: { BIO, stats: bioStats, reset() { bioStats.n = 0; bioStats.over = {}; bioStats.peakT = {}; bioStats.peakS = {}; } },
   loco: { stemAt, stemUnder, assess, grade, holdsNear, placeContact, stability, quadAllows, limbAt, GAIT4, TRACTION, get need() { return body.need; }, get q() { return body.q; } }, col: { topOf, supportAt, ceilingAt, duckPosture, saplings: () => saplingCells, steerAround, stemPushOut, stemObstacles, footSupport, supportGrad, slopeAt, trunkHit, solids: () => solids }, rig,
   pause() { running = false; },
-  gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }),
+  gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }), bakeBenchmark: () => bakeBenchmark(() => {}),
   fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },
   view(x, y, z, tx, ty, tz) { // free camera for inspection: player stands at the target so near detail loads there
