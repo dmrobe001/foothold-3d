@@ -6610,7 +6610,7 @@ let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes =
 function buildWorld() {
   if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
-  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null; solidTiles.clear();
+  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; skirtMesh = null; solidTiles.clear(); skirtH.clear(); buildSkirt.pos = null;
   patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; revealQueue.length = 0; genReset();
   Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
   patchData.set(pkey(W.pi, W.pj), W);
@@ -6909,12 +6909,18 @@ function reducePatch(P) {
   if (patchHit === P) patchHit = null;
 }
 
+const skirtH = new Map();
 function buildSkirt() {
   if (skirtMesh) { skirtMesh.parent?.remove(skirtMesh); }
   const c = 16, ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD), n = (5 * WORLD) / c, x0 = (ci - 2) * WORLD - HALF, z0 = (cj - 2) * WORLD - HALF;
-  if (!buildSkirt.pos || buildSkirt.at !== `${ci},${cj}`) { // heights (the terrain before erosion) only when the centre patch changes
-    const pos = new Float32Array((n + 1) * (n + 1) * 3);
-    for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) { const x = x0 + i * c, z = z0 + j * c, k = (j * (n + 1) + i) * 3; pos[k] = x; pos[k + 1] = (rawH ? farGround(x, z) : 0) - 0.4; pos[k + 2] = z; }
+  if (!buildSkirt.pos || buildSkirt.at !== `${ci},${cj}`) { // heights (the terrain before erosion) only when the centre patch changes, and each vertex's only once (kept by grid index)
+    const pos = new Float32Array((n + 1) * (n + 1) * 3), H = skirtH;
+    for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) {
+      const x = x0 + i * c, z = z0 + j * c, k = (j * (n + 1) + i) * 3, key = Math.round((x + HALF) / c) * 1048576 + Math.round((z + HALF) / c);
+      let h = H.get(key); if (h === undefined) { h = (rawH ? farGround(x, z) : 0) - 0.4; H.set(key, h); }
+      pos[k] = x; pos[k + 1] = h; pos[k + 2] = z;
+    }
+    if (H.size > 200000) H.clear(); // (a long walk: start over)
     buildSkirt.pos = pos; buildSkirt.at = `${ci},${cj}`;
   }
   const pos = buildSkirt.pos, idx = [];
@@ -9363,7 +9369,7 @@ function toggle(id, force) {
     const show = p === id ? (force ?? $(p).hidden) : false;
     $(p).hidden = !show; $(b).setAttribute('aria-pressed', String(show));
   }
-  if (id === 'pMap' && !$('pMap').hidden) drawMapTop();
+  if (id === 'pMap' && !$('pMap').hidden) { if (patchAt(player.x, player.z) !== mapP) drawMapBase(); drawMapTop(); } // (the base is drawn for the patch you are in, when the map is opened)
   if (id === 'pStand' && !$('pStand').hidden) drawFigures();
 }
 for (const [p, b] of Object.entries(panels)) $(b).addEventListener('click', () => toggle(p));
@@ -9572,7 +9578,7 @@ function patchTick(dt) {
     for (const [k, L] of patchLive) { const d = Math.hypot(Math.max(0, Math.abs(player.x - L.P.ox) - HALF), Math.max(0, Math.abs(player.z - L.P.oz) - HALF)); if (d > UNINSTALL_R && !installQueue.some((q) => q.k === k)) uninstallPatch(k); }
     for (const [k, P] of patchData) if (!P.reduced && !P.gym && Math.hypot(Math.max(0, Math.abs(player.x - P.ox) - HALF), Math.max(0, Math.abs(player.z - P.oz) - HALF)) > REDUCE_R && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) reducePatch(P);
     logSolidsNear();
-    if (skirtMesh && (skirtMesh.userData.at[0] !== ci || skirtMesh.userData.at[1] !== cj)) { buildSkirt(); if (patchAt(player.x, player.z) !== mapP) drawMapBase(); }
+    if (skirtMesh && (skirtMesh.userData.at[0] !== ci || skirtMesh.userData.at[1] !== cj)) { buildSkirt(); if (!$('pMap').hidden && patchAt(player.x, player.z) !== mapP) drawMapBase(); }
   }
   const w = genWorker();
   if (w && gen.ready && !gen.busy) {
