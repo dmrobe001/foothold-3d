@@ -167,6 +167,7 @@
   <div class="form">
     <label for="qShadow">Shadows<select id="qShadow"><option value="1">Every frame</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame</option><option value="0">Off</option></select></label>
     <label for="qShFilter">Shadow edges<select id="qShFilter"><option value="pcss" selected>Sun disc (blur grows with height)</option><option value="plain">Plain filter (old)</option></select></label>
+    <label for="qFeetSh">Feet shadows (6 m, finest)<select id="qFeetSh"><option value="1" selected>On, every frame</option><option value="0">Off</option></select></label>
     <label for="qNearSh">Near shadows (low things, sharp)<select id="qNearSh"><option value="2" selected>Every 2nd frame (between main map redraws)</option><option value="1">Every frame</option><option value="0">Off</option></select></label>
     <label for="qFarSh">Far shadows (world-fixed tiles to 256 m)<select id="qFarSh"><option value="4" selected>One tile every 4th frame</option><option value="16">One tile every 16th frame</option><option value="0">Off (main map only)</option></select></label>
     <label for="qLeafSh">Trees cast their full mesh out to<select id="qLeafSh"><option value="25" selected>25 m (the grown ring)</option><option value="35">35 m</option><option value="50">50 m</option></select></label>
@@ -4547,7 +4548,7 @@ sunNear.castShadow = true; sunNear.shadow.camera.left = -NEAR_SH.half; sunNear.s
 sunNear.shadow.camera.near = 1; sunNear.shadow.camera.far = 320; sunNear.shadow.bias = -0.00008; sunNear.shadow.normalBias = 0.01;
 sunNear.shadow.camera.layers.enable(2); sunNear.shadow.camera.layers.enable(3); camera.layers.enable(3); // (3: ground cover, GC_LAYER)
 scene.add(sunNear, sunNear.target); // (after the sun: the sun is shadow light 0, this one 1)
-const shCls = { uShN: { value: new THREE.Vector4(0, 0, 0, 0) }, uShG: { value: new THREE.Vector4(0, 0, NEAR_SH.h, 1) }, uShP: { value: new THREE.Vector2(2 / 96, 1 / NEAR_SH.half) } };
+const shCls = { uShF: { value: new THREE.Vector4(2.5, 1.2, 1 / 3, 0) }, uShN: { value: new THREE.Vector4(0, 0, 0, 0) }, uShG: { value: new THREE.Vector4(0, 0, NEAR_SH.h, 1) }, uShP: { value: new THREE.Vector2(2 / 96, 1 / NEAR_SH.half) } };
 function shadowClassPatch(sh) { // (this: the depth material; userData.shAll: its casters all go in the main map, none in the near one)
   Object.assign(sh.uniforms, shCls);
   const v0 = sh.vertexShader, f0 = sh.fragmentShader;
@@ -4556,11 +4557,13 @@ function shadowClassPatch(sh) { // (this: the depth material; userData.shAll: it
 		vec3 vp = ( gl_Position.xyz / gl_Position.w - projectionMatrix[ 3 ].xyz ) / vec3( projectionMatrix[ 0 ][ 0 ], projectionMatrix[ 1 ][ 1 ], projectionMatrix[ 2 ][ 2 ] );
 		vShW = transpose( mat3( viewMatrix ) ) * ( vp - viewMatrix[ 3 ].xyz ); vShP = projectionMatrix[ 0 ][ 0 ];
 	}`);
-  sh.fragmentShader = (this?.userData?.shAll ? '#define SH_ALL\n' : '') + 'uniform vec4 uShN; uniform vec4 uShG; uniform vec2 uShP;\nvarying vec3 vShW;\nvarying float vShP;\n' + f0.replace('void main() {', `void main() {
+  sh.fragmentShader = (this?.userData?.shAll ? '#define SH_ALL\n' : '') + 'uniform vec4 uShF; uniform vec4 uShN; uniform vec4 uShG; uniform vec2 uShP;\nvarying vec3 vShW;\nvarying float vShP;\n' + f0.replace('void main() {', `void main() {
 	#ifndef SH_ALL
 	if ( uShN.w > 0.0 ) { // low and near: the near map's; everything else: the main map's (other cameras keep all)
 		float hgt = vShW.y - ( uShN.z + dot( uShG.xy, vShW.xz - uShN.xy ) ), d = length( vShW.xz - uShN.xy );
-		if ( abs( vShP - uShP.y ) < 1e-4 * uShP.y ) { if ( hgt > uShG.z || d > uShN.w + uShG.w ) discard; }
+		bool feet = uShF.w > 0.0 && hgt <= uShF.y && d <= uShF.x; // (the feet map's: a subset of the near map's)
+		if ( abs( vShP - uShF.z ) < 1e-4 * uShF.z ) { if ( hgt > uShF.y || d > uShF.x + 0.5 ) discard; }
+		else if ( abs( vShP - uShP.y ) < 1e-4 * uShP.y ) { if ( hgt > uShG.z || d > uShN.w + uShG.w || feet ) discard; }
 		else if ( abs( vShP - uShP.x ) < 1e-4 * uShP.x && hgt <= uShG.z && d <= uShN.w ) discard;
 	}
 	#endif`);
@@ -4585,6 +4588,9 @@ function shadowClassPatch(sh) { // (this: the depth material; userData.shAll: it
 			if ( shE > 0.0 ) shF = getShadowX( directionalShadowMap[ 2 ], directionalLightShadows[ 2 ].shadowMapSize, directionalLightShadows[ 2 ].shadowBias, directionalLightShadows[ 2 ].shadowRadius, vDirectionalShadowCoord[ 2 ], true, SH_FAR_PER_M );
 			#endif
 			float shT = mix( shS, shF, shE );
+			#if ( NUM_DIR_LIGHT_SHADOWS > 3 )
+			shT *= mix( getShadowX( directionalShadowMap[ 3 ], directionalLightShadows[ 3 ].shadowMapSize, directionalLightShadows[ 3 ].shadowBias, directionalLightShadows[ 3 ].shadowRadius, vDirectionalShadowCoord[ 3 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdge( vDirectionalShadowCoord[ 3 ] ) );
+			#endif
 			#if ( NUM_DIR_LIGHT_SHADOWS > 1 )
 			shT *= mix( getShadowX( directionalShadowMap[ 1 ], directionalLightShadows[ 1 ].shadowMapSize, directionalLightShadows[ 1 ].shadowBias, directionalLightShadows[ 1 ].shadowRadius, vDirectionalShadowCoord[ 1 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdge( vDirectionalShadowCoord[ 1 ] ) );
 			#endif
@@ -4611,6 +4617,19 @@ const farAtlas = new THREE.WebGLRenderTarget(FAR_SH.N, FAR_SH.N, { minFilter: TH
 const farTileRT = new THREE.WebGLRenderTarget(FAR_SH.N / FAR_SH.n, FAR_SH.N / FAR_SH.n, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
 sunFar.shadow.map = farAtlas;
 scene.add(sunFar, sunFar.target); // (shadow light 2)
+// ---- the feet map: the smallest, for what lies at your feet
+// A pixel of ground at your feet is 3-5 mm across, and a grass blade or a twig a few cm up casts an edge blurred by
+// under a millimetre, so its shadow really is that crisp. The near map's 2.7 cm texels (and the blur's floor of about a
+// texel) smeared it to a 2-3 cm smudge. This map, 6 m across (6 mm texels on the phone, 3 on the desktop), holds what is
+// within FEET_SH.r of you and lower than FEET_SH.h; the near map leaves those out, as the main map leaves out the near
+// map's. Redrawn every frame: the grass sways, and so do its shadows. (Shadow light 3; it reaches 0.5 m past r, for the
+// near map's redraw to catch a caster leaving it.)
+const FEET_SH = { r: 2.5, h: 1.2, half: 3, on: true, offPending: false };
+const sunFeet = new THREE.DirectionalLight(0x000000, 0);
+sunFeet.castShadow = true; Object.assign(sunFeet.shadow.camera, { left: -FEET_SH.half, right: FEET_SH.half, top: FEET_SH.half, bottom: -FEET_SH.half, near: 1, far: 320 }); sunFeet.shadow.camera.updateProjectionMatrix();
+sunFeet.shadow.bias = -0.00002; sunFeet.shadow.normalBias = 0.004;
+scene.add(sunFeet, sunFeet.target);
+shCls.uShF.value.set(FEET_SH.r, FEET_SH.h, 1 / FEET_SH.half, 1);
 // ---- when the maps are drawn
 // three.js draws shadow maps inside a render, and picks their casters by the layers of the camera being rendered, not
 // the light's. So every map here is drawn by hand, through its shadow renderer, with a stand-in camera that sees just
@@ -4619,25 +4638,26 @@ scene.add(sunFar, sunFar.target); // (shadow light 2)
 // the view's render (scene.onAfterRender), for the next frame: each frame's view uses the maps drawn after the last one.
 // shadowJobs says what to draw then (the frame loop sets it); the lights never redraw themselves.
 const layerCam = (...ls) => { const c = new THREE.Camera(); c.layers.disableAll(); for (const l of ls) c.layers.enable(l); return c; };
-const camMainSh = layerCam(0, 2), camNearSh = layerCam(0, 3), camFarSh = layerCam(0);
-const shadowJobs = { main: true, near: true, far: null };
-for (const L of [sun, sunNear, sunFar]) { L.shadow.autoUpdate = false; L.shadow.needsUpdate = false; }
+const camMainSh = layerCam(0, 2), camNearSh = layerCam(0, 3), camFarSh = layerCam(0), camFeetSh = layerCam(0, 3);
+const shadowJobs = { main: true, near: true, feet: true, far: null };
+for (const L of [sun, sunNear, sunFar, sunFeet]) { L.shadow.autoUpdate = false; L.shadow.needsUpdate = false; }
 function drawShadow(L, cam) { const sm = renderer.shadowMap; L.shadow.needsUpdate = true; sm.needsUpdate = true; sm.render([L], scene, cam); }
 // The near map leaves out the grown trees' foliage: one instanced mesh per variant holds every crown in the ring, so it
 // cannot be culled, and nearly all of it is high (it was 60% of the near pass's triangles). Its depth material is marked
 // shAll, so the main map keeps all of it, low leaves included.
-function drawNearShadow() {
+function drawNearShadow(L = sunNear, cam = camNearSh) { // (the feet map too)
   const off = []; if (plantGroup) for (const o of plantGroup.children) if (o.castShadow && o.customDepthMaterial === treeMats.nearFolDepth) { o.castShadow = false; off.push(o); }
-  drawShadow(sunNear, camNearSh); for (const o of off) o.castShadow = true;
+  drawShadow(L, cam); for (const o of off) o.castShadow = true;
 }
-function shadowsNow() { shadowJobs.main = shadowJobs.near = true; }
+function shadowsNow() { shadowJobs.main = shadowJobs.near = shadowJobs.feet = true; }
 scene.onAfterRender = () => {
-  if (!sun.castShadow) { shadowJobs.main = shadowJobs.near = false; shadowJobs.far = null; return; }
+  if (!sun.castShadow) { shadowJobs.main = shadowJobs.near = shadowJobs.feet = false; shadowJobs.far = null; return; }
   const prt = renderer.getRenderTarget();
   if (shadowJobs.main) drawShadow(sun, camMainSh);
   if (shadowJobs.near) { drawNearShadow(); if (!NEAR_SH.on && sunNear.shadow.map) NEAR_SH.offPending = false; }
+  if (shadowJobs.feet) { drawNearShadow(sunFeet, camFeetSh); if (!FEET_SH.on && sunFeet.shadow.map) FEET_SH.offPending = false; }
   if (shadowJobs.far) farDrawTile(...shadowJobs.far);
-  shadowJobs.main = shadowJobs.near = false; shadowJobs.far = null;
+  shadowJobs.main = shadowJobs.near = shadowJobs.feet = false; shadowJobs.far = null;
   renderer.setRenderTarget(prt);
 };
 const farMatrix = new THREE.Matrix4();
@@ -4689,18 +4709,21 @@ function farShadowsOn(on, every) { FAR_SH.on = on; FAR_SH.every = every; if (!on
 // (switching a map off never changes which lights cast shadows, which would renumber them: the near map is emptied
 // once by pointing its camera at nothing, and the far map is cleared)
 function nearShadowsOn(on) { if (NEAR_SH.on && !on) NEAR_SH.offPending = true; NEAR_SH.on = on; shCls.uShN.value.w = on ? NEAR_SH.r : 0; shadowDirty = true; }
-function placeNearShadow(px, pz, eye, gy, gx, gz) { // each frame: the near map's camera on you, and the sorting plane under you
+function feetShadowsOn(on) { if (FEET_SH.on && !on) FEET_SH.offPending = true; FEET_SH.on = on; shCls.uShF.value.w = on ? 1 : 0; }
+function placeNearShadow(px, pz, eye, gy, gx, gz) { // each frame: the near and feet maps' cameras on you, and the sorting plane under you
+  { const t = 2 * FEET_SH.half / sunFeet.shadow.mapSize.x, sx = Math.round(px / t) * t, sz = Math.round(pz / t) * t;
+    sunFeet.target.position.set(sx, eye - 1.6 + (FEET_SH.on ? 0 : 1e5), sz); sunFeet.position.copy(sunFeet.target.position).addScaledVector(sunDir, 150); }
   const t = 2 * NEAR_SH.half / sunNear.shadow.mapSize.x, sx = Math.round(px / t) * t, sz = Math.round(pz / t) * t;
   sunNear.target.position.set(sx, eye - 1.6 + (NEAR_SH.on ? 0 : 1e5), sz); sunNear.position.copy(sunNear.target.position).addScaledVector(sunDir, 150);
   shCls.uShN.value.set(px, pz, gy, NEAR_SH.on ? NEAR_SH.r : 0); shCls.uShG.value.x = gx; shCls.uShG.value.y = gz;
 }
 function nearShadowAtPlayer() { const x = player.x, z = player.z; placeNearShadow(x, z, player.eye, ground(x, z), (ground(x + 2, z) - ground(x - 2, z)) / 4, (ground(x, z + 2) - ground(x, z - 2)) / 4); }
 function shadowFilter(kind) { // 'pcss' or 'plain' (three.js's filter, for comparison): each light's radius carries it
-  for (const L of [sun, sunNear]) L.shadow.radius = (kind === 'plain' ? -1 : 1) * sunPenumbra(L.shadow);
+  for (const L of [sun, sunNear, sunFeet]) L.shadow.radius = (kind === 'plain' ? -1 : 1) * sunPenumbra(L.shadow);
   sunFar.shadow.radius = (kind === 'plain' ? -1 : 1) * SUN_DISC * FAR_SH.range / FAR_SH.S;
   shadowDirty = true;
 }
-sun.shadow.radius = sunPenumbra(sun.shadow); sunNear.shadow.radius = sunPenumbra(sunNear.shadow);
+sun.shadow.radius = sunPenumbra(sun.shadow); sunNear.shadow.radius = sunPenumbra(sunNear.shadow); sunFeet.shadow.radius = sunPenumbra(sunFeet.shadow);
 {
   const C = THREE.ShaderChunk.shadowmap_pars_fragment, i0 = C.indexOf('\tfloat getShadow('), i1 = C.indexOf('\tvec2 cubeToUV(');
   const pcss = `
@@ -5697,7 +5720,7 @@ const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 let SHADOW_R = 25; const shadowAt = { x: 1e9, z: 1e9 }, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
 // (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
-const cards = createCards(THREE, renderer, { lights: [sun, sunNear, sunFar, hemi] /* (all three shadow lights, in the scene's order: a card is shaded by the same maps as the world round it) */, ring: uNear, scene, get shadowR() { return SHADOW_R; }, quality: settings.quality, onPage: (m) => scene.add(m) });
+const cards = createCards(THREE, renderer, { lights: [sun, sunNear, sunFar, sunFeet, hemi] /* (all four shadow lights, in the scene's order: a card is shaded by the same maps as the world round it) */, ring: uNear, scene, get shadowR() { return SHADOW_R; }, quality: settings.quality, onPage: (m) => scene.add(m) });
 let shadowDirty = true, shadowCount = 0; // what casts shadows changed (a swap, a refresh, a hidden piece): redraw the shadow map this frame, whatever the shadow interval, or for a frame or three the new things wear the old things' shadows
 // A far instance whose object is drawn as its card (src/cards.js) is hidden by a negative instance colour: its colour
 // pass collapses it, while its shadow pass (which reads no colour) still draws it, so the object keeps its shadow.
@@ -10804,6 +10827,7 @@ function applyQuality() {
   sun.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024);
   sun.shadow.map?.dispose(); sun.shadow.map = null;
   sunNear.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024); sunNear.shadow.map?.dispose(); sunNear.shadow.map = null;
+  sunFeet.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024); sunFeet.shadow.map?.dispose(); sunFeet.shadow.map = null;
   resize();
 }
 function resize() { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
@@ -10895,7 +10919,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   nearShadowAtPlayer();
   // the near map every frame; the main map on its own interval (its light skips a redraw by turning auto-update off for this frame)
   farTick();
-  shadowJobs.main = shadowNow; shadowJobs.near = sunNear.castShadow && ((NEAR_SH.on && (NEAR_SH.every === 1 || !shadowNow)) || NEAR_SH.offPending || !sunNear.shadow.map); // (every 2nd: on the frames the main map skips) // (drawn after this frame's view: scene.onAfterRender)
+  shadowJobs.feet = sunFeet.castShadow && (FEET_SH.on || FEET_SH.offPending || !sunFeet.shadow.map); shadowJobs.main = shadowNow; shadowJobs.near = sunNear.castShadow && ((NEAR_SH.on && (NEAR_SH.every === 1 || !shadowNow)) || NEAR_SH.offPending || !sunNear.shadow.map); // (every 2nd: on the frames the main map skips) // (drawn after this frame's view: scene.onAfterRender)
   updateTiles();
   terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8);
   cards.update(camera, renderer.getDrawingBufferSize(_dbs).y);
@@ -10990,13 +11014,13 @@ plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.
 function applyPerfOpt() {
   PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; if (SHADOW_R !== +$('qLeafSh').value) { SHADOW_R = +$('qLeafSh').value; shadowAt.x = 1e9; } if (sunPictures !== ($('qSunPic').value === '1')) setSunPictures($('qSunPic').value === '1'); perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
   cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
-  sun.castShadow = sunNear.castShadow = sunFar.castShadow = perfOpt.shadow > 0; nearShadowsOn($('qNearSh').value !== '0'); NEAR_SH.every = +$('qNearSh').value || 2; farShadowsOn($('qFarSh').value !== '0', Math.max(1, +$('qFarSh').value)); if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
+  sun.castShadow = sunNear.castShadow = sunFar.castShadow = sunFeet.castShadow = perfOpt.shadow > 0; feetShadowsOn($('qFeetSh').value === '1' && $('qNearSh').value !== '0'); nearShadowsOn($('qNearSh').value !== '0'); NEAR_SH.every = +$('qNearSh').value || 2; farShadowsOn($('qFarSh').value !== '0', Math.max(1, +$('qFarSh').value)); if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qShFilter', 'qNearSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qShFilter', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -11144,6 +11168,7 @@ const BENCH = [
   ['shadows every frame', { qShadow: '1' }],
   ['shadows every 4th frame', { qShadow: '4' }],
   ['shadow filter plain (not sun disc)', { qShFilter: 'plain' }],
+  ['feet shadow map off', { qFeetSh: '0' }],
   ['near shadow map off', { qNearSh: '0' }],
   ['near shadow map every frame', { qNearSh: '1' }],
   ['leafy tree meshes cast to 35 m', { qLeafSh: '35' }],
@@ -11162,7 +11187,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qNearSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
