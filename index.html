@@ -174,8 +174,9 @@
   <div class="form">
     <label for="qShadow">Shadows<select id="qShadow"><option value="1">Every frame</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame</option><option value="0">Off</option></select></label>
     <label for="qShFilter">Shadow edges<select id="qShFilter"><option value="pcss" selected>Sun disc (blur grows with height)</option><option value="plain">Plain filter (old)</option></select></label>
-    <label for="qNearSh">Near shadows (low things, sharp)<select id="qNearSh"><option value="1" selected>On, every frame</option><option value="0">Off</option></select></label>
+    <label for="qNearSh">Near shadows (low things, sharp)<select id="qNearSh"><option value="2" selected>Every 2nd frame (between main map redraws)</option><option value="1">Every frame</option><option value="0">Off</option></select></label>
     <label for="qFarSh">Far shadows (world-fixed tiles to 256 m)<select id="qFarSh"><option value="4" selected>One tile every 4th frame</option><option value="16">One tile every 16th frame</option><option value="0">Off (main map only)</option></select></label>
+    <label for="qLeafSh">Leafy tree shadows out to<select id="qLeafSh"><option value="25">25 m (the grown ring only)</option><option value="35" selected>35 m</option><option value="50">50 m</option></select></label>
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
     <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Live cards</option><option value="0">Old far versions</option></select></label>
     <label for="qFade">Crossfade (mesh to card, old card to new)<select id="qFade"><option value="1" selected>On (0.4 s blend)</option><option value="0">Off (hard swap)</option></select></label>
