@@ -305,9 +305,10 @@ function placeNearShadow(px, pz, eye, gy, gx, gz) { // each frame: the near and 
   shCls.uShN.value.set(px, pz, gy, NEAR_SH.on ? NEAR_SH.r : 0); shCls.uShG.value.x = gx; shCls.uShG.value.y = gz;
 }
 function nearShadowAtPlayer() { const x = player.x, z = player.z; placeNearShadow(x, z, player.eye, ground(x, z), (ground(x + 2, z) - ground(x - 2, z)) / 4, (ground(x, z + 2) - ground(x, z - 2)) / 4); }
-function shadowFilter(kind) { // 'pcss' or 'plain' (three.js's filter, for comparison): each light's radius carries it
-  for (const L of [sun, sunNear, sunFeet]) L.shadow.radius = (kind === 'plain' ? -1 : 1) * sunPenumbra(L.shadow);
-  sunFar.shadow.radius = (kind === 'plain' ? -1 : 1) * SUN_DISC * FAR_SH.range / FAR_SH.S;
+function shadowFilter(kind, scale = 1) { // 'pcss' or 'plain' (three.js's filter, for comparison): each light's radius carries it; scale: the blur's strength (1: the sun's disc)
+  const k = (kind === 'plain' ? -1 : 1) * scale;
+  for (const L of [sun, sunNear, sunFeet]) L.shadow.radius = k * sunPenumbra(L.shadow);
+  sunFar.shadow.radius = k * SUN_DISC * FAR_SH.range / FAR_SH.S;
   shadowDirty = true;
 }
 sun.shadow.radius = sunPenumbra(sun.shadow); sunNear.shadow.radius = sunPenumbra(sunNear.shadow); sunFeet.shadow.radius = sunPenumbra(sunFeet.shadow);
@@ -335,10 +336,13 @@ sun.shadow.radius = sunPenumbra(sun.shadow); sunNear.shadow.radius = sunPenumbra
 				shadow /= 9.0;
 			} else {
 				// blockers: within the widest blur this map can need (40 m up), and at least two texels round
-				float rs = max( 0.5 * shadowRadius * 40.0 * perM, 2.0 * tx.x ), zb = 0.0, nb = 0.0;
-				for ( int j = 0; j < 8; j ++ ) { vec2 q = shadowCoord.xy + SH_DISC[ j ] * rs; float d = unpackRGBAToDepth( texture2D( shadowMap, wrap ? fract( q ) : q ) ); if ( d < shadowCoord.z ) { zb += d; nb += 1.0; } }
+				// (a crown's layers each blur by their own distance, and the shadow is their sum: the near ones, sharpest, make
+				// its structure. One blur for all, from the plain mean distance, smeared the low branches as if mid-crown; the
+				// harmonic mean leans on the nearest blockers)
+				float rs = max( 0.5 * shadowRadius * 40.0 * perM, 2.0 * tx.x ), zi = 0.0, nb = 0.0;
+				for ( int j = 0; j < 8; j ++ ) { vec2 q = shadowCoord.xy + SH_DISC[ j ] * rs; float d = unpackRGBAToDepth( texture2D( shadowMap, wrap ? fract( q ) : q ) ); if ( d < shadowCoord.z ) { zi += 1.0 / max( shadowCoord.z - d, 0.05 * perM ); nb += 1.0; } }
 				if ( nb > 0.0 ) {
-					float r = max( 0.5 * shadowRadius * ( shadowCoord.z - zb / nb ), 0.75 * tx.x ); // the blur's half-width
+					float r = max( 0.5 * shadowRadius * nb / zi, 0.75 * tx.x ); // the blur's half-width
 					shadow = 0.0;
 					for ( int j = 0; j < 8; j ++ ) shadow += shadowTap2( shadowMap, shadowMapSize, shadowCoord.xy + SH_DISC[ j ] * r, shadowCoord.z, wrap );
 					shadow /= 8.0;
@@ -6599,7 +6603,7 @@ patches  ${patchLive.size} installed · ${patchData.size} made${gen.busy ? ' · 
 plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0)} of ${[...modal.owners].reduce((a, o) => a + o.md.parts.length, 0)} parts built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
-  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; if (SHADOW_R !== +$('qLeafSh').value) { SHADOW_R = +$('qLeafSh').value; shadowAt.x = 1e9; } if (sunPictures !== ($('qSunPic').value === '1')) setSunPictures($('qSunPic').value === '1'); perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
+  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; if (SHADOW_R !== +$('qLeafSh').value) { SHADOW_R = +$('qLeafSh').value; shadowAt.x = 1e9; } if (sunPictures !== ($('qSunPic').value === '1')) setSunPictures($('qSunPic').value === '1'); perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value, +$('qShBlur').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
   cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
   sun.castShadow = sunNear.castShadow = sunFar.castShadow = sunFeet.castShadow = perfOpt.shadow > 0; feetShadowsOn($('qFeetSh').value === '1' && $('qNearSh').value !== '0'); nearShadowsOn($('qNearSh').value !== '0'); NEAR_SH.every = +$('qNearSh').value || 2; farShadowsOn($('qFarSh').value !== '0', Math.max(1, +$('qFarSh').value)); if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
@@ -6607,7 +6611,7 @@ function applyPerfOpt() {
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qShFilter', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qShFilter', 'qShBlur', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -6755,6 +6759,7 @@ const BENCH = [
   ['shadows every frame', { qShadow: '1' }],
   ['shadows every 4th frame', { qShadow: '4' }],
   ['shadow filter plain (not sun disc)', { qShFilter: 'plain' }],
+  ['shadow blur half', { qShBlur: '0.5' }],
   ['feet shadow map off', { qFeetSh: '0' }],
   ['near shadow map off', { qNearSh: '0' }],
   ['near shadow map every frame', { qNearSh: '1' }],
@@ -6774,7 +6779,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qShBlur', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
