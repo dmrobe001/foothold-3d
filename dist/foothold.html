@@ -5685,7 +5685,7 @@ const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 const SHADOW_R = 50, shadowAt = { x: 1e9, z: 1e9 }, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
 // (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
-const cards = createCards(THREE, renderer, { lights: [sun, hemi], ring: uNear, scene, shadowR: 50, quality: settings.quality, onPage: (m) => scene.add(m) });
+const cards = createCards(THREE, renderer, { lights: [sun, sunNear, sunFar, hemi] /* (all three shadow lights, in the scene's order: a card is shaded by the same maps as the world round it) */, ring: uNear, scene, shadowR: 50, quality: settings.quality, onPage: (m) => scene.add(m) });
 let shadowDirty = true, shadowCount = 0; // what casts shadows changed (a swap, a refresh, a hidden piece): redraw the shadow map this frame, whatever the shadow interval, or for a frame or three the new things wear the old things' shadows
 // A far instance whose object is drawn as its card (src/cards.js) is hidden by a negative instance colour: its colour
 // pass collapses it, while its shadow pass (which reads no colour) still draws it, so the object keeps its shadow.
