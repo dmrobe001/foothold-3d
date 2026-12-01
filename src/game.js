@@ -1282,7 +1282,7 @@ const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // mesh ring (shadow-only meshes on layer 2, which only the main map's stand-in camera sees: drawShadow), and the far
 // versions cast none there. So a card baked anywhere in that reach is shaded as its mesh would be: its own leaves'
 // shadows, not a blob's. (A setting: those meshes were 3 M of the main pass's 3.9 M triangles at 50 m.)
-let SHADOW_R = 35; const shadowAt = { x: 1e9, z: 1e9 }, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+let SHADOW_R = 25; const shadowAt = { x: 1e9, z: 1e9 }, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
 // Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
 // (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
 const cards = createCards(THREE, renderer, { lights: [sun, sunNear, sunFar, hemi] /* (all three shadow lights, in the scene's order: a card is shaded by the same maps as the world round it) */, ring: uNear, scene, get shadowR() { return SHADOW_R; }, quality: settings.quality, onPage: (m) => scene.add(m) });
@@ -1375,13 +1375,18 @@ function impPatch(sh) { // aImp = (the key's first cell: column, row, in cells; 
     diffuseColor.a *= vImpFade;
     diffuseColor.a = clamp((diffuseColor.a - 0.5) / max(fwidth(diffuseColor.a), 0.0001) + 0.5, 0.0, 1.0); // keep cut-outs crisp as the atlas mips down`);
 }
-let impMats = null, impAtlas = null;
+let impMats = null, impAtlas = null, sunPictures = true;
+function setSunPictures(on) { // (comparison: trees beyond the leafy reach cast their impostors' crossed cards instead)
+  sunPictures = on; if (!impMats) return; impMats.depth = on ? impMats.sunDepth : impMats.blobDepth;
+  for (const m of impMeshes) m.customDepthMaterial = impMats.depth; shadowsNow(); if (FAR_SH.on) FAR_SH.cTop = null;
+}
 function impostorMaterials(tex) {
   const m = foliageMaterial(tex, { alphaTest: 0.5, wind: 0.004 }), base = m.onBeforeCompile;
   m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); repPatch(sh); }; m.customProgramCacheKey = () => 'treeImp';
   const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex, alphaTest: 0.5 });
   d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz', false, uShadowNear); }; d.customProgramCacheKey = () => 'treeImpDepth';
-  return { leaf: m, depth: d };
+  const sun = sunCardDepth();
+  return { leaf: m, depth: sunPictures ? sun : d, blobDepth: d, sunDepth: sun };
 }
 // Card bakes draw each view into a small scratch target (which has a depth buffer) and copy it into its atlas: an atlas
 // is only ever sampled, so it carries no depth buffer of its own (one atlas-sized depth buffer was ~50 MB of graphics
@@ -1448,7 +1453,87 @@ function* bakeImpostorSteps(keys, had = null, pause = false) { // had: cells alr
   leafM.leaf.dispose(); leafM.needle.dispose(); barkM.dispose();
   impU.uCell.value.set(cw / AW, ch / AH); impU.uSq.value = cw / AH; impU.uPad.value.set(pad / AW, pad / AH);
   if (!keep) { impAtlas = rt; impMats = impostorMaterials(rt.texture); }
+  bakeSunCards(list, perRow, keep ? todo.map(([, i]) => i) : null);
   return out;
+}
+
+// ---- sun pictures: each variant's shadow, as the sun sees it
+// Every tree beyond the grown ring casts its shadow as one quad facing the sun, cut from a picture of its variant seen
+// from the sun (the same variants the impostors and grown plants use: species, size class and crown form, shared by
+// every tree of that kind). Each texel holds whether the tree covers it and how far toward the sun that surface is, so
+// the quad casts at the right depths (its own lower branches and its neighbours are shaded by its crown, not by a flat
+// sheet). Resolution: a crown's shadow is blurred by the sun's disc, 9.3 mm per metre of height, so ~10 cm texels are
+// all a canopy 10 m up can show; SUNC.px = 96 per variant. The picture is of the variant at yaw 0, scaled per tree
+// (horizontally by the tree's crown scale, vertically by its height): a stand-in with the variant's look, not the exact
+// tree. It is drawn through the impostor instances (their per-tree data: base, scale, atlas cell) with sunCardDepth.
+const SUNC = { G: 21, px: 96, cap: 0, perRow: 1, n: 0, ms: 0 };
+const sunU = { uSunAtlas: { value: null }, uSunMeta: { value: null }, uSunG: { value: new THREE.Vector4(21, 1, 1, 1) }, uFX: { value: FX }, uFY: { value: FY }, uFZ: { value: FZ } };
+let sunAtlas = null, sunMeta = null;
+function bakeSunCards(list, perRow, only = null) { // only: indices to bake (null: all, into a fresh atlas when it must grow)
+  const t0 = performance.now(), G = SUNC.G, px = SUNC.px;
+  if (only && (!sunAtlas || list.length > SUNC.cap)) only = null;
+  if (!only) {
+    SUNC.cap = Math.ceil(list.length * 1.3 / G) * G; const rows = SUNC.cap / G;
+    sunAtlas?.dispose(); sunMeta?.dispose();
+    sunAtlas = new THREE.WebGLRenderTarget(G * px, rows * px, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    sunMeta = new THREE.DataTexture(new Float32Array(SUNC.cap * 2 * 4), SUNC.cap, 2, THREE.RGBAFormat, THREE.FloatType); sunMeta.needsUpdate = true;
+    const pr = renderer.getRenderTarget(), pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha();
+    renderer.setRenderTarget(sunAtlas); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa);
+    sunU.uSunAtlas.value = sunAtlas.texture; sunU.uSunMeta.value = sunMeta;
+  }
+  SUNC.perRow = perRow; sunU.uSunG.value.set(G, perRow, px / sunAtlas.width, px / sunAtlas.height);
+  const mat = (map, at) => new THREE.ShaderMaterial({ side: THREE.DoubleSide, uniforms: { uMap: { value: map }, uAT: { value: at }, uFZ: { value: FZ }, uZr: { value: 1 } },
+    vertexShader: 'uniform vec3 uFZ; uniform float uZr; varying vec2 vUv; varying float vZ; void main() { vUv = uv; vZ = dot(position, uFZ) / uZr; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D uMap; uniform float uAT; varying vec2 vUv; varying float vZ; void main() { if (uAT > 0.0 && texture2D(uMap, vUv).a < uAT) discard; float z = clamp(vZ * 0.5 + 0.5, 0.0, 1.0) * 255.0; gl_FragColor = vec4(floor(z) / 255.0, fract(z), 0.0, 1.0); }' });
+  const barkM = mat(null, 0), leafM = { leaf: mat(tex.leaf, 0.42), needle: mat(tex.needle, 0.38) };
+  const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10), M = sunMeta.image.data;
+  const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
+  renderer.autoClear = false; renderer.setClearColor(0x000000, 0);
+  const idx = only || list.map((_, i) => i);
+  for (const i of idx) {
+    const k = list[i], v = plantVariant(k.sp, k.ci, k.shape, 0), lm = leafM[isConifer(k.sp) ? 'needle' : 'leaf'];
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity, top = 0.2;
+    for (const g of [v.barkGeo, v.leafGeo]) { const P = g.attributes.position.array; for (let j = 0; j < P.length; j += 3) {
+      const x = P[j], y = P[j + 1], z = P[j + 2], a = x * FX.x + y * FX.y + z * FX.z, b = x * FY.x + y * FY.y + z * FY.z, c = x * FZ.x + y * FZ.y + z * FZ.z;
+      x0 = Math.min(x0, a); x1 = Math.max(x1, a); y0 = Math.min(y0, b); y1 = Math.max(y1, b); z0 = Math.min(z0, c); z1 = Math.max(z1, c); top = Math.max(top, y); } }
+    const pw = 0.03 * Math.max(x1 - x0, y1 - y0); x0 -= pw; x1 += pw; y0 -= pw; y1 += pw; const zr = Math.max(Math.abs(z0), Math.abs(z1)) * 1.02 + 1e-3;
+    barkM.uniforms.uZr.value = lm.uniforms.uZr.value = zr;
+    const mb = new THREE.Mesh(v.barkGeo, barkM), ml = new THREE.Mesh(v.leafGeo, lm); scene.add(mb, ml);
+    cam.left = x0; cam.right = x1; cam.bottom = y0; cam.top = y1; cam.near = 0.5; cam.far = 2 * zr + 1;
+    cam.position.copy(FZ).multiplyScalar(zr + 0.5); cam.up.copy(FY); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
+    bakeShot(sunAtlas, (i % G) * px, Math.floor(i / G) * px, px, px, 0, scene, cam);
+    scene.remove(mb, ml);
+    M.set([x0, x1, y0, y1], i * 4); M.set([zr, top * 1.03, 1, 0], (SUNC.cap + i) * 4); // (top × 1.03: the impostor's height scale is the tree's height × its padded top, as bakeImpostors pads it)
+  }
+  sunMeta.needsUpdate = true; SUNC.n = list.length; SUNC.ms = Math.round(performance.now() - t0);
+  renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+  barkM.dispose(); leafM.leaf.dispose(); leafM.needle.dispose();
+}
+function sunCardDepth() { // an impostor instance's shadow, drawn as its variant's sun picture (quad A's corners; the other cards drop out)
+  const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, side: THREE.DoubleSide });
+  d.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, sunU); hidePatch(sh, 'instanceMatrix[3].xz', false, uShadowNear);
+    sh.vertexShader = 'attribute vec4 aImp; uniform sampler2D uSunMeta; uniform vec4 uSunG; uniform vec3 uFX; uniform vec3 uFY; uniform vec3 uFZ; varying vec2 vSunUv; varying float vSunZ;\n' + sh.vertexShader.replace('#include <project_vertex>', `
+	float ki = aImp.y * uSunG.y + floor(aImp.x / 3.0 + 0.5); // the variant's index (the impostor atlas's order)
+	vec4 m0 = texelFetch(uSunMeta, ivec2(int(ki), 0), 0), m1 = texelFetch(uSunMeta, ivec2(int(ki), 1), 0); // extents x0 x1 y0 y1; depth range, top, baked
+	int vid = gl_VertexID; vec2 cn = vid == 0 ? vec2(0.0) : vid == 1 ? vec2(1.0, 0.0) : vid == 2 ? vec2(1.0) : vec2(0.0, 1.0);
+	mat4 IM = modelMatrix * instanceMatrix;
+	float sH = length(IM[0].xyz), sV = length(IM[1].xyz) / max(m1.y, 0.05), sY = mix(sH, sV, 0.8), sZ = mix(sH, sV, 0.6); // (the sun's frame mixes the two: its y is 0.8 vertical, its z 0.6)
+	vec3 wp = IM[3].xyz + uFX * (sH * mix(m0.x, m0.y, cn.x)) + uFY * (sY * mix(m0.z, m0.w, cn.y));
+	vec4 mvPosition = viewMatrix * vec4(wp, 1.0);
+	gl_Position = projectionMatrix * mvPosition;
+	if (vid > 3 || m1.z < 0.5) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+	vSunUv = (vec2(mod(ki, uSunG.x), floor(ki / uSunG.x)) + cn) * uSunG.zw;
+	vSunZ = sZ * m1.x * 0.5 * projectionMatrix[2][2]; // depth units per unit of the picture's stored depth`);
+    // (three.js hands a custom depth material the drawn material's map and alpha cut-off: here they are the impostor
+    // atlas's, which this quad must not be cut by, so those steps go)
+    sh.fragmentShader = 'uniform sampler2D uSunAtlas; varying vec2 vSunUv; varying float vSunZ;\n' + sh.fragmentShader.replace('#include <map_fragment>', '').replace('#include <alphatest_fragment>', '').replace('#include <alphamap_fragment>', '').replace('float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5;', `vec4 sc = texture2D(uSunAtlas, vSunUv); if (sc.a < 0.5) discard;
+	float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5 + vSunZ * ((sc.r * 255.0 + sc.g) / 255.0 * 2.0 - 1.0);
+	gl_FragDepth = fragCoordZ;`);
+    if (!sh.fragmentShader.includes('gl_FragDepth = fragCoordZ') || !sh.vertexShader.includes('vSunUv =')) console.error('sun pictures: a depth shader did not match');
+  };
+  d.customProgramCacheKey = () => 'sunCardDepth';
+  return d;
 }
 
 // ---- fresh fallen trees far off: cards seen from all round
@@ -6469,7 +6554,7 @@ patches  ${patchLive.size} installed · ${patchData.size} made${gen.busy ? ' · 
 plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0)} of ${[...modal.owners].reduce((a, o) => a + o.md.parts.length, 0)} parts built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
-  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; if (SHADOW_R !== +$('qLeafSh').value) { SHADOW_R = +$('qLeafSh').value; shadowAt.x = 1e9; } perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
+  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; if (SHADOW_R !== +$('qLeafSh').value) { SHADOW_R = +$('qLeafSh').value; shadowAt.x = 1e9; } if (sunPictures !== ($('qSunPic').value === '1')) setSunPictures($('qSunPic').value === '1'); perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
   cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
   sun.castShadow = sunNear.castShadow = sunFar.castShadow = perfOpt.shadow > 0; nearShadowsOn($('qNearSh').value !== '0'); NEAR_SH.every = +$('qNearSh').value || 2; farShadowsOn($('qFarSh').value !== '0', Math.max(1, +$('qFarSh').value)); if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
@@ -6477,7 +6562,7 @@ function applyPerfOpt() {
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qShFilter', 'qNearSh', 'qFarSh', 'qLeafSh', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qShFilter', 'qNearSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -6627,8 +6712,9 @@ const BENCH = [
   ['shadow filter plain (not sun disc)', { qShFilter: 'plain' }],
   ['near shadow map off', { qNearSh: '0' }],
   ['near shadow map every frame', { qNearSh: '1' }],
-  ['leafy tree shadows to 50 m', { qLeafSh: '50' }],
-  ['leafy tree shadows to 25 m (ring only)', { qLeafSh: '25' }],
+  ['leafy tree meshes cast to 35 m', { qLeafSh: '35' }],
+  ['leafy tree meshes cast to 50 m', { qLeafSh: '50' }],
+  ['impostor shadows (no sun pictures)', { qSunPic: '0' }],
   ['far shadow tiles off', { qFarSh: '0' }],
   ['no grown trees (cards only)', { qRing: '0' }],
   ['grown trees within 20 m', { qRing: '20' }],
@@ -6642,7 +6728,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qNearSh', 'qFarSh', 'qLeafSh', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qNearSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
@@ -6773,7 +6859,7 @@ window.foothold = {
     const px = new Uint8Array(4); renderer.readRenderTargetPixels(farAtlas, Math.floor(u * FAR_SH.N), Math.floor(w * FAR_SH.N), 1, 1, px);
     const d = (px[0] / 16777216 + px[1] / 65536 + px[2] / 256 + px[3]) / 255 * 255 / 256;
     return { y, coordZ: v.z, stored: d, diffM: (v.z - d) * FAR_SH.range, px: [...px], cTop: FAR_SH.cTop, slot: [Math.floor(u * 8), Math.floor(w * 8)] }; },
-  farFill() { FAR_SH.cTop = null; for (let k = 0; k < FAR_SH.n * FAR_SH.n; k++) { farTick(true); renderer.render(scene, camera); } return { drawn: FAR_SH.drawn, ms: FAR_SH.ms }; }, FAR_SH, NEAR_SH, // (tests: farFill draws every tile round you, a render each) FAR_SH, NEAR_SH,
+  farFill() { FAR_SH.cTop = null; for (let k = 0; k < FAR_SH.n * FAR_SH.n; k++) { farTick(true); renderer.render(scene, camera); } return { drawn: FAR_SH.drawn, ms: FAR_SH.ms }; }, FAR_SH, NEAR_SH, sun: () => { const a = new Uint8Array(sunAtlas.width * sunAtlas.height * 4); renderer.readRenderTargetPixels(sunAtlas, 0, 0, sunAtlas.width, sunAtlas.height, a); let cov = 0; for (let i = 3; i < a.length; i += 4) cov += a[i] > 127; return { SUNC, w: sunAtlas.width, h: sunAtlas.height, cov, meta: [...sunMeta.image.data.slice(0, 8)], meta1: [...sunMeta.image.data.slice(SUNC.cap * 4, SUNC.cap * 4 + 8)], G: sunU.uSunG.value.toArray(), impDepth: impMats.depth === impMats.sunDepth }; }, // (tests: farFill draws every tile round you, a render each) FAR_SH, NEAR_SH,
   cards, cardsStep() { cards.update(camera, renderer.getDrawingBufferSize(_dbs).y); }, uNear, player: () => player, camera: () => camera, renderer: () => renderer,
   fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },
