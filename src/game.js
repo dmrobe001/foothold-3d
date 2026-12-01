@@ -176,10 +176,10 @@ function shadowClassPatch(sh) { // (this: the depth material; userData.shAll: it
 			#endif
 			float shT = mix( shS, shF, shE );
 			#if ( NUM_DIR_LIGHT_SHADOWS > 3 )
-			shT *= mix( getShadowX( directionalShadowMap[ 3 ], directionalLightShadows[ 3 ].shadowMapSize, directionalLightShadows[ 3 ].shadowBias, directionalLightShadows[ 3 ].shadowRadius, vDirectionalShadowCoord[ 3 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdge( vDirectionalShadowCoord[ 3 ] ) );
+			shT *= mix( getShadowX( directionalShadowMap[ 3 ], directionalLightShadows[ 3 ].shadowMapSize, directionalLightShadows[ 3 ].shadowBias, directionalLightShadows[ 3 ].shadowRadius, vDirectionalShadowCoord[ 3 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdgeSq( vDirectionalShadowCoord[ 3 ] ) );
 			#endif
 			#if ( NUM_DIR_LIGHT_SHADOWS > 1 )
-			shT *= mix( getShadowX( directionalShadowMap[ 1 ], directionalLightShadows[ 1 ].shadowMapSize, directionalLightShadows[ 1 ].shadowBias, directionalLightShadows[ 1 ].shadowRadius, vDirectionalShadowCoord[ 1 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdge( vDirectionalShadowCoord[ 1 ] ) );
+			shT *= mix( getShadowX( directionalShadowMap[ 1 ], directionalLightShadows[ 1 ].shadowMapSize, directionalLightShadows[ 1 ].shadowBias, directionalLightShadows[ 1 ].shadowRadius, vDirectionalShadowCoord[ 1 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdgeSq( vDirectionalShadowCoord[ 1 ] ) );
 			#endif
 			directLight.color *= shT;
 		}
@@ -207,11 +207,11 @@ scene.add(sunFar, sunFar.target); // (shadow light 2)
 // ---- the feet map: the smallest, for what lies at your feet
 // A pixel of ground at your feet is 3-5 mm across, and a grass blade or a twig a few cm up casts an edge blurred by
 // under a millimetre, so its shadow really is that crisp. The near map's 2.7 cm texels (and the blur's floor of about a
-// texel) smeared it to a 2-3 cm smudge. This map, 6 m across (6 mm texels on the phone, 3 on the desktop), holds what is
+// texel) smeared it to a 2-3 cm smudge. This map, 8 m across (7.8 mm texels on the phone, 3.9 on the desktop), holds what is
 // within FEET_SH.r of you and lower than FEET_SH.h; the near map leaves those out, as the main map leaves out the near
 // map's. Redrawn every frame: the grass sways, and so do its shadows. (Shadow light 3; it reaches 0.5 m past r, for the
 // near map's redraw to catch a caster leaving it.)
-const FEET_SH = { r: 2.5, h: 1.2, half: 3, on: true, offPending: false };
+const FEET_SH = { r: 2, h: 0.8, half: 4, on: true, offPending: false };
 const sunFeet = new THREE.DirectionalLight(0x000000, 0);
 sunFeet.castShadow = true; Object.assign(sunFeet.shadow.camera, { left: -FEET_SH.half, right: FEET_SH.half, top: FEET_SH.half, bottom: -FEET_SH.half, near: 1, far: 320 }); sunFeet.shadow.camera.updateProjectionMatrix();
 sunFeet.shadow.bias = -0.00002; sunFeet.shadow.normalBias = 0.004;
@@ -298,9 +298,11 @@ function farShadowsOn(on, every) { FAR_SH.on = on; FAR_SH.every = every; if (!on
 function nearShadowsOn(on) { if (NEAR_SH.on && !on) NEAR_SH.offPending = true; NEAR_SH.on = on; shCls.uShN.value.w = on ? NEAR_SH.r : 0; shadowDirty = true; }
 function feetShadowsOn(on) { if (FEET_SH.on && !on) FEET_SH.offPending = true; FEET_SH.on = on; shCls.uShF.value.w = on ? 1 : 0; }
 function placeNearShadow(px, pz, eye, gy, gx, gz) { // each frame: the near and feet maps' cameras on you, and the sorting plane under you
-  { const t = 2 * FEET_SH.half / sunFeet.shadow.mapSize.x, sx = Math.round(px / t) * t, sz = Math.round(pz / t) * t;
+  // (both maps sit downwind of you by half the longest shadow their casters throw: h / tan(sun's elevation), as shadows only fall away from the sun)
+  const dwx = -sunDir.x / Math.hypot(sunDir.x, sunDir.z), dwz = -sunDir.z / Math.hypot(sunDir.x, sunDir.z), cot = Math.hypot(sunDir.x, sunDir.z) / sunDir.y;
+  { const o = 0.5 * FEET_SH.h * cot, t = 2 * FEET_SH.half / sunFeet.shadow.mapSize.x, sx = Math.round((px + dwx * o) / t) * t, sz = Math.round((pz + dwz * o) / t) * t;
     sunFeet.target.position.set(sx, eye - 1.6 + (FEET_SH.on ? 0 : 1e5), sz); sunFeet.position.copy(sunFeet.target.position).addScaledVector(sunDir, 150); }
-  const t = 2 * NEAR_SH.half / sunNear.shadow.mapSize.x, sx = Math.round(px / t) * t, sz = Math.round(pz / t) * t;
+  const on = 0.5 * NEAR_SH.h * cot, t = 2 * NEAR_SH.half / sunNear.shadow.mapSize.x, sx = Math.round((px + dwx * on) / t) * t, sz = Math.round((pz + dwz * on) / t) * t;
   sunNear.target.position.set(sx, eye - 1.6 + (NEAR_SH.on ? 0 : 1e5), sz); sunNear.position.copy(sunNear.target.position).addScaledVector(sunDir, 150);
   shCls.uShN.value.set(px, pz, gy, NEAR_SH.on ? NEAR_SH.r : 0); shCls.uShG.value.x = gx; shCls.uShG.value.y = gz;
 }
@@ -352,6 +354,7 @@ sun.shadow.radius = sunPenumbra(sun.shadow); sunNear.shadow.radius = sunPenumbra
 		return shadow;
 	}
 	float shadowEdge( vec4 c ) { return smoothstep( 0.7, 0.95, 2.0 * length( c.xy / c.w - 0.5 ) ); } // 0 inside, 1 toward a map's edge
+	float shadowEdgeSq( vec4 c ) { vec2 q = abs( c.xy / c.w - 0.5 ); return smoothstep( 0.92, 1.0, 2.0 * max( q.x, q.y ) ); } // (the near and feet maps: their casters are all well inside, only the very rim fades)
 	float getShadow( sampler2D shadowMap, vec2 shadowMapSize, float shadowBias, float shadowRadius, vec4 shadowCoord ) { // (three.js's other callers)
 		return mix( getShadowX( shadowMap, shadowMapSize, shadowBias, shadowRadius, shadowCoord, false, SH_DEPTH_PER_M ), 1.0, shadowEdge( shadowCoord ) );
 	}
