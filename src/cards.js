@@ -279,8 +279,14 @@ export function createCards(THREE, renderer, env) {
   }
   const corners = Array.from({ length: 8 }, () => new THREE.Vector3());
   let lightsHome = null;
-  function lightsIn() { if (lightsHome) return; lightsHome = env.lights.map((l) => l.parent); for (const l of env.lights) bakeScene.add(l); }
-  function lightsOut() { if (!lightsHome) return; env.lights.forEach((l, i) => lightsHome[i]?.add(l)); lightsHome = null; }
+  // (each light goes back to its old place among its parent's children: the game tells its shadow lights apart by their order)
+  function lightsIn() { if (lightsHome) return; lightsHome = env.lights.map((l) => [l.parent, l.parent ? l.parent.children.indexOf(l) : -1]); for (const l of env.lights) bakeScene.add(l); }
+  function lightsOut() {
+    if (!lightsHome) return;
+    const back = env.lights.map((l, i) => [l, ...lightsHome[i]]).filter(([, p]) => p).sort((a, b) => a[2] - b[2]);
+    for (const [l, p, k] of back) { p.add(l); const c = p.children; c.splice(c.indexOf(l), 1); c.splice(Math.min(k, c.length), 0, l); }
+    lightsHome = null;
+  }
   const _fw = new THREE.Vector3(), _rt = new THREE.Vector3(), _up = new THREE.Vector3();
   let scratch = null;
   function bake(rec, eye, f, vis = true) { // vis: in view (only those may evict other cards)
