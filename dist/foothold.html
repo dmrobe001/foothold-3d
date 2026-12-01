@@ -52,12 +52,12 @@
   .figure canvas { width: 100%; height: 150px; display: block; }
   .readout { font-family: var(--mono); font-size: 11px; color: var(--ink-2); min-height: 1.4em; }
   .note { font-size: 12px; color: var(--ink-3); line-height: 1.45; margin-top: 12px; }
-  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
-  .form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-3); letter-spacing: 0.06em; text-transform: uppercase; }
-  .form select, .form input { background: var(--panel-solid); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 15px; text-transform: none; letter-spacing: 0; min-width: 0; }
+  .form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px 12px; }
+  .form label { min-width: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-3); letter-spacing: 0.06em; text-transform: uppercase; }
+  .form select, .form input { background: var(--panel-solid); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 15px; text-transform: none; letter-spacing: 0; min-width: 0; width: 100%; max-width: 100%; text-overflow: ellipsis; }
   .form .seedrow { display: flex; gap: 6px; }
   .form .seedrow input { flex: 1; font-family: var(--mono); }
-  .actions { display: flex; gap: 8px; margin-top: 14px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
   #mapwrap { position: relative; width: 100%; aspect-ratio: 1; max-width: 100%; }
   #mapwrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 4px; }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 12px; color: var(--ink-2); }
@@ -167,7 +167,7 @@
   <div class="form">
     <label for="qShadow">Shadows<select id="qShadow"><option value="1">Every frame</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame</option><option value="0">Off</option></select></label>
     <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
-    <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Cards baked from where you stand</option><option value="0">Old far versions (library cards, reduced meshes)</option></select></label>
+    <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Live cards</option><option value="0">Old far versions</option></select></label>
     <label for="qFade">Crossfade (mesh to card, old card to new)<select id="qFade"><option value="1" selected>On (0.4 s blend)</option><option value="0">Off (hard swap)</option></select></label>
     <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
     <label for="qPool">Card memory<select id="qPool"><option value="10">160 MB</option><option value="20">320 MB</option><option value="40" selected>640 MB</option><option value="80">1280 MB</option></select></label>
@@ -5565,7 +5565,9 @@ function atlasMips(rt) { // the renderer builds a target's mip levels after a re
   renderer.setRenderTarget(rt); renderer.render(EMPTY_SCENE, camera); rt.texture.generateMipmaps = false; rt.scissorTest = false; rt.viewport.set(0, 0, rt.width, rt.height); renderer.setRenderTarget(pr); renderer.autoClear = pa;
 }
 // keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [column, row, wA, wB, top] and builds impAtlas / impMats.
-function bakeImpostors(keys, had = null) { // had: cells already baked (a patch's new keys are drawn into the same atlas, the rest kept)
+function bakeImpostors(keys, had = null) { const it = bakeImpostorSteps(keys, had, false); let r; while (!(r = it.next()).done); return r.value; }
+// pause: yield after each key (only while loading: nothing renders between steps, and the atlas may be half made)
+function* bakeImpostorSteps(keys, had = null, pause = false) { // had: cells already baked (a patch's new keys are drawn into the same atlas, the rest kept)
   const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = hi ? 96 : 48, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = Math.floor(AW / (3 * cw));
   const list = [...keys.values()], need = Math.max(1, Math.ceil(list.length / perRow));
   // the atlas keeps room to grow; when a patch brings more keys than it holds, a taller one is made and every key baked again
@@ -5583,7 +5585,9 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
   const cam = new THREE.OrthographicCamera(-1, 1, 1, 0, 0.1, 200);
   const tg = performance.now(); for (const k of list) plantVariant(k.sp, k.ci, k.shape, 0); bakeImpostors.growMs = Math.round(performance.now() - tg); // (most are already grown for the near ring)
   const todo = list.map((k, i) => [k, i]).filter(([k]) => !out.has(`${k.sp}:${k.ci}:${k.shape}`)), last = todo.length ? todo[todo.length - 1][1] : -1;
-  todo.forEach(([k, i]) => {
+  let nDone = 0;
+  for (const [k, i] of todo) {
+    if (pause && nDone++) { renderer.setRenderTarget(prevRT); installProg = { phase: 'impostors', i: nDone - 1, n: todo.length }; yield; renderer.setRenderTarget(rt); }
     const v = plantVariant(k.sp, k.ci, k.shape, 0), conifer = isConifer(k.sp);
     const lm = leafM[conifer ? 'needle' : 'leaf'].clone(), lt = leafTint(k.sp), bt = TINT.bark[k.sp];
     lm.color.setRGB(lin(lt[0]), lin(lt[1]), lin(lt[2])); const bm = barkM.clone(); bm.onBeforeCompile = barkStylePatch; bm.color.setRGB(lin(bt[0]) * 0.85, lin(bt[1]) * 0.85, lin(bt[2]) * 0.85);
@@ -5603,7 +5607,7 @@ function bakeImpostors(keys, had = null) { // had: cells already baked (a patch'
     });
     scene.remove(mb, ml); lm.dispose(); bm.dispose();
     out.set(`${k.sp}:${k.ci}:${k.shape}`, [col * 3, row, wA, wB, top]);
-  });
+  }
   renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
   if (todo.length) atlasMips(rt);
   leafM.leaf.dispose(); leafM.needle.dispose(); barkM.dispose();
@@ -7505,7 +7509,7 @@ function followFields(x, z, force = false) { if (fieldWins) for (const w of Obje
 // Once per world: clear everything, make the shared meshes and maps, and install the origin patch (all at once, at load).
 // Patches made later are installed by installPatch a slice at a time between frames (see "patch scheduling").
 let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes = [], skirtMesh = null;
-function buildWorld() {
+function* buildWorld() { // a generator: start() runs it between frames to show progress
   if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
   cards.clear(); cards.quality(settings.quality);
@@ -7525,7 +7529,7 @@ function buildWorld() {
   for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
   if (!plantGroup) { plantGroup = new THREE.Group(); scene.add(plantGroup); }
   W.rockStyle = [lith.kind, rounding];
-  const it = installPatch(W, false); while (!it.next().done); // the origin, all at once
+  yield* installPatch(W, false); // the origin (its yields only let the loading screen show progress)
   buildSkirt();
   applyCollide(); // a new world keeps the collision settings
   setFoliage(foliageOn); // and the foliage setting (the impostor material is new)
@@ -7627,7 +7631,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
   installPhase = 'trees';
   let nTree = 0;
   for (const t of P.trees) {
-    if (++nTree % 80 === 0) yield;
+    if (++nTree % 80 === 0) { installProg = { phase: 'trees', i: nTree, n: P.trees.length }; yield; }
     if (t.crushed) continue;
     const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 77)), b = B[tileOf(t.x, t.z)], P0 = SPECIES[t.sp];
     const gy = ground(t.x, t.z), kind = P0.kind, rad = t.d / 100, f0 = t.form;
@@ -7722,14 +7726,15 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
     // rebakes it (the atlas height is fixed by the region's possible keys, so cells already placed keep their place)
     const before = impKeysAll.size;
     if (before !== impCells.size) {
-      const t0 = performance.now(), mats0 = impMats; impCells = bakeImpostors(impKeysAll, impCells.size ? impCells : null);
+      const t0 = performance.now(), mats0 = impMats; impCells = staged ? bakeImpostors(impKeysAll, impCells.size ? impCells : null) : yield* bakeImpostorSteps(impKeysAll, impCells.size ? impCells : null, true);
       if (impMats !== mats0) for (const m of impMeshes) { m.material = impMats.leaf; m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; }
       W.impostors = { keys: impKeysAll.size, ms: Math.round(performance.now() - t0), growMs: bakeImpostors.growMs, atlas: [impAtlas.width, impAtlas.height] };
       yield;
     }
     { // fresh fallen trees: their crowns' cards (new variants baked into the atlas, a couple a slice)
       const keys = new Map(); for (const it of fimpItems) { it.v = fallenVariant(it.t); keys.set(it.v.key, it.v); }
-      const t0 = performance.now(); for (const _ of bakeFallenSteps(keys)) if (staged) yield;
+      const t0 = performance.now(); let nf = 0; for (const _ of bakeFallenSteps(keys)) { installProg = { phase: 'fallen crowns', i: ++nf, n: keys.size }; installPhase = 'fallen crowns'; yield; }
+      installPhase = 'impostors';
       if (fimpItems.length) W.fallenCards = { trees: fimpItems.length, keys: fimpCells.size, ms: Math.round(performance.now() - t0), atlas: [fimpAtlas.width, fimpAtlas.height] };
       for (const it of fimpItems) { const c = fimpCells.get(it.v.key); if (c) it.b.fimp.add(fallenCardMatrix(it.t, c), 1, 1, 1, it.t.d, null, null, null, [c.col, c.row, it.rb.x, it.rb.z]); }
     }
@@ -7742,7 +7747,7 @@ function* installPatch(P, staged = true) { // staged: its tiles are shown a few 
   }
   installPhase = 'tiles';
   for (let ti = 0; ti < B.length; ti++) {
-    if (ti) yield;
+    if (ti) { installProg = { phase: 'tiles', i: ti, n: B.length }; yield; }
     const g = new THREE.Group(), b = B[ti];
     { const m = b.plate.build(geos.plate, mats.soil); if (m) { g.add(m); cardRecs(b.plate, geos.plate, mats.soil, live); } }
     g.userData.hi = []; g.userData.lo = [];
@@ -10456,7 +10461,7 @@ let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false
 // made patch is installed a few milliseconds per frame (more when you are close to its edge).
 const gen = { worker: null, ready: false, busy: null, queue: [], id: 0, t: 0, made: 0, ms: 0 }, installQueue = [];
 const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 180, UNINSTALL_R = 260, GEN_R = 260, REDUCE_R = 320; // a patch is installed when its nearest edge is this close (the fog hides 97% at 180 m: past it the low-resolution skirt is enough), and goes out again past the second; made (in the worker) within GEN_R, so it is ready in time; reduced to its 2 m fields past REDUCE_R
-let installPhase = '';
+let installPhase = '', installProg = null; // (installProg: how far through the current phase, for the loading screen)
 function genReset() { gen.queue.length = 0; gen.busy = null; gen.id++; } // a reply for an older world is dropped by its id
 function genWorker() {
   if (gen.worker) return gen.worker;
@@ -10861,8 +10866,20 @@ async function start() {
       stage.textContent = msg; fill.style.width = `${Math.round(p * 100)}%`; await nextFrame();
     });
     $('gymNav').hidden = !W.gym;
-    stage.textContent = 'Building meshes'; await nextFrame();
-    buildWorld(); spawn(); refreshNear(player.x, player.z, true);
+    stage.textContent = 'Building meshes'; fill.style.width = '0%'; await nextFrame();
+    { // in slices of about 50 ms, each followed by a frame that shows how far it has got
+      const phases = ['terrain', 'outcrops', 'deadfall', 'trees', 'impostors', 'fallen crowns', 'tiles', 'fields'], wt = [1, 1, 2, 3, 8, 2, 2, 1], it = buildWorld(); // (wt: rough shares of the time, for the bar)
+      installPhase = ''; installProg = null; let t0 = performance.now(), done = false;
+      while (!done) {
+        done = it.next().done;
+        if (!done && performance.now() - t0 < 50) continue;
+        const k = phases.indexOf(installPhase), pr = installProg && installProg.phase === installPhase ? installProg : null;
+        stage.textContent = `Building meshes: ${installPhase || 'setting up'}${pr ? ` ${Math.min(pr.i, pr.n).toLocaleString()} / ${pr.n.toLocaleString()}` : ''}`;
+        fill.style.width = `${Math.round(100 * (k < 0 ? 0 : wt.slice(0, k).reduce((x, y) => x + y, 0) + wt[k] * (pr ? Math.min(1, pr.i / pr.n) : 0)) / wt.reduce((x, y) => x + y, 0))}%`;
+        await nextFrame(); t0 = performance.now();
+      }
+    }
+    stage.textContent = 'Placing you and the plants near you'; await nextFrame(); spawn(); refreshNear(player.x, player.z, true);
     drawMapBase(); fillStand();
     const s = W.stats;
     if (W.gym) showStation(); else $('hudWorld').textContent = `seed ${W.seed} · ${W.age} yr · ${Math.round(s.stems)} trees/ha · ${s.logVol.toFixed(0)} m³/ha down wood`;
