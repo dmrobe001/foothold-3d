@@ -1,12 +1,15 @@
 // Foothold renderer, controls and UI. World data comes from ./worldgen.js.
 import * as THREE from 'three';
-import { generateWorld, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
-import { settleDeadfall, trunkProfile } from './deadfall.js';
-import { buildGymWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
+import { generateWorld, generatePatch, rawTerrain, predRecord, predecessors, patchRank, unpackTrees, TREE_STRIDE, sampleGrid, SPECIES, REGIONS, isConifer, GEOLOGY, crownRadius, crownFraction, treeHeight, plateRadius, plateThickness, WORLD, N, NF, CELL, HALF, hash3, mulberry32, makeNoise2D, clamp, smoothstep } from './worldgen.js';
+import { settleDeadfallSteps, trunkProfile } from './deadfall.js';
+import { buildGymWorld, buildLodWorld, gymToWorld, stationOrigin, STATIONS } from './gym.js';
 import * as SK from './skeleton.js';
 import * as PL from './plants.js';
 import * as PH from './physics.js';
-import * as MD from './modal.js';
+import * as FR from './frame.js';
+import * as PF from './plant-frame.js';
+import * as ST from './structures.js';
+import { createCards } from './cards.js';
 
 const $ = (id) => document.getElementById(id);
 const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window;
@@ -14,7 +17,7 @@ const isTouch = matchMedia('(pointer: coarse)').matches || 'ontouchstart' in win
 // ---------------------------------------------------------------- settings
 const settings = { forces: 'limited', seed: 1, age: 160, moisture: 'mesic', storms: 'occasional', geology: 'granite', region: 'temperate', season: 'summer', quality: isTouch ? 'low' : 'high', motion: 'full', view: 'first', body: 'hidden', place: 'forest' };
 try { Object.assign(settings, JSON.parse(localStorage.getItem('foothold.settings') || '{}')); } catch (e) { /* storage unavailable */ }
-try { if (/(^|[?#&])gym\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'gym'; } catch (e) { /* no location */ }
+try { if (/(^|[?#&])gym\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'gym'; if (/(^|[?#&])lod\b/.test(location.search.slice(1) + '&' + location.hash.slice(1))) settings.place = 'lod'; } catch (e) { /* no location */ }
 try { // world settings in the link, e.g. #region=mediterranean&season=autumn&seed=4 (shareable, and used by tests)
   const q = new URLSearchParams(location.hash.slice(1));
   for (const k of ['region', 'season', 'moisture', 'geology', 'storms']) if (q.get(k)) settings[k] = q.get(k);
@@ -28,6 +31,66 @@ const renderer = new THREE.WebGLRenderer({ canvas, antialias: settings.quality =
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.2;
 renderer.shadowMap.type = THREE.PCFShadowMap;
+// ---- graphics memory: a tally of what this page asks the graphics driver to hold (buffers, textures, renderbuffers),
+// kept by wrapping the WebGL calls that allocate and free them. Browsers do not say how much the device has; this is
+// what we use, exact for our requests (the driver adds its own padding and copies on top).
+const gpuMem = (() => {
+  const gl = renderer.getContext(), buf = new Map(), texs = new Map(), rbs = new Map(), bBuf = new Map(), units = [new Map()];
+  let unit = 0, bRb = null;
+  const SIZED = { RGBA8: 4, SRGB8_ALPHA8: 4, RGB8: 3, SRGB8: 3, RGBA4: 2, RGB565: 2, RGB5_A1: 2, RGB10_A2: 4, R11F_G11F_B10F: 4, RGBA16F: 8, RGB16F: 6, RG16F: 4, R16F: 2, RGBA32F: 16, RGB32F: 12, RG32F: 8, R32F: 4, R8: 1, RG8: 2, RGBA8UI: 4, R32UI: 4, DEPTH_COMPONENT16: 2, DEPTH_COMPONENT24: 4, DEPTH_COMPONENT32F: 4, DEPTH24_STENCIL8: 4, DEPTH32F_STENCIL8: 8, STENCIL_INDEX8: 1 };
+  const bySized = new Map(Object.entries(SIZED).filter(([k]) => gl[k] !== undefined).map(([k, v]) => [gl[k], v]));
+  const chans = new Map([[gl.RGBA, 4], [gl.RGB, 3], [gl.RG, 2], [gl.RED, 1], [gl.LUMINANCE_ALPHA, 2], [gl.LUMINANCE, 1], [gl.ALPHA, 1], [gl.DEPTH_COMPONENT, 1], [gl.DEPTH_STENCIL, 1]]);
+  const tbytes = new Map([[gl.UNSIGNED_BYTE, 1], [gl.BYTE, 1], [gl.HALF_FLOAT, 2], [gl.FLOAT, 4], [gl.UNSIGNED_SHORT, 2], [gl.SHORT, 2], [gl.UNSIGNED_INT, 4], [gl.INT, 4], [gl.UNSIGNED_INT_24_8, 4]]);
+  const bpp = (ifmt, type) => bySized.get(ifmt) ?? (chans.get(ifmt) || 4) * (tbytes.get(type) || 1);
+  const isFace = (t) => t >= gl.TEXTURE_CUBE_MAP_POSITIVE_X && t <= gl.TEXTURE_CUBE_MAP_NEGATIVE_Z;
+  const boundTex = (target) => units[unit]?.get(isFace(target) ? gl.TEXTURE_CUBE_MAP : target);
+  const put = (t, key, bytes) => { if (!t) return; let m = texs.get(t); if (!m) texs.set(t, (m = new Map())); m.set(key, bytes); };
+  const wrap = (name, f) => { const o = gl[name].bind(gl); gl[name] = (...a) => { f(...a); return o(...a); }; };
+  wrap('bindBuffer', (target, b) => bBuf.set(target, b));
+  wrap('bufferData', (target, s) => { const b = bBuf.get(target); if (b) buf.set(b, typeof s === 'number' ? s : s?.byteLength || 0); });
+  wrap('deleteBuffer', (b) => buf.delete(b));
+  wrap('activeTexture', (u) => { unit = u - gl.TEXTURE0; if (!units[unit]) units[unit] = new Map(); });
+  wrap('bindTexture', (target, t) => units[unit].set(target, t));
+  wrap('texImage2D', (target, level, ifmt, ...a) => {
+    let w, h, type; if (a.length >= 6) { [w, h] = a; type = a[4]; } else { const s = a[2]; w = s?.width || s?.videoWidth || s?.naturalWidth || 0; h = s?.height || s?.videoHeight || s?.naturalHeight || 0; type = a[1]; }
+    put(boundTex(target), `${target}:${level}`, w * h * bpp(ifmt, type));
+  });
+  wrap('texImage3D', (target, level, ifmt, w, h, d, b, f, type) => put(boundTex(target), `${target}:${level}`, w * h * d * bpp(ifmt, type)));
+  const storage = (target, levels, ifmt, w, h, d = 1) => { let s = 0; for (let l = 0; l < levels; l++) s += Math.max(1, w >> l) * Math.max(1, h >> l) * d * bpp(ifmt); const t = boundTex(target); if (t) { texs.set(t, new Map([['storage', s * (target === gl.TEXTURE_CUBE_MAP ? 6 : 1)]])); } };
+  wrap('texStorage2D', (target, levels, ifmt, w, h) => storage(target, levels, ifmt, w, h));
+  wrap('texStorage3D', (target, levels, ifmt, w, h, d) => storage(target, levels, ifmt, w, h, d));
+  wrap('generateMipmap', (target) => { const m = texs.get(boundTex(target)); if (m && !m.has('storage')) { let l0 = 0; for (const [k, v] of m) if (k.endsWith(':0')) l0 += v; m.set('mips', l0 / 3); } });
+  wrap('deleteTexture', (t) => texs.delete(t));
+  wrap('bindRenderbuffer', (target, rb) => { bRb = rb; });
+  wrap('renderbufferStorage', (target, ifmt, w, h) => { if (bRb) rbs.set(bRb, w * h * bpp(ifmt)); });
+  wrap('renderbufferStorageMultisample', (target, samples, ifmt, w, h) => { if (bRb) rbs.set(bRb, w * h * Math.max(1, samples) * bpp(ifmt)); });
+  wrap('deleteRenderbuffer', (rb) => rbs.delete(rb));
+  const sum = (it) => { let s = 0; for (const v of it) s += v; return s; };
+  const texBytes = (t) => sum(texs.get(t)?.values() || []);
+  return {
+    totals() {
+      const c = renderer.domElement, aa = renderer.getContext().getContextAttributes()?.antialias ? 4 : 1;
+      return { buffers: sum(buf.values()), textures: sum([...texs.values()].map((m) => sum(m.values()))), renderbuffers: sum(rbs.values()), canvas: c.width * c.height * (4 * aa + 4 * aa + (aa > 1 ? 4 : 0)), nBuf: buf.size, nTex: texs.size };
+    },
+    of(texture) { const p = texture && renderer.properties.get(texture); return p?.__webglTexture ? texBytes(p.__webglTexture) : 0; },
+  };
+})();
+function gpuMemReport() {
+  const T = gpuMem.totals(), MB = (b) => (b / 1048576).toFixed(1), named = [];
+  const add = (label, texture) => { const b = gpuMem.of(texture); if (b) named.push([label, b]); };
+  if (typeof impAtlas !== 'undefined') add('distant tree cards', impAtlas?.texture);
+  if (typeof fimpAtlas !== 'undefined') add('fallen crown cards', fimpAtlas?.texture);
+  add('shadow map', sun.shadow.map?.texture);
+  if (typeof cards !== 'undefined') { const b = sum0(cards.pages.map((pg) => gpuMem.of(pg.rt.texture))); if (b) named.push(['object cards', b]); }
+  if (typeof fieldWins !== 'undefined' && fieldWins) for (const [k, w] of Object.entries(fieldWins)) add(`ground field ${k}`, w.tex);
+  for (const [k, t] of Object.entries(tex)) add(`texture ${k}`, t);
+  named.sort((a, b) => b[1] - a[1]);
+  const shown = sum0(named.map((x) => x[1]));
+  return `graphics memory (what this page has asked for; the device's total is not available to a web page)
+  total ${MB(T.buffers + T.textures + T.renderbuffers + T.canvas)} MB: mesh buffers ${MB(T.buffers)} MB (${T.nBuf}), textures ${MB(T.textures)} MB (${T.nTex}), render buffers ${MB(T.renderbuffers)} MB, screen ${MB(T.canvas)} MB
+  largest textures: ${named.slice(0, 6).map(([l, b]) => `${l} ${MB(b)}`).join(' · ')} · other textures ${MB(T.textures - shown)}`;
+}
+function sum0(a) { let s = 0; for (const v of a) s += v; return s; }
 const scene = new THREE.Scene();
 const camera = new THREE.PerspectiveCamera(68, 1, 0.1, 1400);
 camera.rotation.order = 'YXZ';
@@ -43,8 +106,262 @@ scene.add(hemi);
 const sun = new THREE.DirectionalLight(new THREE.Color().setRGB(1.0, 0.93, 0.80, THREE.SRGBColorSpace), 3.0);
 sun.shadow.camera.left = -48; sun.shadow.camera.right = 48; sun.shadow.camera.top = 48; sun.shadow.camera.bottom = -48;
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 320;
-sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
-scene.add(sun, sun.target);
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03; // (every shadow camera spans 319 m of depth, near 1 to far 320: the PCSS lookup assumes it)
+scene.add(sun, sun.target); sun.shadow.camera.layers.enable(2);
+// Shadows fade out toward the edge of the shadow map (from 70% to 95% of the way out from its centre, in the light's
+// frame) instead of stopping at it: the map follows you, and a hard edge drew a moving line of light across the ground
+//
+// The sun is a disc 0.53° (9.3 mrad) across, so a shadow's edge is blurred by 9.3 mm for every metre between the thing
+// casting it and the surface it falls on: a twig on the ground casts a crisp shadow, a crown 20 m up a soft one (and a
+// gap in the canopy throws a soft disc of light, an image of the sun). Each lookup (PCSS, percentage-closer soft
+// shadows) first searches the map round the point for whatever blocks it and averages how far up toward the sun those
+// blockers are, then blurs by that distance times 9.3 mrad (and by at least about a texel, so texels never show as
+// steps). Each light's shadow.radius carries how wide that blur is in the map's own units, per unit of its depth range:
+// k = 0.0093 × (far − near) / width (sunPenumbra below). A negative radius gives three.js's plain filter (for comparison).
+const SUN_DISC = 0.0093;
+const sunPenumbra = (sh) => SUN_DISC * (sh.camera.far - sh.camera.near) / (sh.camera.right - sh.camera.left);
+// ---- the near shadow map: low things near you, sharp and redrawn every frame
+// A shadow's blur grows with the caster's height above what it falls on, so only low casters ever need fine texels:
+// your body, shrubs, ground cover, logs, rocks, trunk bases. A second map, 28 m across (2.7 cm texels on the phone),
+// holds the casters within NEAR_SH.r of you and less than NEAR_SH.h above the local ground (a plane fitted under you),
+// and the main map leaves exactly those out (every depth material sorts each fragment by the same rule, and tells the
+// two maps apart by their cameras' widths). A receiver multiplies the two lookups. The near map is drawn by a black
+// light (it lights nothing; the sun's lookup takes its shadow too), so it costs one more shadow pass and lookup.
+// (The near pass reaches 1 m further than the main pass leaves out, so a caster crossing the line is never in neither
+// map while the main map waits for its next redraw: in that metre both draw it, which only deepens the half-shade.)
+const NEAR_SH = { r: 8, h: 3, half: 14, on: true, every: 2 };
+const sunNear = new THREE.DirectionalLight(0x000000, 0);
+sunNear.castShadow = true; sunNear.shadow.camera.left = -NEAR_SH.half; sunNear.shadow.camera.right = NEAR_SH.half; sunNear.shadow.camera.top = NEAR_SH.half; sunNear.shadow.camera.bottom = -NEAR_SH.half;
+sunNear.shadow.camera.near = 1; sunNear.shadow.camera.far = 320; sunNear.shadow.bias = -0.00008; sunNear.shadow.normalBias = 0.01;
+sunNear.shadow.camera.layers.enable(2); sunNear.shadow.camera.layers.enable(3); camera.layers.enable(3); // (3: ground cover, GC_LAYER)
+scene.add(sunNear, sunNear.target); // (after the sun: the sun is shadow light 0, this one 1)
+const shCls = { uShF: { value: new THREE.Vector4(2.5, 1.2, 1 / 3, 0) }, uShN: { value: new THREE.Vector4(0, 0, 0, 0) }, uShG: { value: new THREE.Vector4(0, 0, NEAR_SH.h, 1) }, uShP: { value: new THREE.Vector2(2 / 96, 1 / NEAR_SH.half) } };
+function shadowClassPatch(sh) { // (this: the depth material; userData.shAll: its casters all go in the main map, none in the near one)
+  Object.assign(sh.uniforms, shCls);
+  const v0 = sh.vertexShader, f0 = sh.fragmentShader;
+  sh.vertexShader = 'varying vec3 vShW;\nvarying float vShP;\n' + v0.replace('\tvHighPrecisionZW = gl_Position.zw;', `\tvHighPrecisionZW = gl_Position.zw;
+	{ // the world point, back from the (orthographic) shadow camera's clip space
+		vec3 vp = ( gl_Position.xyz / gl_Position.w - projectionMatrix[ 3 ].xyz ) / vec3( projectionMatrix[ 0 ][ 0 ], projectionMatrix[ 1 ][ 1 ], projectionMatrix[ 2 ][ 2 ] );
+		vShW = transpose( mat3( viewMatrix ) ) * ( vp - viewMatrix[ 3 ].xyz ); vShP = projectionMatrix[ 0 ][ 0 ];
+	}`);
+  sh.fragmentShader = (this?.userData?.shAll ? '#define SH_ALL\n' : '') + 'uniform vec4 uShF; uniform vec4 uShN; uniform vec4 uShG; uniform vec2 uShP;\nvarying vec3 vShW;\nvarying float vShP;\n' + f0.replace('void main() {', `void main() {
+	#ifndef SH_ALL
+	if ( uShN.w > 0.0 ) { // low and near: the near map's; everything else: the main map's (other cameras keep all)
+		float hgt = vShW.y - ( uShN.z + dot( uShG.xy, vShW.xz - uShN.xy ) ), d = length( vShW.xz - uShN.xy );
+		bool feet = uShF.w > 0.0 && hgt <= uShF.y && d <= uShF.x; // (the feet map's: a subset of the near map's)
+		if ( abs( vShP - uShF.z ) < 1e-4 * uShF.z ) { if ( hgt > uShF.y || d > uShF.x + 0.5 ) discard; }
+		else if ( abs( vShP - uShP.y ) < 1e-4 * uShP.y ) { if ( hgt > uShG.z || d > uShN.w + uShG.w || feet ) discard; }
+		else if ( abs( vShP - uShP.x ) < 1e-4 * uShP.x && hgt <= uShG.z && d <= uShN.w ) discard;
+	}
+	#endif`);
+  if (sh.vertexShader.length - v0.length < 200 || sh.fragmentShader.length - f0.length < 200) console.error('near shadows: a depth shader did not match', sh.vertexShader.length - v0.length, sh.fragmentShader.length - f0.length, f0.includes('void main() {'), v0.includes('vHighPrecisionZW = gl_Position.zw;'), f0.slice(0, 300));
+}
+{ // every depth material (three.js's own, and ours with their own onBeforeCompile) gets the sort
+  const P = THREE.MeshDepthMaterial.prototype;
+  Object.defineProperty(P, 'onBeforeCompile', { configurable: true,
+    get() { return this._shObc || shadowClassPatch; },
+    set(f) { const w = function (sh, r) { f.call(this, sh, r); shadowClassPatch.call(this, sh); }; w.toString = () => f.toString() + '/shcls'; this._shObc = w; } });
+}
+// The sun's lookup does all three maps: the main map, blending toward the far map at its edge, times the near map
+// (which fades to no shadow at its own edge: its casters are all well inside). The black lights' own turns look nothing up.
+{
+  const C = THREE.ShaderChunk.lights_fragment_begin, a = '\t\tdirectLight.color *= ( directLight.visible && receiveShadow ) ? getShadow( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ] ) : 1.0;';
+  if (!C.includes(a)) console.error('shadows: the lights chunk did not match');
+  THREE.ShaderChunk.lights_fragment_begin = C.replace(a, `\t\t#if ( UNROLLED_LOOP_INDEX == 0 )
+		if ( directLight.visible && receiveShadow ) {
+			float shS = getShadowX( directionalShadowMap[ i ], directionalLightShadow.shadowMapSize, directionalLightShadow.shadowBias, directionalLightShadow.shadowRadius, vDirectionalShadowCoord[ i ], false, SH_DEPTH_PER_M );
+			float shE = shadowEdge( vDirectionalShadowCoord[ i ] ), shF = 1.0;
+			#if ( NUM_DIR_LIGHT_SHADOWS > 2 )
+			if ( shE > 0.0 ) shF = getShadowX( directionalShadowMap[ 2 ], directionalLightShadows[ 2 ].shadowMapSize, directionalLightShadows[ 2 ].shadowBias, directionalLightShadows[ 2 ].shadowRadius, vDirectionalShadowCoord[ 2 ], true, SH_FAR_PER_M );
+			#endif
+			float shT = mix( shS, shF, shE );
+			#if ( NUM_DIR_LIGHT_SHADOWS > 3 )
+			shT *= mix( getShadowX( directionalShadowMap[ 3 ], directionalLightShadows[ 3 ].shadowMapSize, directionalLightShadows[ 3 ].shadowBias, directionalLightShadows[ 3 ].shadowRadius, vDirectionalShadowCoord[ 3 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdgeSq( vDirectionalShadowCoord[ 3 ] ) );
+			#endif
+			#if ( NUM_DIR_LIGHT_SHADOWS > 1 )
+			shT *= mix( getShadowX( directionalShadowMap[ 1 ], directionalLightShadows[ 1 ].shadowMapSize, directionalLightShadows[ 1 ].shadowBias, directionalLightShadows[ 1 ].shadowRadius, vDirectionalShadowCoord[ 1 ], false, SH_DEPTH_PER_M ), 1.0, shadowEdgeSq( vDirectionalShadowCoord[ 1 ] ) );
+			#endif
+			directLight.color *= shT;
+		}
+		#endif`);
+}
+// ---- the far shadow map: a ring buffer of world-fixed tiles, each redrawn now and then
+// The sun's frame (x across, y up the map, z toward the sun) is fixed in the world, and so is a grid of FAR_SH.T-metre
+// tiles on its x-y plane. The map holds the n × n tiles round you, each in the slot (i mod n, j mod n): as you walk,
+// the tiles you leave behind hand their slots to the ones coming into view ahead, and only those are drawn. A receiver
+// finds its texel by wrapping its sun-frame position (fract), so nothing ever moves or snaps. One tile is drawn every
+// few frames: new ones first, nearest first; otherwise the stalest, so the whole map refreshes slowly (a moved sun, a
+// fallen tree, new patches). Depth is measured from a plane FAR_SH.range/2 sunward of where it was anchored (re-anchored,
+// and every tile redrawn, only after a long walk along the sun's direction).
+// Each tile is drawn by the far light itself: for one pass its shadow points at a small tile target and its camera at
+// the tile (so three.js draws every caster with its own depth material), then the tile is copied into its slot.
+const FAR_SH = { S: 512, T: 64, n: 8, N: 2048, range: 4000, on: true, every: 4, slots: [], cTop: null, drawn: 0, ms: 0, next: 0 };
+const FX = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), sunDir).normalize(), FY = new THREE.Vector3().crossVectors(sunDir, FX), FZ = sunDir.clone();
+const sunFar = new THREE.DirectionalLight(0x000000, 0);
+sunFar.castShadow = true; sunFar.shadow.autoUpdate = false; sunFar.shadow.needsUpdate = false;
+sunFar.shadow.mapSize.set(FAR_SH.N, FAR_SH.N); sunFar.shadow.bias = -0.00005; sunFar.shadow.normalBias = 0.15; sunFar.shadow.radius = SUN_DISC * FAR_SH.range / FAR_SH.S;
+const farAtlas = new THREE.WebGLRenderTarget(FAR_SH.N, FAR_SH.N, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: false, generateMipmaps: false });
+const farTileRT = new THREE.WebGLRenderTarget(FAR_SH.N / FAR_SH.n, FAR_SH.N / FAR_SH.n, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+sunFar.shadow.map = farAtlas;
+scene.add(sunFar, sunFar.target); // (shadow light 2)
+// ---- the feet map: the smallest, for what lies at your feet
+// A pixel of ground at your feet is 3-5 mm across, and a grass blade or a twig a few cm up casts an edge blurred by
+// under a millimetre, so its shadow really is that crisp. The near map's 2.7 cm texels (and the blur's floor of about a
+// texel) smeared it to a 2-3 cm smudge. This map, 8 m across (7.8 mm texels on the phone, 3.9 on the desktop), holds what is
+// within FEET_SH.r of you and lower than FEET_SH.h; the near map leaves those out, as the main map leaves out the near
+// map's. Redrawn every frame: the grass sways, and so do its shadows. (Shadow light 3; it reaches 0.5 m past r, for the
+// near map's redraw to catch a caster leaving it.)
+const FEET_SH = { r: 2, h: 0.8, half: 4, on: true, offPending: false };
+const sunFeet = new THREE.DirectionalLight(0x000000, 0);
+sunFeet.castShadow = true; Object.assign(sunFeet.shadow.camera, { left: -FEET_SH.half, right: FEET_SH.half, top: FEET_SH.half, bottom: -FEET_SH.half, near: 1, far: 320 }); sunFeet.shadow.camera.updateProjectionMatrix();
+sunFeet.shadow.bias = -0.00002; sunFeet.shadow.normalBias = 0.004;
+scene.add(sunFeet, sunFeet.target);
+shCls.uShF.value.set(FEET_SH.r, FEET_SH.h, 1 / FEET_SH.half, 1);
+// ---- when the maps are drawn
+// three.js draws shadow maps inside a render, and picks their casters by the layers of the camera being rendered, not
+// the light's. So every map here is drawn by hand, through its shadow renderer, with a stand-in camera that sees just
+// the layers that map wants: the main map layers 0 (everything) and 2 (the grown plants that only cast); the near map 0
+// and 3 (ground cover); the far tiles 0 alone. That needs the renderer's per-render state, so it happens at the end of
+// the view's render (scene.onAfterRender), for the next frame: each frame's view uses the maps drawn after the last one.
+// shadowJobs says what to draw then (the frame loop sets it); the lights never redraw themselves.
+const layerCam = (...ls) => { const c = new THREE.Camera(); c.layers.disableAll(); for (const l of ls) c.layers.enable(l); return c; };
+const camMainSh = layerCam(0, 2), camNearSh = layerCam(0, 3), camFarSh = layerCam(0), camFeetSh = layerCam(0, 3);
+const shadowJobs = { main: true, near: true, feet: true, far: null };
+for (const L of [sun, sunNear, sunFar, sunFeet]) { L.shadow.autoUpdate = false; L.shadow.needsUpdate = false; }
+function drawShadow(L, cam) { const sm = renderer.shadowMap; L.shadow.needsUpdate = true; sm.needsUpdate = true; sm.render([L], scene, cam); }
+// The near map leaves out the grown trees' foliage: one instanced mesh per variant holds every crown in the ring, so it
+// cannot be culled, and nearly all of it is high (it was 60% of the near pass's triangles). Its depth material is marked
+// shAll, so the main map keeps all of it, low leaves included.
+function drawNearShadow(L = sunNear, cam = camNearSh) { // (the feet map too)
+  const off = []; if (plantGroup) for (const o of plantGroup.children) if (o.castShadow && o.customDepthMaterial === treeMats.nearFolDepth) { o.castShadow = false; off.push(o); }
+  drawShadow(L, cam); for (const o of off) o.castShadow = true;
+}
+function shadowsNow() { shadowJobs.main = shadowJobs.near = shadowJobs.feet = true; }
+scene.onAfterRender = () => {
+  if (!sun.castShadow) { shadowJobs.main = shadowJobs.near = shadowJobs.feet = false; shadowJobs.far = null; return; }
+  const prt = renderer.getRenderTarget();
+  if (shadowJobs.main) drawShadow(sun, camMainSh);
+  if (shadowJobs.near) { drawNearShadow(); if (!NEAR_SH.on && sunNear.shadow.map) NEAR_SH.offPending = false; }
+  if (shadowJobs.feet) { drawNearShadow(sunFeet, camFeetSh); if (!FEET_SH.on && sunFeet.shadow.map) FEET_SH.offPending = false; }
+  if (shadowJobs.far) farDrawTile(...shadowJobs.far);
+  shadowJobs.main = shadowJobs.near = shadowJobs.feet = false; shadowJobs.far = null;
+  renderer.setRenderTarget(prt);
+};
+const farMatrix = new THREE.Matrix4();
+const farCopy = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ uniforms: { uT: { value: farTileRT.texture } }, depthTest: false, depthWrite: false,
+  vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }', fragmentShader: 'uniform sampler2D uT; varying vec2 vUv; void main() { gl_FragColor = texture2D(uT, vUv); }' }));
+farCopy.frustumCulled = false; const farCopyScene = new THREE.Scene(); farCopyScene.add(farCopy); const farCopyCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+function farClear() { // every slot empty (lit) and unassigned
+  const prt = renderer.getRenderTarget(), pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha();
+  renderer.setRenderTarget(farAtlas); renderer.setClearColor(0xffffff, 1); renderer.clear(); renderer.setRenderTarget(prt); renderer.setClearColor(pc, pa);
+  FAR_SH.slots = Array.from({ length: FAR_SH.n * FAR_SH.n }, () => ({ i: null, j: null, t: -1e9 }));
+}
+function farAnchor(c) { // depth measured from a plane range/2 sunward of c; receivers' matrix to match
+  const R = FAR_SH.range; FAR_SH.cTop = c + R / 2;
+  farMatrix.set(FX.x / FAR_SH.S, FX.y / FAR_SH.S, FX.z / FAR_SH.S, 0, FY.x / FAR_SH.S, FY.y / FAR_SH.S, FY.z / FAR_SH.S, 0, -FZ.x / R, -FZ.y / R, -FZ.z / R, (FAR_SH.cTop - 1) / R, 0, 0, 0, 1);
+  sunFar.shadow.matrix.copy(farMatrix); farClear();
+}
+function farDrawTile(i, j) {
+  const t0 = performance.now(), T = FAR_SH.T, n = FAR_SH.n, px = FAR_SH.N / n, sh = sunFar.shadow, cam = sh.camera;
+  const P = new THREE.Vector3().addScaledVector(FX, (i + 0.5) * T).addScaledVector(FY, (j + 0.5) * T).addScaledVector(FZ, FAR_SH.cTop);
+  sunFar.position.copy(P); sunFar.target.position.copy(P).sub(FZ); sunFar.updateMatrixWorld(); sunFar.target.updateMatrixWorld();
+  cam.left = -T / 2; cam.right = T / 2; cam.top = T / 2; cam.bottom = -T / 2; cam.near = 1; cam.far = 1 + FAR_SH.range; cam.updateProjectionMatrix();
+  sh.map = farTileRT; sh.mapSize.set(px, px);
+  const hz = uShadowNear.value.z; uShadowNear.value.z = 0; // (far casters normally step aside round you for the grown plants' shadows; a tile keeps them all)
+  const prt = renderer.getRenderTarget();
+  drawShadow(sunFar, camFarSh);
+  uShadowNear.value.z = hz;
+  sh.map = farAtlas; sh.mapSize.set(FAR_SH.N, FAR_SH.N); sh.matrix.copy(farMatrix); sh.needsUpdate = false;
+  const si = ((i % n) + n) % n, sj = ((j % n) + n) % n; // the slot, and the copy into it
+  farAtlas.viewport.set(si * px, sj * px, px, px); farAtlas.scissor.set(si * px, sj * px, px, px); farAtlas.scissorTest = true;
+  renderer.setRenderTarget(farAtlas); renderer.render(farCopyScene, farCopyCam);
+  farAtlas.viewport.set(0, 0, FAR_SH.N, FAR_SH.N); farAtlas.scissorTest = false; renderer.setRenderTarget(prt);
+  Object.assign(FAR_SH.slots[sj * n + si], { i, j, t: performance.now() });
+  FAR_SH.drawn++; FAR_SH.ms = performance.now() - t0;
+}
+function farTick(force = false) { // each frame: draw at most one tile (a missing one at once, else on the interval)
+  if (!FAR_SH.on || !sun.castShadow) return;
+  const a = player.x * FX.x + player.eye * FX.y + player.z * FX.z, b = player.x * FY.x + player.eye * FY.y + player.z * FY.z, c = player.x * FZ.x + player.eye * FZ.y + player.z * FZ.z;
+  if (FAR_SH.cTop === null || Math.abs(c - (FAR_SH.cTop - FAR_SH.range / 2)) > FAR_SH.range * 0.3) farAnchor(c);
+  const T = FAR_SH.T, n = FAR_SH.n, i0 = Math.round(a / T) - n / 2, j0 = Math.round(b / T) - n / 2;
+  let best = null, bd = Infinity, stale = null, st = Infinity;
+  for (let i = i0; i < i0 + n; i++) for (let j = j0; j < j0 + n; j++) {
+    const s = FAR_SH.slots[(((j % n) + n) % n) * n + (((i % n) + n) % n)], d = Math.hypot((i + 0.5) * T - a, (j + 0.5) * T - b);
+    if (s.i !== i || s.j !== j) { if (d < bd) { bd = d; best = [i, j]; } } else if (s.t < st) { st = s.t; stale = [i, j]; }
+  }
+  if (best && (force || FAR_SH.next <= 0 || bd < FAR_SH.S / 2)) { shadowJobs.far = best; FAR_SH.next = FAR_SH.every; return; }
+  if (--FAR_SH.next <= 0 && stale) { shadowJobs.far = stale; FAR_SH.next = FAR_SH.every; }
+}
+function farShadowsOn(on, every) { FAR_SH.on = on; FAR_SH.every = every; if (!on && FAR_SH.slots.length) farClear(); else if (on) FAR_SH.cTop = null; }
+// (switching a map off never changes which lights cast shadows, which would renumber them: the near map is emptied
+// once by pointing its camera at nothing, and the far map is cleared)
+function nearShadowsOn(on) { if (NEAR_SH.on && !on) NEAR_SH.offPending = true; NEAR_SH.on = on; shCls.uShN.value.w = on ? NEAR_SH.r : 0; shadowDirty = true; }
+function feetShadowsOn(on) { if (FEET_SH.on && !on) FEET_SH.offPending = true; FEET_SH.on = on; shCls.uShF.value.w = on ? 1 : 0; }
+function placeNearShadow(px, pz, eye, gy, gx, gz) { // each frame: the near and feet maps' cameras on you, and the sorting plane under you
+  // (both maps sit downwind of you by half the longest shadow their casters throw: h / tan(sun's elevation), as shadows only fall away from the sun)
+  const dwx = -sunDir.x / Math.hypot(sunDir.x, sunDir.z), dwz = -sunDir.z / Math.hypot(sunDir.x, sunDir.z), cot = Math.hypot(sunDir.x, sunDir.z) / sunDir.y;
+  { const o = 0.5 * FEET_SH.h * cot, t = 2 * FEET_SH.half / sunFeet.shadow.mapSize.x, sx = Math.round((px + dwx * o) / t) * t, sz = Math.round((pz + dwz * o) / t) * t;
+    sunFeet.target.position.set(sx, eye - 1.6 + (FEET_SH.on ? 0 : 1e5), sz); sunFeet.position.copy(sunFeet.target.position).addScaledVector(sunDir, 150); }
+  const on = 0.5 * NEAR_SH.h * cot, t = 2 * NEAR_SH.half / sunNear.shadow.mapSize.x, sx = Math.round((px + dwx * on) / t) * t, sz = Math.round((pz + dwz * on) / t) * t;
+  sunNear.target.position.set(sx, eye - 1.6 + (NEAR_SH.on ? 0 : 1e5), sz); sunNear.position.copy(sunNear.target.position).addScaledVector(sunDir, 150);
+  shCls.uShN.value.set(px, pz, gy, NEAR_SH.on ? NEAR_SH.r : 0); shCls.uShG.value.x = gx; shCls.uShG.value.y = gz;
+}
+function nearShadowAtPlayer() { const x = player.x, z = player.z; placeNearShadow(x, z, player.eye, ground(x, z), (ground(x + 2, z) - ground(x - 2, z)) / 4, (ground(x, z + 2) - ground(x, z - 2)) / 4); }
+function shadowFilter(kind, scale = 1) { // 'pcss' or 'plain' (three.js's filter, for comparison): each light's radius carries it; scale: the blur's strength (1: the sun's disc)
+  const k = (kind === 'plain' ? -1 : 1) * scale;
+  for (const L of [sun, sunNear, sunFeet]) L.shadow.radius = k * sunPenumbra(L.shadow);
+  sunFar.shadow.radius = k * SUN_DISC * FAR_SH.range / FAR_SH.S;
+  shadowDirty = true;
+}
+sun.shadow.radius = sunPenumbra(sun.shadow); sunNear.shadow.radius = sunPenumbra(sunNear.shadow); sunFeet.shadow.radius = sunPenumbra(sunFeet.shadow);
+{
+  const C = THREE.ShaderChunk.shadowmap_pars_fragment, i0 = C.indexOf('\tfloat getShadow('), i1 = C.indexOf('\tvec2 cubeToUV(');
+  const pcss = `
+	// wrap: the map repeats (the far map, a ring buffer of world-fixed tiles); perM: its depth units per metre
+	float shadowTap2( sampler2D m, vec2 size, vec2 uv, float z, bool wrap ) { // four texels' compares, weighted by where uv falls between them
+		vec2 t = uv * size - 0.5, f = fract( t ), b = ( floor( t ) + 0.5 ) / size, d = 1.0 / size;
+		vec2 b1 = b + vec2( d.x, 0.0 ), b2 = b + vec2( 0.0, d.y ), b3 = b + d;
+		if ( wrap ) { b = fract( b ); b1 = fract( b1 ); b2 = fract( b2 ); b3 = fract( b3 ); }
+		return mix( mix( texture2DCompare( m, b, z ), texture2DCompare( m, b1, z ), f.x ), mix( texture2DCompare( m, b2, z ), texture2DCompare( m, b3, z ), f.x ), f.y );
+	}
+	const vec2 SH_DISC[ 8 ] = vec2[]( vec2( 0.92, 0.17 ), vec2( 0.38, 0.85 ), vec2( -0.42, 0.78 ), vec2( -0.95, 0.06 ), vec2( -0.55, -0.71 ), vec2( 0.12, -0.96 ), vec2( 0.71, -0.58 ), vec2( 0.0, 0.0 ) );
+	float getShadowX( sampler2D shadowMap, vec2 shadowMapSize, float shadowBias, float shadowRadius, vec4 shadowCoord, bool wrap, float perM ) { // (no edge fade)
+		float shadow = 1.0;
+		shadowCoord.xyz /= shadowCoord.w;
+		shadowCoord.z += shadowBias;
+		bool inFrustum = wrap || ( shadowCoord.x >= 0.0 && shadowCoord.x <= 1.0 && shadowCoord.y >= 0.0 && shadowCoord.y <= 1.0 );
+		if ( inFrustum && shadowCoord.z <= 1.0 ) {
+			vec2 tx = 1.0 / shadowMapSize;
+			if ( shadowRadius < 0.0 ) { // three.js's own filter
+				shadow = 0.0;
+				for ( int j = -2; j <= 2; j += 2 ) for ( int k = -2; k <= 2; k += 2 ) { vec2 q = shadowCoord.xy + vec2( float( j ), float( k ) ) * tx * 0.5; shadow += texture2DCompare( shadowMap, wrap ? fract( q ) : q, shadowCoord.z ); }
+				shadow /= 9.0;
+			} else {
+				// blockers: within the widest blur this map can need (40 m up), and at least two texels round
+				// (a crown's layers each blur by their own distance, and the shadow is their sum: the near ones, sharpest, make
+				// its structure. One blur for all, from the plain mean distance, smeared the low branches as if mid-crown; the
+				// harmonic mean leans on the nearest blockers)
+				float rs = max( 0.5 * shadowRadius * 40.0 * perM, 2.0 * tx.x ), zi = 0.0, nb = 0.0;
+				for ( int j = 0; j < 8; j ++ ) { vec2 q = shadowCoord.xy + SH_DISC[ j ] * rs; float d = unpackRGBAToDepth( texture2D( shadowMap, wrap ? fract( q ) : q ) ); if ( d < shadowCoord.z ) { zi += 1.0 / max( shadowCoord.z - d, 0.05 * perM ); nb += 1.0; } }
+				if ( nb > 0.0 ) {
+					float r = max( 0.5 * shadowRadius * nb / zi, 0.75 * tx.x ); // the blur's half-width
+					shadow = 0.0;
+					for ( int j = 0; j < 8; j ++ ) shadow += shadowTap2( shadowMap, shadowMapSize, shadowCoord.xy + SH_DISC[ j ] * r, shadowCoord.z, wrap );
+					shadow /= 8.0;
+				}
+			}
+		}
+		return shadow;
+	}
+	float shadowEdge( vec4 c ) { return smoothstep( 0.7, 0.95, 2.0 * length( c.xy / c.w - 0.5 ) ); } // 0 inside, 1 toward a map's edge
+	float shadowEdgeSq( vec4 c ) { vec2 q = abs( c.xy / c.w - 0.5 ); return smoothstep( 0.92, 1.0, 2.0 * max( q.x, q.y ) ); } // (the near and feet maps: their casters are all well inside, only the very rim fades)
+	float getShadow( sampler2D shadowMap, vec2 shadowMapSize, float shadowBias, float shadowRadius, vec4 shadowCoord ) { // (three.js's other callers)
+		return mix( getShadowX( shadowMap, shadowMapSize, shadowBias, shadowRadius, shadowCoord, false, SH_DEPTH_PER_M ), 1.0, shadowEdge( shadowCoord ) );
+	}
+`;
+  if (i0 < 0 || i1 < 0) console.error('PCSS: the shadow chunk did not match');
+  else THREE.ShaderChunk.shadowmap_pars_fragment = C.slice(0, i0) + '#define SH_DEPTH_PER_M ( 1.0 / 319.0 )\n#define SH_FAR_PER_M ( 1.0 / 4000.0 )\n' + pcss + C.slice(i1);
+}
 
 // sky dome
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1200, 32, 16), new THREE.ShaderMaterial({
@@ -158,6 +475,38 @@ const tex = {
     }
   }, { repeat: true }),
 };
+// Cut-out foliage keeps its coverage at a distance. Left to the graphics card, a texture's smaller mip levels average
+// each needle or leaf edge with the transparent black around it: colour darkens toward black, and opacity falls below the
+// cut-out threshold, so distant foliage thins to bare twigs. Instead the levels are built here: transparent texels take
+// the opaque texels' mean colour (no black to average in), levels are averaged in linear light weighted by opacity, and
+// each level's opacity is rescaled so the same share of texels passes the threshold as at full size (coverage-preserving
+// mips, after Castaño 2010).
+function coverageMips(t, thr) {
+  const c = t.image, W0 = c.width, H0 = c.height, d0 = c.getContext('2d').getImageData(0, 0, W0, H0).data, n0 = W0 * H0;
+  const toL = new Float32Array(256); for (let i = 0; i < 256; i++) toL[i] = Math.pow(i / 255, 2.2);
+  let L = { w: W0, h: H0, r: new Float32Array(n0), g: new Float32Array(n0), b: new Float32Array(n0), a: new Float32Array(n0) };
+  let mr = 0, mg = 0, mb = 0, mw = 0, cov = 0;
+  for (let i = 0; i < n0; i++) { const a = d0[i * 4 + 3] / 255; L.a[i] = a; L.r[i] = toL[d0[i * 4]]; L.g[i] = toL[d0[i * 4 + 1]]; L.b[i] = toL[d0[i * 4 + 2]]; if (a > 0.5) { mr += L.r[i]; mg += L.g[i]; mb += L.b[i]; mw++; } if (a >= thr) cov++; }
+  mr /= Math.max(1, mw); mg /= Math.max(1, mw); mb /= Math.max(1, mw); cov /= n0;
+  for (let i = 0; i < n0; i++) { const a = L.a[i]; if (a < 1) { L.r[i] = L.r[i] * a + mr * (1 - a); L.g[i] = L.g[i] * a + mg * (1 - a); L.b[i] = L.b[i] * a + mb * (1 - a); } } // (canvas colour at a soft edge is the stroke's: blend toward the mean where it is mostly empty)
+  const out = (M, alpha) => { const n = M.w * M.h, D = new Uint8ClampedArray(n * 4); for (let i = 0; i < n; i++) { D[i * 4] = 255 * Math.pow(M.r[i], 1 / 2.2); D[i * 4 + 1] = 255 * Math.pow(M.g[i], 1 / 2.2); D[i * 4 + 2] = 255 * Math.pow(M.b[i], 1 / 2.2); D[i * 4 + 3] = 255 * Math.min(1, alpha[i]); } return new ImageData(D, M.w, M.h); };
+  const levels = [out(L, L.a)];
+  while (L.w > 1 || L.h > 1) {
+    const w = Math.max(1, L.w >> 1), h = Math.max(1, L.h >> 1), n = w * h, M = { w, h, r: new Float32Array(n), g: new Float32Array(n), b: new Float32Array(n), a: new Float32Array(n) };
+    const sx = L.w / w, sy = L.h / h;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, a = 0, k = 0;
+      for (let v = 0; v < sy; v++) for (let u = 0; u < sx; u++) { const j = (y * sy + v) * L.w + x * sx + u, wa = L.a[j] + 0.02; r += L.r[j] * wa; g += L.g[j] * wa; b += L.b[j] * wa; a += wa; k++; }
+      const i = y * w + x; M.r[i] = r / a; M.g[i] = g / a; M.b[i] = b / a; M.a[i] = (a - 0.02 * k) / k;
+    }
+    // the opacity scale that keeps the share of texels at or above the threshold: the (1 − coverage) quantile maps to thr
+    const s = Float32Array.from(M.a).sort(), q = s[Math.min(n - 1, Math.max(0, Math.floor((1 - cov) * n)))], k = q > 1e-4 ? thr / q : 1;
+    levels.push(out(M, Array.from(M.a, (a) => a * k)));
+    L = M; // (the next level averages the unscaled opacities: scaling compounds otherwise)
+  }
+  t.mipmaps = levels; t.generateMipmaps = false; t.minFilter = THREE.LinearMipmapLinearFilter; t.needsUpdate = true;
+}
+coverageMips(tex.leaf, 0.42); coverageMips(tex.shrub, 0.42); coverageMips(tex.needle, 0.38); coverageMips(tex.fern, 0.4); coverageMips(tex.grass, 0.35);
 tex.bark.repeat.set(1, 6);
 
 
@@ -244,7 +593,7 @@ function pushPatch(sh, footR) {
 function foliageMaterial(map, { wind = 0.012, alphaTest = 0.42, footR = null } = {}) {
   const m = new THREE.MeshLambertMaterial({ map, alphaTest, side: THREE.DoubleSide, vertexColors: true });
   const uWind = { value: wind };
-  m.onBeforeCompile = (sh) => {
+  const windVert = (sh) => { // the sway (and push), shared with its shadow material (foliageDepth)
     sh.uniforms.uTime = uTime; sh.uniforms.uWind = uWind;
     sh.vertexShader = 'uniform float uTime; uniform float uWind;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
       #ifdef USE_INSTANCING
@@ -256,12 +605,22 @@ function foliageMaterial(map, { wind = 0.012, alphaTest = 0.42, footR = null } =
       transformed.x += sway * uWind * position.y;
       transformed.z += sway * uWind * 0.5 * position.y;
       transformed += normal * sin(uTime * 4.0 + dot(position, vec3(17.0, 11.0, 13.0))) * uWind * 0.25;`);
+    if (footR !== null) pushPatch(sh, footR);
+  };
+  m.userData.windVert = windVert; m.userData.folKey = footR !== null ? `push${footR}` : 'still';
+  m.onBeforeCompile = (sh) => {
+    windVert(sh);
     // Keep the shared "crown" normals on both faces of each card, so foliage shades as a volume, not as flat planes.
     sh.fragmentShader = sh.fragmentShader.replace('#include <normal_fragment_begin>', THREE.ShaderChunk.normal_fragment_begin.replaceAll('normal *= faceDirection;', ''));
-    if (footR !== null) pushPatch(sh, footR);
   };
   if (footR !== null) m.customProgramCacheKey = () => `push${footR}`;
   return m;
+}
+function foliageDepth(m) { // a foliage material's shadow twin: the same cut-out and the same sway
+  if (m.userData.depth) return m.userData.depth;
+  const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: m.map, alphaTest: m.alphaTest, side: THREE.DoubleSide });
+  d.onBeforeCompile = (sh) => m.userData.windVert(sh); d.customProgramCacheKey = () => 'folDepth' + m.userData.folKey;
+  return (m.userData.depth = d);
 }
 const mats = {
   leaf: foliageMaterial(tex.leaf, { footR: 0 }),
@@ -298,7 +657,7 @@ const NOISE_GLSL = `
 const TERRAIN_FRAG_HEAD = `varying vec3 vW; varying vec3 vNw;
   uniform sampler2D uEcoA; uniform sampler2D uEcoB; uniform vec2 uCenter; uniform float uPatchHalf; uniform float uDiscard; uniform vec3 uStone;
   ${NOISE_GLSL}
-  vec2 ecoUV(vec2 xz){ return ((xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / ${N.toFixed(1)}; }
+  vec2 ecoUV(vec2 xz){ return ((xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / 512.0; } // (a 512-texel window that wraps around)
   float bumpH(vec2 P, float rough){ return (0.012 * vr(P * 8.0) + 0.006 * vr(P * 21.0 + 3.1)) * rough + 0.02 * smoothstep(0.72, 0.9, vr(P * 4.3)) * rough; }
   float triN(vec3 p, vec3 w, float s){ return vr(p.zy * s) * w.x + vr(p.xz * s + 5.0) * w.y + vr(p.xy * s + 9.0) * w.z; }
 `;
@@ -362,10 +721,10 @@ nearTerrainMat.onBeforeCompile = (sh) => {
   Object.assign(sh.uniforms, terrainU, { uDiscard: { value: 0 } });
   sh.vertexShader = `varying vec3 vW; varying vec3 vNw;
     uniform sampler2D uHF; uniform sampler2D uHC; uniform vec2 uCenter; uniform float uPatchHalf;
-    float hfAt(ivec2 c){ return texelFetch(uHF, clamp(c, ivec2(0), ivec2(${NF - 1})), 0).r; }
-    float hcAt(ivec2 c){ return texelFetch(uHC, clamp(c, ivec2(0), ivec2(${N - 1})), 0).r; }
+    float hfAt(ivec2 c){ return texelFetch(uHF, c & ivec2(1023), 0).r; } // windows that wrap around (FieldWindow)
+    float hcAt(ivec2 c){ return texelFetch(uHC, c & ivec2(255), 0).r; }
     float coarseH(vec2 w){
-      vec2 g = (w + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)}; ivec2 i = clamp(ivec2(floor(g)), ivec2(0), ivec2(${N - 2})); vec2 f = g - vec2(i);
+      vec2 g = (w + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)}; ivec2 i = ivec2(floor(g)); vec2 f = g - vec2(i);
       float h00 = hcAt(i), h10 = hcAt(i + ivec2(1, 0)), h01 = hcAt(i + ivec2(0, 1)), h11 = hcAt(i + ivec2(1, 1));
       return (f.x + f.y < 1.0) ? h00 + f.x * (h10 - h00) + f.y * (h01 - h00) : h11 + (1.0 - f.x) * (h01 - h11) + (1.0 - f.y) * (h10 - h11);
     }
@@ -390,7 +749,8 @@ function nearPatchGeo(half = 48, step = 0.5) {
   return g;
 }
 
-mats.bark.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); };
+mats.bark.onBeforeCompile = (sh) => { bendPatch(sh); pushPatch(sh, 0); repPatch(sh); };
+mats.soil.onBeforeCompile = (sh) => repPatch(sh); mats.soil.customProgramCacheKey = () => 'soilRep';
 mats.wood.onBeforeCompile = (sh) => pushPatch(sh, 0); // tall-shrub stems bend with their foliage
 mats.litter.map = tex.litter;
 
@@ -789,6 +1149,7 @@ function creased(g, cosLimit) {
 const rockU = { uBedding: { value: 0 }, uPits: { value: 0 }, uLichen: { value: new THREE.Color(0.62, 0.64, 0.52) } };
 const rockMat = new THREE.MeshLambertMaterial({ color: 0xffffff });
 rockMat.onBeforeCompile = (sh) => {
+  repPatch(sh);
   Object.assign(sh.uniforms, rockU, { uEcoA: terrainU.uEcoA });
   sh.vertexShader = 'varying vec3 vRW; varying vec3 vRN; varying float vRBase;\n' + sh.vertexShader.replace('#include <begin_vertex>', `#include <begin_vertex>
     #ifdef USE_INSTANCING
@@ -810,7 +1171,7 @@ rockMat.onBeforeCompile = (sh) => {
     float crack = (1.0 - smoothstep(0.0, 0.018, abs(tri(wq, tw, 1.6) - 0.5))) * smoothstep(0.45, 0.6, g1);
     c *= 1.0 - 0.45 * crack;
     c *= 1.0 - uBedding * 0.16 * smoothstep(0.45, 0.55, fract(vRW.y * 2.6 + g1 * 0.4));
-    vec4 eA = texture2D(uEcoA, ((vRW.xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / ${N.toFixed(1)});
+    vec4 eA = texture2D(uEcoA, ((vRW.xz + ${HALF.toFixed(1)}) / ${CELL.toFixed(1)} + 0.5) / 512.0);
     float up = clamp(vRN.y, 0.0, 1.0);
     float lich = smoothstep(0.64, 0.7, tri(vRW + 13.0, tw, 3.1)) * (0.35 + 0.65 * up) * (0.5 + 0.5 * eA.g);
     c = mix(c, pow(uLichen, vec3(2.2)) * (0.85 + 0.3 * g3), lich * 0.85);
@@ -860,6 +1221,15 @@ function along(px, py, pz, dx, dy, dz, sx, len, sz) { // local Y along (dx,dy,dz
   _Y.set(dx, dy, dz).normalize(); _X.crossVectors(_Y, UP); if (_X.lengthSq() < 1e-6) _X.set(1, 0, 0); _X.normalize(); _Z.crossVectors(_X, _Y);
   _m.makeBasis(_X.multiplyScalar(sx), _Y.multiplyScalar(len), _Z.multiplyScalar(sz)); _m.setPosition(px, py, pz); return _m;
 }
+// A geometry that shares another's vertex data (the same attribute objects, so one copy in memory and one on the GPU) and can
+// take attributes of its own (a tile's per-instance stem form). A full clone per batch per tile was tens of MB per patch.
+function shareGeo(geo) {
+  const g = new THREE.BufferGeometry();
+  for (const [k, a] of Object.entries(geo.attributes)) g.setAttribute(k, a);
+  g.setIndex(geo.index); for (const gr of geo.groups) g.addGroup(gr.start, gr.count, gr.materialIndex);
+  g.boundingBox = geo.boundingBox; g.boundingSphere = geo.boundingSphere; g.userData.shared = true;
+  return g;
+}
 class Batch {
   // Instances carry an importance value; they are sorted so the reduced (distant) mesh can draw only the important prefix.
   // Optional per-instance stem form (aBend, aWob) lives on a per-tile clone of the geometry.
@@ -868,7 +1238,7 @@ class Batch {
   build(geo, mat, { cast = true, receive = true, farMin = 0, form = false, extra = null } = {}) { // extra: [attribute name, item -> vec4]
     const n = this.items.length; if (!n) return null;
     this.items.sort((a, b) => b[4] - a[4]);
-    const g = form ? geo.clone() : geo;
+    const g = form ? shareGeo(geo) : geo;
     const mesh = new THREE.InstancedMesh(g, mat, n), M = mesh.instanceMatrix.array, C = new Float32Array(n * 3);
     const BE = form ? new Float32Array(n * 4) : null, WO = form ? new Float32Array(n * 4) : null;
     let nFar = 0;
@@ -891,8 +1261,16 @@ class Batch {
     return mesh;
   }
 }
+// Each object a batch drew becomes a card record (src/cards.js): its parts (by default the batch's own geometry, material
+// and the item's instance data; an item's ref may name others, as a tree's names its grown plant) and its far instance.
+function cardRecs(batch, geo, mat, live) {
+  for (const it of batch.items) {
+    const ref = it[7]; if (!ref || !ref._inst) continue;
+    live.cards.push(cards.add({ parts: ref.parts || [{ geo, mat, m: it[0], col: [it[1], it[2], it[3]], bend: it[5], wob: it[6] }], far: [ref._inst], at: ref.at, dyn: () => !!ref._alive }));
+  }
+}
 function lodTwin(hi, loGeo, cast) { // reduced-geometry mesh sharing the instance buffers of `hi`
-  const g = hi.userData.form ? loGeo.clone() : loGeo;
+  const g = hi.userData.form ? shareGeo(loGeo) : loGeo;
   if (hi.userData.form) { g.setAttribute('aBend', hi.userData.form[0]); g.setAttribute('aWob', hi.userData.form[1]); }
   const lo = new THREE.InstancedMesh(g, hi.material, hi.count);
   lo.instanceMatrix = hi.instanceMatrix; lo.instanceColor = hi.instanceColor; lo.count = hi.userData.nFar;
@@ -900,12 +1278,16 @@ function lodTwin(hi, loGeo, cast) { // reduced-geometry mesh sharing the instanc
   if (hi.userData.form) lo.customDepthMaterial = bendDepthMat;
   return lo;
 }
+// Ground cover casts only into the near shadow map: it lives on GC_LAYER, which the view camera and the near map's camera
+// see and the main map's camera does not (its shadows are within a step or two of each plant: only the near map can draw them)
+const GC_LAYER = 3;
 class NearBatch { // fixed-capacity instanced mesh refilled as the player moves
-  constructor(geo, mat, cap, { cast = false } = {}) {
+  constructor(geo, mat, cap, { cast = false, gc = false } = {}) {
     this.mesh = new THREE.InstancedMesh(geo, mat, cap); this.cap = cap; this.n = 0;
     this.mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.mesh.frustumCulled = false; this.mesh.castShadow = cast; this.mesh.receiveShadow = true; this.mesh.count = 0;
+    if (gc && !cast) { this.mesh.layers.set(GC_LAYER); this.mesh.castShadow = true; if (mat.userData.windVert) this.mesh.customDepthMaterial = foliageDepth(mat); }
   }
   reset() { this.n = 0; }
   add(mat, r, g, b) {
@@ -923,11 +1305,27 @@ class NearBatch { // fixed-capacity instanced mesh refilled as the player moves
 // Live trees and saplings within PLANT_R of the player are drawn from a library of grown plants (src/plants.js): per
 // species, size class and crown shape, two seeded skeletons (plus a forked one), normalised to unit height and instanced.
 // Beyond the ring, the tiles' card crowns draw them, and those hide the trees inside it (uNear), so each tree is drawn once.
-let PLANT_R = 32; const PCLASS = [1.5, 4, 10, 20, 35, 60], PSHAPE = ['shaded', 'open', 'forked', 'one-sided'];
+let PLANT_R = 25; const _dbs = new THREE.Vector2(); const PCLASS = [1.5, 4, 10, 20, 35, 60], PSHAPE = ['shaded', 'open', 'forked', 'one-sided'];
 const uNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+// Shadows: within SHADOW_R of you (the shadow map's reach) every live tree casts its grown plant's shadow, also beyond the
+// mesh ring (shadow-only meshes on layer 2, which only the main map's stand-in camera sees: drawShadow), and the far
+// versions cast none there. So a card baked anywhere in that reach is shaded as its mesh would be: its own leaves'
+// shadows, not a blob's. (A setting: those meshes were 3 M of the main pass's 3.9 M triangles at 50 m.)
+let SHADOW_R = 25; const shadowAt = { x: 1e9, z: 1e9 }, uShadowNear = { value: new THREE.Vector3(1e9, 1e9, 0) };
+// Everything between the mesh ring and the card distance is drawn as a card of itself, baked from where you stand
+// (src/cards.js, docs/cards.md). The mesh ring is the grown plants' ring (uNear) for every kind of object.
+const cards = createCards(THREE, renderer, { lights: [sun, sunNear, sunFar, sunFeet, hemi] /* (all four shadow lights, in the scene's order: a card is shaded by the same maps as the world round it) */, ring: uNear, scene, get shadowR() { return SHADOW_R; }, quality: settings.quality, onPage: (m) => scene.add(m) });
 let shadowDirty = true, shadowCount = 0; // what casts shadows changed (a swap, a refresh, a hidden piece): redraw the shadow map this frame, whatever the shadow interval, or for a frame or three the new things wear the old things' shadows
-function hidePatch(sh, origin, declare = false) {
-  sh.uniforms.uNear = uNear;
+// A far instance whose object is drawn as its card (src/cards.js) is hidden by a negative instance colour: its colour
+// pass collapses it, while its shadow pass (which reads no colour) still draws it, so the object keeps its shadow.
+function repPatch(sh) {
+  sh.vertexShader = sh.vertexShader.replace('#include <fog_vertex>', `#include <fog_vertex>
+    #ifdef USE_INSTANCING_COLOR
+    if (instanceColor.r < -0.5) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+    #endif`); // (at the end of main: other patches rewrite the projection)
+}
+function hidePatch(sh, origin, declare = false, U = uNear) {
+  sh.uniforms.uNear = U;
   sh.vertexShader = `uniform vec3 uNear;\n${declare ? 'attribute vec4 aBend;\n' : ''}` + sh.vertexShader.replace('#include <clipping_planes_vertex>', `#include <clipping_planes_vertex>
     #ifdef USE_INSTANCING
     if (distance(${origin}, uNear.xy) < uNear.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
@@ -941,7 +1339,7 @@ function treeFoliage(map, alphaTest, near) {
 }
 function treeDepth(bend, hide) {
   const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
-  m.onBeforeCompile = (sh) => { if (bend) bendPatch(sh); if (hide) hidePatch(sh, hide, hide === 'aBend.xy'); };
+  m.onBeforeCompile = (sh) => { if (bend) bendPatch(sh); if (hide) hidePatch(sh, hide, hide === 'aBend.xy', uShadowNear); }; // (far casters step aside where the grown plants cast)
   m.customProgramCacheKey = () => `treeDepth${bend}${hide}`;
   return m;
 }
@@ -950,11 +1348,11 @@ const treeMats = {
   farBark: (() => { const m = new THREE.MeshLambertMaterial({ map: tex.bark }); m.onBeforeCompile = (sh) => { bendPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; m.customProgramCacheKey = () => 'treeFarBark'; return m; })(),
   leaf: treeFoliage(tex.leaf, 0.42, true), needle: treeFoliage(tex.needle, 0.38, true),
   farLeaf: treeFoliage(tex.leaf, 0.42, false), farNeedle: treeFoliage(tex.needle, 0.38, false),
-  nearFolDepth: treeDepth(true, null), farBarkDepth: treeDepth(true, 'instanceMatrix[3].xz'), farFolDepth: treeDepth(false, 'aBend.xy'),
+  nearFolDepth: (() => { const m = treeDepth(true, null); m.userData.shAll = true; return m; })(), farBarkDepth: treeDepth(true, 'instanceMatrix[3].xz'), farFolDepth: treeDepth(false, 'aBend.xy'),
 };
 const plantLib = new Map(); // key -> { P, hRep, crRep, barkGeo, leafGeo, bark, leaf, cap, n }
 let plantCells = new Map(), plantGroup = null;
-const plantNear = { cx: 1e9, cz: 1e9 };
+const plantNear = { cx: 1e9, cz: 1e9, pick: [], keep: [], keepUntil: 0 }; const CARD_FADE = 0.4;
 function plantClass(d) { let best = 0; for (let i = 1; i < PCLASS.length; i++) if (Math.abs(Math.log(d / PCLASS[i])) < Math.abs(Math.log(d / PCLASS[best]))) best = i; return best; }
 // Live crown length as a share of height. Grown in a stand, a tree sheds its shaded lower limbs (the species
 // fraction from worldgen); a young one in the open keeps live limbs nearly to the ground, how nearly depending on
@@ -966,11 +1364,11 @@ function crownFrac(sp, d, light = 1) {
 // ---- distant trees: impostors baked from the grown trees
 // Beyond the ring of grown trees, each tree is three crossed cards (two upright, at right angles, and one level card in
 // the upper crown) cut from a texture atlas. The atlas is rendered when a world is built, from the same grown variants
-// the near ring draws, so a distant olive is a picture of an olive, in this season's colours. Per species there are three
-// size classes (4, 20 and 35 cm dbh at bake) and, for the largest, the one-sided crown; each key takes three cells: its
+// the near ring draws, so a distant olive is a picture of an olive, in this season's colours. There is one card per crown
+// the near ring can show (species, size class and crown shape: shaded, open, forked or one-sided; the two seeded growths
+// of each share it), so a tree keeps its outline when its grown plant replaces the card. Each key takes three cells: its
 // view along z, its view along x, and its view from above. The bake is unlit albedo; the cards are lit as a volume
 // (normals splayed out from the stem), like the near foliage.
-const FAR_CLASS = (d) => (d < 7 ? 1 : d < 27 ? 3 : 4); // PCLASS index of a tree's far key
 const impU = { uCell: { value: new THREE.Vector2(1, 1) }, uSq: { value: 1 }, uPad: { value: new THREE.Vector2(0, 0) } };
 function impostorGeo() { // unit cards: upright A in the x-y plane, upright B in the z-y plane, level C at 0.62 of the height
   const pos = [], nor = [], uv = [], col = [], view = [], idx = [];
@@ -984,14 +1382,14 @@ function impostorGeo() { // unit cards: upright A in the x-y plane, upright B in
   return g;
 }
 geos.imp = impostorGeo();
-function impPatch(sh) { // aImp = (atlas origin of the key's first cell u, v; half-width of view A, of view B), in plant-height units
+function impPatch(sh) { // aImp = (the key's first cell: column, row, in cells; half-width of view A, of view B, in plant-height units)
   Object.assign(sh.uniforms, impU);
   sh.vertexShader = 'attribute vec4 aImp; attribute float aView; uniform vec2 uCell; uniform float uSq; uniform vec2 uPad; varying float vImpFade;\n' + sh.vertexShader
     .replace('#include <begin_vertex>', `#include <begin_vertex>
     { float wT = max(aImp.z, aImp.w); transformed.x *= aView > 1.5 ? wT : aImp.z; transformed.z *= aView > 1.5 ? wT : aImp.w; }`)
     .replace('#include <uv_vertex>', `#include <uv_vertex>
     #ifdef USE_MAP
-    { vec2 o = aImp.xy + vec2(aView * uCell.x, 0.0), sz = aView > 1.5 ? vec2(uCell.x, uSq) : uCell; vMapUv = o + uPad + uv * (sz - 2.0 * uPad); }
+    { vec2 o = vec2(aImp.x + aView, aImp.y) * uCell, sz = aView > 1.5 ? vec2(uCell.x, uSq) : uCell; vMapUv = o + uPad + uv * (sz - 2.0 * uPad); }
     #endif`)
     .replace('#include <project_vertex>', `#include <project_vertex>
     { // fade a card as it turns edge-on to the eye; the level card shows only when looked down on
@@ -1006,28 +1404,59 @@ function impPatch(sh) { // aImp = (atlas origin of the key's first cell u, v; ha
     diffuseColor.a *= vImpFade;
     diffuseColor.a = clamp((diffuseColor.a - 0.5) / max(fwidth(diffuseColor.a), 0.0001) + 0.5, 0.0, 1.0); // keep cut-outs crisp as the atlas mips down`);
 }
-let impMats = null, impAtlas = null;
+let impMats = null, impAtlas = null, sunPictures = true;
+function setSunPictures(on) { // (comparison: trees beyond the leafy reach cast their impostors' crossed cards instead)
+  sunPictures = on; if (!impMats) return; impMats.depth = on ? impMats.sunDepth : impMats.blobDepth;
+  for (const m of impMeshes) m.customDepthMaterial = impMats.depth; shadowsNow(); if (FAR_SH.on) FAR_SH.cTop = null;
+}
 function impostorMaterials(tex) {
   const m = foliageMaterial(tex, { alphaTest: 0.5, wind: 0.004 }), base = m.onBeforeCompile;
-  m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; m.customProgramCacheKey = () => 'treeImp';
+  m.onBeforeCompile = (sh) => { base(sh); bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); repPatch(sh); }; m.customProgramCacheKey = () => 'treeImp';
   const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, map: tex, alphaTest: 0.5 });
-  d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz'); }; d.customProgramCacheKey = () => 'treeImpDepth';
-  return { leaf: m, depth: d };
+  d.onBeforeCompile = (sh) => { bendPatch(sh); impPatch(sh); hidePatch(sh, 'instanceMatrix[3].xz', false, uShadowNear); }; d.customProgramCacheKey = () => 'treeImpDepth';
+  const sun = sunCardDepth();
+  return { leaf: m, depth: sunPictures ? sun : d, blobDepth: d, sunDepth: sun };
 }
-// keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [u0, v0, wA, wB, top] and builds impAtlas / impMats.
-function bakeImpostors(keys) {
-  const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = AW / 16, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = 5;
-  const list = [...keys.values()], rows = Math.max(1, Math.ceil(list.length / perRow)), AH = Math.min(8192, 1 << Math.ceil(Math.log2(rows * ch)));
-  impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose();
-  const rt = new THREE.WebGLRenderTarget(AW, AH, { generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); // mips once, after the last view
-  const scene = new THREE.Scene(), out = new Map(), avg = textureMeans().leaf;
+// Card bakes draw each view into a small scratch target (which has a depth buffer) and copy it into its atlas: an atlas
+// is only ever sampled, so it carries no depth buffer of its own (one atlas-sized depth buffer was ~50 MB of graphics
+// memory, needed only while baking).
+let bakeScratch = null; const EMPTY_SCENE = new THREE.Scene();
+function bakeShot(atlas, x, y, w, h, pad, scene, cam) { // caller has set autoClear off and the clear colour (alpha 0)
+  if (!bakeScratch || bakeScratch.width < w || bakeScratch.height < h) { const W2 = Math.max(w, bakeScratch?.width || 0), H2 = Math.max(h, bakeScratch?.height || 0); bakeScratch?.dispose(); bakeScratch = new THREE.WebGLRenderTarget(W2, H2, { generateMipmaps: false, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter }); }
+  const S = bakeScratch; S.scissorTest = false; S.viewport.set(0, 0, w, h); renderer.setRenderTarget(S); renderer.clear(true, true, false);
+  S.viewport.set(pad, pad, w - 2 * pad, h - 2 * pad); renderer.setRenderTarget(S); renderer.render(scene, cam);
+  const gl = renderer.getContext(); renderer.state.bindTexture(gl.TEXTURE_2D, renderer.properties.get(atlas.texture).__webglTexture);
+  gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, x, y, 0, 0, w, h);
+}
+function atlasTarget(w, h) { const rt = new THREE.WebGLRenderTarget(w, h, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.LinearMipmapLinearFilter, magFilter: THREE.LinearFilter }); const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(); renderer.setClearColor(0x000000, 0); const pr = renderer.getRenderTarget(); renderer.setRenderTarget(rt); renderer.clear(true, false, false); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa); return rt; }
+function atlasMips(rt) { // the renderer builds a target's mip levels after a render into it: an empty one, into one pixel
+  const pr = renderer.getRenderTarget(), pa = renderer.autoClear; renderer.autoClear = false; rt.texture.generateMipmaps = true; rt.viewport.set(0, 0, 1, 1); rt.scissor.set(0, 0, 1, 1); rt.scissorTest = true;
+  renderer.setRenderTarget(rt); renderer.render(EMPTY_SCENE, camera); rt.texture.generateMipmaps = false; rt.scissorTest = false; rt.viewport.set(0, 0, rt.width, rt.height); renderer.setRenderTarget(pr); renderer.autoClear = pa;
+}
+// keys: Map 'sp:ci:shape' -> {sp, ci, shape}. Returns Map key -> [column, row, wA, wB, top] and builds impAtlas / impMats.
+function bakeImpostors(keys, had = null) { const it = bakeImpostorSteps(keys, had, false); let r; while (!(r = it.next()).done); return r.value; }
+// pause: yield after each key (only while loading: nothing renders between steps, and the atlas may be half made)
+function* bakeImpostorSteps(keys, had = null, pause = false) { // had: cells already baked (a patch's new keys are drawn into the same atlas, the rest kept)
+  const hi = settings.quality === 'high', AW = hi ? 2048 : 1024, cw = hi ? 96 : 48, ch = cw * 2, pad = Math.max(2, cw / 32), perRow = Math.floor(AW / (3 * cw));
+  const list = [...keys.values()], need = Math.max(1, Math.ceil(list.length / perRow));
+  // the atlas keeps room to grow; when a patch brings more keys than it holds, a taller one is made and every key baked again
+  // (cells are addressed in cell units, so trees placed earlier stay right)
+  const keep = had && impAtlas && impAtlas.width === AW && impAtlas.rows >= need;
+  const rows = keep ? impAtlas.rows : Math.min(Math.floor(8192 / ch), Math.max(need, Math.ceil((impAtlas?.rows || 0) * 1.5), 4)), AH = rows * ch;
+  if (!keep) { impAtlas?.dispose(); impMats?.leaf.dispose(); impMats?.depth.dispose(); }
+  const rt = keep ? impAtlas : atlasTarget(AW, AH); // mips once, after the last view
+  rt.rows = rows;
+  const scene = new THREE.Scene(), out = keep ? new Map(had) : new Map(), avg = textureMeans().leaf;
   const leafM = { leaf: new THREE.MeshBasicMaterial({ map: tex.leaf, alphaTest: 0.42, side: THREE.DoubleSide, vertexColors: true }), needle: new THREE.MeshBasicMaterial({ map: tex.needle, alphaTest: 0.38, side: THREE.DoubleSide, vertexColors: true }) };
   const barkM = new THREE.MeshBasicMaterial({ map: tex.bark }); barkM.onBeforeCompile = barkStylePatch; barkM.customProgramCacheKey = () => 'impBakeBark';
   const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
-  renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); rt.scissorTest = false; renderer.setRenderTarget(rt); renderer.clear();
+  renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); rt.scissorTest = false; renderer.setRenderTarget(rt); if (!keep) renderer.clear();
   const cam = new THREE.OrthographicCamera(-1, 1, 1, 0, 0.1, 200);
   const tg = performance.now(); for (const k of list) plantVariant(k.sp, k.ci, k.shape, 0); bakeImpostors.growMs = Math.round(performance.now() - tg); // (most are already grown for the near ring)
-  list.forEach((k, i) => {
+  const todo = list.map((k, i) => [k, i]).filter(([k]) => !out.has(`${k.sp}:${k.ci}:${k.shape}`)), last = todo.length ? todo[todo.length - 1][1] : -1;
+  let nDone = 0;
+  for (const [k, i] of todo) {
+    if (pause && nDone++) { renderer.setRenderTarget(prevRT); installProg = { phase: 'impostors', i: nDone - 1, n: todo.length }; yield; renderer.setRenderTarget(rt); }
     const v = plantVariant(k.sp, k.ci, k.shape, 0), conifer = isConifer(k.sp);
     const lm = leafM[conifer ? 'needle' : 'leaf'].clone(), lt = leafTint(k.sp), bt = TINT.bark[k.sp];
     lm.color.setRGB(lin(lt[0]), lin(lt[1]), lin(lt[2])); const bm = barkM.clone(); bm.onBeforeCompile = barkStylePatch; bm.color.setRGB(lin(bt[0]) * 0.85, lin(bt[1]) * 0.85, lin(bt[2]) * 0.85);
@@ -1041,21 +1470,271 @@ function bakeImpostors(keys) {
       [[x0 + cw, y0, cw, ch], [50, 0, 0], [0, 1, 0], [-wB, wB, top, 0]],
       [[x0 + 2 * cw, y0, cw, cw], [0, 50, 0], [0, 0, -1], [-Math.max(wA, wB), Math.max(wA, wB), Math.max(wA, wB), -Math.max(wA, wB)]],
     ];
-    shots.forEach(([vp, p, up, f], si) => {
-      rt.texture.generateMipmaps = i === list.length - 1 && si === 2;
-      rt.viewport.set(vp[0] + pad, vp[1] + pad, vp[2] - 2 * pad, vp[3] - 2 * pad); rt.scissor.copy(rt.viewport); rt.scissorTest = true;
+    shots.forEach(([vp, p, up, f]) => {
       cam.left = f[0]; cam.right = f[1]; cam.top = f[2]; cam.bottom = f[3]; cam.position.set(...p); cam.up.set(...up); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
-      renderer.setRenderTarget(rt); renderer.clearDepth(); renderer.render(scene, cam);
+      bakeShot(rt, vp[0], vp[1], vp[2], vp[3], pad, scene, cam);
     });
     scene.remove(mb, ml); lm.dispose(); bm.dispose();
-    out.set(`${k.sp}:${k.ci}:${k.shape}`, [x0 / AW, y0 / AH, wA, wB, top]);
-  });
-  rt.scissorTest = false; renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+    out.set(`${k.sp}:${k.ci}:${k.shape}`, [col * 3, row, wA, wB, top]);
+  }
+  renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+  if (todo.length) atlasMips(rt);
   leafM.leaf.dispose(); leafM.needle.dispose(); barkM.dispose();
   impU.uCell.value.set(cw / AW, ch / AH); impU.uSq.value = cw / AH; impU.uPad.value.set(pad / AW, pad / AH);
-  impAtlas = rt; impMats = impostorMaterials(rt.texture);
+  if (!keep) { impAtlas = rt; impMats = impostorMaterials(rt.texture); }
+  bakeSunCards(list, perRow, keep ? todo.map(([, i]) => i) : null);
   return out;
 }
+
+// ---- sun pictures: each variant's shadow, as the sun sees it
+// Every tree beyond the grown ring casts its shadow as one quad facing the sun, cut from a picture of its variant seen
+// from the sun (the same variants the impostors and grown plants use: species, size class and crown form, shared by
+// every tree of that kind). Each texel holds whether the tree covers it and how far toward the sun that surface is, so
+// the quad casts at the right depths (its own lower branches and its neighbours are shaded by its crown, not by a flat
+// sheet). Resolution: a crown's shadow is blurred by the sun's disc, 9.3 mm per metre of height, so ~10 cm texels are
+// all a canopy 10 m up can show; SUNC.px = 96 per variant. The picture is of the variant at yaw 0, scaled per tree
+// (horizontally by the tree's crown scale, vertically by its height): a stand-in with the variant's look, not the exact
+// tree. It is drawn through the impostor instances (their per-tree data: base, scale, atlas cell) with sunCardDepth.
+const SUNC = { G: 21, px: 96, cap: 0, perRow: 1, n: 0, ms: 0 };
+const sunU = { uSunAtlas: { value: null }, uSunMeta: { value: null }, uSunG: { value: new THREE.Vector4(21, 1, 1, 1) }, uFX: { value: FX }, uFY: { value: FY }, uFZ: { value: FZ } };
+let sunAtlas = null, sunMeta = null, sunScratch = null, sunDown = null; const sunDownScene = new THREE.Scene();
+function bakeSunCards(list, perRow, only = null) { // only: indices to bake (null: all, into a fresh atlas when it must grow)
+  const t0 = performance.now(), G = SUNC.G, px = SUNC.px;
+  if (only && (!sunAtlas || list.length > SUNC.cap)) only = null;
+  if (!only) {
+    SUNC.cap = Math.ceil(list.length * 1.3 / G) * G; const rows = SUNC.cap / G;
+    sunAtlas?.dispose(); sunMeta?.dispose();
+    sunAtlas = new THREE.WebGLRenderTarget(G * px, rows * px, { depthBuffer: false, generateMipmaps: false, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    sunMeta = new THREE.DataTexture(new Float32Array(SUNC.cap * 2 * 4), SUNC.cap, 2, THREE.RGBAFormat, THREE.FloatType); sunMeta.needsUpdate = true;
+    const pr = renderer.getRenderTarget(), pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha();
+    renderer.setRenderTarget(sunAtlas); renderer.setClearColor(0x000000, 0); renderer.clear(); renderer.setRenderTarget(pr); renderer.setClearColor(pc, pa);
+    sunU.uSunAtlas.value = sunAtlas.texture; sunU.uSunMeta.value = sunMeta;
+  }
+  SUNC.perRow = perRow; sunU.uSunG.value.set(G, perRow, px / sunAtlas.width, px / sunAtlas.height);
+  const mat = (map, at) => new THREE.ShaderMaterial({ side: THREE.DoubleSide, uniforms: { uMap: { value: map }, uAT: { value: at }, uFZ: { value: FZ }, uZr: { value: 1 } },
+    vertexShader: 'uniform vec3 uFZ; uniform float uZr; varying vec2 vUv; varying float vZ; void main() { vUv = uv; vZ = dot(position, uFZ) / uZr; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D uMap; uniform float uAT; varying vec2 vUv; varying float vZ; void main() { if (uAT > 0.0 && texture2D(uMap, vUv).a < uAT) discard; float z = clamp(vZ * 0.5 + 0.5, 0.0, 1.0) * 255.0; gl_FragColor = vec4(floor(z) / 255.0, fract(z), 0.0, 1.0); }' });
+  const barkM = mat(null, 0), leafM = { leaf: mat(tex.leaf, 0.42), needle: mat(tex.needle, 0.38) };
+  const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10), M = sunMeta.image.data;
+  const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
+  renderer.autoClear = false; renderer.setClearColor(0x000000, 0);
+  if (!sunScratch) {
+    sunScratch = new THREE.WebGLRenderTarget(4 * px, 4 * px, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+    sunDown = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, uniforms: { uS: { value: sunScratch.texture }, uO: { value: new THREE.Vector2() } },
+      vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: `uniform sampler2D uS; uniform vec2 uO;
+        void main() {
+          ivec2 b = ivec2(gl_FragCoord.xy - uO) * 4; float n = 0.0, z = 0.0;
+          for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) { vec4 t = texelFetch(uS, b + ivec2(i, j), 0); if (t.a > 0.5) { n += 1.0; z = max(z, (t.r * 255.0 + t.g) / 255.0); } }
+          z = min(z, 0.9999) * 255.0; gl_FragColor = vec4(floor(z) / 255.0, fract(z), 0.0, n / 16.0);
+        }` }));
+    sunDown.frustumCulled = false; sunDownScene.add(sunDown);
+  }
+  const idx = only || list.map((_, i) => i);
+  for (const i of idx) {
+    const k = list[i], v = plantVariant(k.sp, k.ci, k.shape, 0), lm = leafM[isConifer(k.sp) ? 'needle' : 'leaf'];
+    let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity, z0 = Infinity, z1 = -Infinity, top = 0.2;
+    for (const g of [v.barkGeo, v.leafGeo]) { const P = g.attributes.position.array; for (let j = 0; j < P.length; j += 3) {
+      const x = P[j], y = P[j + 1], z = P[j + 2], a = x * FX.x + y * FX.y + z * FX.z, b = x * FY.x + y * FY.y + z * FY.z, c = x * FZ.x + y * FZ.y + z * FZ.z;
+      x0 = Math.min(x0, a); x1 = Math.max(x1, a); y0 = Math.min(y0, b); y1 = Math.max(y1, b); z0 = Math.min(z0, c); z1 = Math.max(z1, c); top = Math.max(top, y); } }
+    const pw = 0.03 * Math.max(x1 - x0, y1 - y0); x0 -= pw; x1 += pw; y0 -= pw; y1 += pw; const zr = Math.max(Math.abs(z0), Math.abs(z1)) * 1.02 + 1e-3;
+    barkM.uniforms.uZr.value = lm.uniforms.uZr.value = zr;
+    const mb = new THREE.Mesh(v.barkGeo, barkM), ml = new THREE.Mesh(v.leafGeo, lm); scene.add(mb, ml);
+    cam.left = x0; cam.right = x1; cam.bottom = y0; cam.top = y1; cam.near = 0.5; cam.far = 2 * zr + 1;
+    cam.position.copy(FZ).multiplyScalar(zr + 0.5); cam.up.copy(FY); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
+    // 4 × 4 samples per texel (needles are far thinner than a texel: one sample caught a scatter of them), reduced to
+    // the fraction covered and the depth of the covered sample nearest the sun
+    renderer.setRenderTarget(sunScratch); renderer.clear(true, true, false); renderer.render(scene, cam);
+    sunAtlas.viewport.set((i % G) * px, Math.floor(i / G) * px, px, px); sunAtlas.scissor.copy(sunAtlas.viewport); sunAtlas.scissorTest = true;
+    sunDown.material.uniforms.uO.value.set((i % G) * px, Math.floor(i / G) * px); renderer.setRenderTarget(sunAtlas); renderer.render(sunDownScene, farCopyCam);
+    sunAtlas.viewport.set(0, 0, sunAtlas.width, sunAtlas.height); sunAtlas.scissorTest = false;
+    scene.remove(mb, ml);
+    M.set([x0, x1, y0, y1], i * 4); M.set([zr, top * 1.03, 1, 0], (SUNC.cap + i) * 4); // (top × 1.03: the impostor's height scale is the tree's height × its padded top, as bakeImpostors pads it)
+  }
+  sunMeta.needsUpdate = true; SUNC.n = list.length; SUNC.ms = Math.round(performance.now() - t0);
+  renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+  barkM.dispose(); leafM.leaf.dispose(); leafM.needle.dispose();
+}
+function sunCardDepth() { // an impostor instance's shadow, drawn as its variant's sun picture (quad A's corners; the other cards drop out)
+  const d = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking, side: THREE.DoubleSide });
+  d.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, sunU); hidePatch(sh, 'instanceMatrix[3].xz', false, uShadowNear);
+    sh.vertexShader = 'attribute vec4 aImp; uniform sampler2D uSunMeta; uniform vec4 uSunG; uniform vec3 uFX; uniform vec3 uFY; uniform vec3 uFZ; varying vec2 vSunUv; varying float vSunZ;\n' + sh.vertexShader.replace('#include <project_vertex>', `
+	float ki = aImp.y * uSunG.y + floor(aImp.x / 3.0 + 0.5); // the variant's index (the impostor atlas's order)
+	vec4 m0 = texelFetch(uSunMeta, ivec2(int(ki), 0), 0), m1 = texelFetch(uSunMeta, ivec2(int(ki), 1), 0); // extents x0 x1 y0 y1; depth range, top, baked
+	int vid = gl_VertexID; vec2 cn = vid == 0 ? vec2(0.0) : vid == 1 ? vec2(1.0, 0.0) : vid == 2 ? vec2(1.0) : vec2(0.0, 1.0);
+	mat4 IM = modelMatrix * instanceMatrix;
+	float sH = length(IM[0].xyz), sV = length(IM[1].xyz) / max(m1.y, 0.05), sY = mix(sH, sV, 0.8), sZ = mix(sH, sV, 0.6); // (the sun's frame mixes the two: its y is 0.8 vertical, its z 0.6)
+	vec3 wp = IM[3].xyz + uFX * (sH * mix(m0.x, m0.y, cn.x)) + uFY * (sY * mix(m0.z, m0.w, cn.y));
+	vec4 mvPosition = viewMatrix * vec4(wp, 1.0);
+	gl_Position = projectionMatrix * mvPosition;
+	if (vid > 3 || m1.z < 0.5) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);
+	vSunUv = (vec2(mod(ki, uSunG.x), floor(ki / uSunG.x)) + cn) * uSunG.zw;
+	vSunZ = sZ * m1.x * 0.5 * projectionMatrix[2][2]; // depth units per unit of the picture's stored depth`);
+    // (three.js hands a custom depth material the drawn material's map and alpha cut-off: here they are the impostor
+    // atlas's, which this quad must not be cut by, so those steps go)
+    sh.fragmentShader = 'uniform sampler2D uSunAtlas; varying vec2 vSunUv; varying float vSunZ;\n' + sh.fragmentShader.replace('#include <map_fragment>', '').replace('#include <alphatest_fragment>', '').replace('#include <alphamap_fragment>', '').replace('float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5;', `vec4 sc = texture2D(uSunAtlas, vSunUv);
+	{ // the texel's covered fraction, kept by a fixed 4 × 4 pattern over the shadow map's pixels (the blur averages it to a grey)
+		ivec2 q = ivec2(gl_FragCoord.xy) & 3; int bi = q.x + q.y * 4;
+		float th = (float(bi == 0 ? 0 : bi == 1 ? 8 : bi == 2 ? 2 : bi == 3 ? 10 : bi == 4 ? 12 : bi == 5 ? 4 : bi == 6 ? 14 : bi == 7 ? 6 : bi == 8 ? 3 : bi == 9 ? 11 : bi == 10 ? 1 : bi == 11 ? 9 : bi == 12 ? 15 : bi == 13 ? 7 : bi == 14 ? 13 : 5) + 0.5) / 16.0;
+		if (sc.a < th) discard;
+	}
+	float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5 + vSunZ * ((sc.r * 255.0 + sc.g) / 255.0 * 2.0 - 1.0);
+	gl_FragDepth = fragCoordZ;`);
+    if (!sh.fragmentShader.includes('gl_FragDepth = fragCoordZ') || !sh.vertexShader.includes('vSunUv =')) console.error('sun pictures: a depth shader did not match');
+  };
+  d.customProgramCacheKey = () => 'sunCardDepth';
+  return d;
+}
+
+// ---- fresh fallen trees far off: cards seen from all round
+// Near you a fresh fallen tree (its first months, while its leaves are on) is its library variant laid along the log
+// (logBranches). Beyond that ring it is one card that turns to face you, showing the variant's crown (without the main
+// stem: the log draws that) as seen from your direction. The crown is photographed from FN × FN directions over the
+// whole sphere, laid out as an octahedral map (the sphere folded onto an octahedron, opened out flat into a square), and
+// the card blends the four views nearest yours. Each view also records, in its alpha, how far each pixel lies in front of
+// or behind the crown's centre, and the card writes that depth: the ground then cuts the crown where the crown itself
+// meets it, not along the line where a flat card would. (The card shows the branches the near mesh leaves out as crushed.)
+const FN = 6;
+const fimpU = { uFBlock: { value: new THREE.Vector2(1, 1) }, uFPad: { value: 0 }, uFDbg: { value: 0 } };
+const uLogNear = { value: new THREE.Vector3(1e9, 1e9, 0) }; // logs within this of you have their near mesh (refreshRoots)
+let fimpAtlas = null, fimpMat = null, fimpCells = new Map(), fimpVars = new Map(), fimpRows = 0;
+const OCTA_GLSL = `
+vec2 octEnc(vec3 d) { d /= abs(d.x) + abs(d.y) + abs(d.z); vec2 p = d.xz; if (d.y < 0.0) p = (1.0 - abs(p.yx)) * vec2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0); return p * 0.5 + 0.5; }
+vec3 octDec(vec2 u) { vec2 f = u * 2.0 - 1.0; vec3 n = vec3(f.x, 1.0 - abs(f.x) - abs(f.y), f.y); float t = max(-n.y, 0.0); n.x += n.x >= 0.0 ? -t : t; n.z += n.z >= 0.0 ? -t : t; return normalize(n); }
+void octBasis(vec3 d, out vec3 r, out vec3 u) { vec3 a = abs(d.y) > 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0); u = normalize(a - d * dot(a, d)); r = cross(u, d); }
+`;
+function octDecJS(u, v) {
+  const fx = u * 2 - 1, fz = v * 2 - 1; let x = fx, y = 1 - Math.abs(fx) - Math.abs(fz), z = fz; const t = Math.max(-y, 0);
+  x += x >= 0 ? -t : t; z += z >= 0 ? -t : t; const l = Math.hypot(x, y, z); return new THREE.Vector3(x / l, y / l, z / l);
+}
+function octBasisJS(d) { const a = Math.abs(d.y) > 0.999 ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(0, 1, 0); const u = a.clone().addScaledVector(d, -a.dot(d)).normalize(); return { u, r: new THREE.Vector3().crossVectors(u, d) }; }
+geos.fimp = (() => { const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0], 3)); g.setAttribute('normal', new THREE.Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], 3)); g.setAttribute('uv', new THREE.Float32BufferAttribute([0, 0, 1, 0, 1, 1, 0, 1], 2)); g.setIndex([0, 1, 2, 0, 2, 3]); return g; })();
+function fallenCardMaterial(tex) {
+  const m = new THREE.MeshLambertMaterial({ map: tex, vertexColors: false });
+  m.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, fimpU); sh.uniforms.uLogNear = uLogNear;
+    sh.vertexShader = `#define FN ${FN}\nattribute vec4 aFimp; uniform vec3 uLogNear; varying vec3 vFP; varying vec3 vFC; varying vec4 vFClip; varying vec4 vFClipC; varying vec2 vFG; varying vec2 vFAt;\n${OCTA_GLSL}` + sh.vertexShader
+      .replace('#include <begin_vertex>', `vec3 transformed = vec3(position);
+      mat4 fIM = modelMatrix * instanceMatrix; vec3 fC;
+      { // the camera in the crown's frame (the crown's bounding sphere is the unit sphere), and a card facing it
+        mat3 m3 = mat3(fIM); float k2 = dot(m3[0], m3[0]);
+        fC = transpose(m3) * (cameraPosition - fIM[3].xyz) / k2;
+        float dist = max(length(fC), 1.5); vec3 d = fC / length(fC);
+        vec3 up = transpose(m3) * vec3(0.0, 1.0, 0.0); up -= d * dot(up, d); up = length(up) > 1e-4 ? normalize(up) : normalize(cross(d, vec3(1.0, 0.0, 0.0)));
+        vec3 rt = cross(up, d);
+        float hs = 1.08 * (dist - 0.9) / sqrt(dist * dist - 1.0); // covers the sphere as seen from the camera
+        transformed = d * 0.9 + (rt * position.x + up * position.y) * hs;
+        vFP = transformed; vFC = fC; vFG = octEnc(d) * float(FN) - 0.5; vFAt = aFimp.xy;
+        vNormal = normalize(normalMatrix * (mat3(instanceMatrix) * normalize(up * 0.8 + d * 0.3))); // lit as a heap lying in the open
+      }`)
+      .replace('#include <project_vertex>', `#include <project_vertex>
+      vFClip = gl_Position; vFClipC = projectionMatrix * viewMatrix * fIM * vec4(fC, 1.0);
+      if (distance(aFimp.zw, uLogNear.xy) < uLogNear.z) gl_Position = vec4(0.0, 0.0, -2.0, 1.0);`);
+    sh.fragmentShader = `#define FN ${FN}\nuniform vec2 uFBlock; uniform float uFPad; uniform float uFDbg; varying vec3 vFP; varying vec3 vFC; varying vec4 vFClip; varying vec4 vFClipC; varying vec2 vFG; varying vec2 vFAt;\n${OCTA_GLSL}` + sh.fragmentShader
+      .replace('#include <map_fragment>', `{
+        vec3 ray = vFP - vFC; vec2 g0 = floor(vFG), fr = vFG - g0; vec2 cell = uFBlock / float(FN);
+        vec4 acc = vec4(0.0); float tz = 0.0;
+        for (int k = 0; k < 4; k++) {
+          vec2 o = vec2(float(k & 1), float(k >> 1)), g = clamp(g0 + o, 0.0, float(FN - 1));
+          float w = mix(1.0 - fr.x, fr.x, o.x) * mix(1.0 - fr.y, fr.y, o.y);
+          vec3 dk = octDec((g + 0.5) / float(FN)), rk, uk; octBasis(dk, rk, uk);
+          float den = dot(ray, dk); den = abs(den) < 1e-5 ? -1e-5 : den;
+          float t = -dot(vFC, dk) / den; vec3 hit = vFC + ray * t;
+          vec2 uv = vec2(dot(hit, rk), dot(hit, uk)) * 0.5 + 0.5;
+          vec4 s = texture2D(map, vFAt * uFBlock + (g + uFPad + clamp(uv, 0.0, 1.0) * (1.0 - 2.0 * uFPad)) * cell);
+          float on = (s.a > 0.3 && uv.x > 0.0 && uv.y > 0.0 && uv.x < 1.0 && uv.y < 1.0) ? w : 0.0;
+          acc += on * vec4(s.rgb, 1.0); tz += on * (t + (s.a - 0.75) * 4.0 / den); // the pixel's point, moved along your ray to its recorded depth
+        }
+        if (acc.a < 0.5) discard;
+        diffuseColor.rgb *= acc.rgb / acc.a;
+        vec4 cp = mix(vFClipC, vFClip, tz / acc.a); gl_FragDepth = clamp(cp.z / cp.w * 0.5 + 0.5, 0.0, 1.0);
+      }`).replace('#include <dithering_fragment>', `#include <dithering_fragment>
+      if (uFDbg > 0.5) gl_FragColor = vec4(uFDbg > 1.5 ? normalize(vNormal) * 0.5 + 0.5 : pow(diffuseColor.rgb, vec3(1.0 / 2.2)), 1.0);`);
+  };
+  m.customProgramCacheKey = () => 'fallImp';
+  return m;
+}
+// The part of a variant a fresh fallen tree keeps (everything but the main stem below any fork: logBranches at age 0,
+// before the ground takes its share), as geometry in the variant's unit-height frame, with its bounding sphere.
+function fallenCrown(v, px = 60) { // px: the view's width in atlas pixels (twigs thinner than a third of a pixel are left out: drawn whole, they would bloat to a pixel)
+  const P = v.P, keep = new Uint8Array(P.n);
+  for (let i = 0; i < P.n; i++) {
+    const leader = P.ord[i] === 0 && P.axis[i] !== 0; if (P.ord[i] < 1 && !leader) continue;
+    const par = P.par[i]; if (par >= 0 && (P.ord[par] >= 1 || P.axis[par] !== 0) && !keep[par]) continue;
+    keep[i] = 1;
+  }
+  const fb = fullBark(v), bi = [], pos = new Float32Array(fb.pos.length); for (let k = 0; k < pos.length; k++) pos[k] = fb.pos[k] / v.hRep;
+  const G = v.leafGeo, LI = G.index.array, LN = G.attributes.aNode.array, li = [];
+  for (let k = 0; k < LI.length; k += 3) if (keep[LN[LI[k]]] && keep[LN[LI[k + 1]]] && keep[LN[LI[k + 2]]]) li.push(LI[k], LI[k + 1], LI[k + 2]);
+  const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity], each = (A, I, f) => { for (const i of I) f(A[i * 3], A[i * 3 + 1], A[i * 3 + 2]); };
+  const box = (x, y, z) => { lo[0] = Math.min(lo[0], x); lo[1] = Math.min(lo[1], y); lo[2] = Math.min(lo[2], z); hi[0] = Math.max(hi[0], x); hi[1] = Math.max(hi[1], y); hi[2] = Math.max(hi[2], z); };
+  const all = []; for (let k = 0; k < fb.idx.length; k += 3) if (keep[fb.node[fb.idx[k]]] && keep[fb.node[fb.idx[k + 1]]] && keep[fb.node[fb.idx[k + 2]]]) all.push(fb.idx[k], fb.idx[k + 1], fb.idx[k + 2]);
+  each(pos, all, box); each(G.attributes.position.array, li, box);
+  if (lo[0] === Infinity) return null;
+  const rMin = (Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / px) / 3 * v.hRep; // (plant metres)
+  for (let k = 0; k < all.length; k += 3) if (P.r0[fb.node[all[k]]] >= rMin) bi.push(all[k], all[k + 1], all[k + 2]);
+  const bark = new THREE.BufferGeometry(); bark.setAttribute('position', new THREE.BufferAttribute(pos, 3)); bark.setAttribute('normal', new THREE.Float32BufferAttribute(fb.nor, 3)); bark.setAttribute('uv', new THREE.Float32BufferAttribute(fb.uv, 2)); bark.setIndex(bi);
+  const leaf = new THREE.BufferGeometry(); for (const n of ['position', 'normal', 'uv', 'color']) { const A = G.attributes[n]; leaf.setAttribute(n, new THREE.BufferAttribute(A.array, A.itemSize)); } leaf.setIndex(li);
+  const c = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2); let R = 0.01;
+  const rad = (x, y, z) => { R = Math.max(R, Math.hypot(x - c.x, y - c.y, z - c.z)); }; each(pos, bi, rad); each(G.attributes.position.array, li, rad);
+  return { bark, leaf, c, R: R * 1.02 };
+}
+// Bakes the crowns of `keys` (variant key -> variant) not yet in fimpCells; one key a step. A full atlas is replaced by one
+// twice the height and every key is baked again (cells are addressed in blocks, so instances placed earlier stay right).
+function* bakeFallenSteps(keys) {
+  const hi = settings.quality === 'high', AW = 2048, cpx = hi ? 64 : 48, block = FN * cpx, perRow = Math.floor(AW / block), pad = 2;
+  const need = Math.ceil((fimpCells.size + [...keys.keys()].filter((k) => !fimpCells.has(k)).length) / perRow);
+  let todo = [...keys.entries()].filter(([k]) => !fimpCells.has(k));
+  if (!todo.length) return;
+  if (!fimpAtlas || need > fimpRows) {
+    fimpRows = Math.max(2, need, Math.ceil(fimpRows * 1.5)); // (room to grow: a full atlas means every key baked again)
+    const rt = atlasTarget(AW, fimpRows * block);
+    const old = fimpAtlas; fimpAtlas = rt; if (fimpMat) fimpMat.map = rt.texture; else fimpMat = fallenCardMaterial(rt.texture); old?.dispose();
+    todo = [...fimpVars.entries(), ...todo.filter(([k]) => !fimpVars.has(k))]; fimpCells = new Map(); // (everything again, into the new atlas)
+  }
+  for (const [k, v] of todo) fimpVars.set(k, v);
+  fimpU.uFBlock.value.set(block / AW, block / fimpAtlas.height); fimpU.uFPad.value = pad / cpx;
+  const avg = textureMeans().leaf, cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.5, 5.5);
+  const depthOut = (m, key) => { const b0 = m.onBeforeCompile; m.onBeforeCompile = (sh) => { b0?.(sh); sh.vertexShader = 'varying float vBZ;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBZ = -mvPosition.z;'); sh.fragmentShader = 'varying float vBZ;\n' + sh.fragmentShader.replace('#include <opaque_fragment>', '#include <opaque_fragment>\n gl_FragColor.a = 0.75 + 0.25 * clamp(3.0 - vBZ, -1.0, 1.0);'); }; m.customProgramCacheKey = () => key; return m; };
+  let n = 0;
+  for (const [k, v] of todo) {
+    const cr = fallenCrown(v, cpx - 2 * pad); if (!cr) { fimpCells.set(k, null); continue; }
+    const conifer = isConifer(v.sp), lt = TINT.leaf[v.sp], bt = mix3(TINT.bark[v.sp], [0.55, 0.50, 0.44], 0.3); // as logBranches colours a tree in its first months
+    const lm = depthOut(new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: conifer ? 0.38 : 0.42, side: THREE.DoubleSide, vertexColors: true }), 'fimpBakeLeaf');
+    { const b1 = lm.onBeforeCompile; lm.onBeforeCompile = (sh) => { b1(sh); // the crown's volume: leaves facing the view lighter than those at its rim (the card itself is lit with one normal)
+      sh.vertexShader = 'varying vec3 vBN;\n' + sh.vertexShader.replace('#include <project_vertex>', '#include <project_vertex>\n vBN = normalMatrix * normal;');
+      sh.fragmentShader = 'varying vec3 vBN;\n' + sh.fragmentShader.replace('#include <color_fragment>', '#include <color_fragment>\n diffuseColor.rgb *= 0.5 + 0.5 * abs(normalize(vBN).z);'); }; } // (a low cut-out: at atlas size the texture's mips average needles and leaf edges far below the near threshold, and the crown would come out bare)
+    lm.color.setRGB(lt[0], lt[1], lt[2]);
+    const bm = depthOut(new THREE.MeshBasicMaterial({ map: tex.bark }), 'fimpBakeBark'); bm.color.setRGB(lin(bt[0]) * 2, lin(bt[1]) * 2, lin(bt[2]) * 2);
+    const scene = new THREE.Scene(), mb = new THREE.Mesh(cr.bark, bm), ml = new THREE.Mesh(cr.leaf, lm);
+    for (const m of [mb, ml]) { m.scale.setScalar(1 / cr.R); m.position.copy(cr.c).multiplyScalar(-1 / cr.R); scene.add(m); }
+    const idx = fimpCells.size, col = idx % perRow, row = Math.floor(idx / perRow);
+    const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
+    renderer.autoClear = false; renderer.setClearColor(new THREE.Color(avg[0], avg[1], avg[2]), 0); renderer.setRenderTarget(fimpAtlas);
+    for (let i = 0; i < FN; i++) for (let j = 0; j < FN; j++) {
+      const d = octDecJS((i + 0.5) / FN, (j + 0.5) / FN), { u } = octBasisJS(d);
+      cam.position.copy(d).multiplyScalar(3); cam.up.copy(u); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
+      bakeShot(fimpAtlas, col * block + i * cpx, row * block + j * cpx, cpx, cpx, pad, scene, cam);
+    }
+    renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.setClearColor(prevCol, prevA);
+    cr.bark.dispose(); cr.leaf.dispose(); lm.dispose(); bm.dispose();
+    fimpCells.set(k, { col, row, c: cr.c, R: cr.R }); n++;
+    if (n % 2 === 0) yield;
+  }
+  // mip levels for the whole atlas, once the cells are drawn
+  atlasMips(fimpAtlas);
+}
+// a fresh fallen tree's card: its instance matrix maps the crown's unit sphere onto the tree as logBranches lays it down
+function fallenCardMatrix(t, cr) {
+  const q = t.rest.pieces[0], L = Math.hypot(q.x1 - q.x0, q.y1 - q.y0, q.z1 - q.z0), rnd = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 113));
+  rnd(); // (logBranches draws the variant's growth first)
+  const a = new THREE.Vector3(q.x1 - q.x0, q.y1 - q.y0, q.z1 - q.z0).normalize(), e1 = new THREE.Vector3().crossVectors(a, new THREE.Vector3(0, 1, 0)).normalize(), e2 = new THREE.Vector3().crossVectors(e1, a);
+  const ph = rnd() * 6.283, X = e1.clone().multiplyScalar(Math.cos(ph)).addScaledVector(e2, Math.sin(ph)), Z = e1.clone().multiplyScalar(-Math.sin(ph)).addScaledVector(e2, Math.cos(ph));
+  const k = L * cr.R, o = new THREE.Vector3(q.x0, q.y0, q.z0).addScaledVector(X, L * cr.c.x).addScaledVector(a, L * cr.c.y).addScaledVector(Z, L * cr.c.z);
+  return new THREE.Matrix4().makeBasis(X.multiplyScalar(k), a.clone().multiplyScalar(k), Z.multiplyScalar(k)).setPosition(o);
+}
+function fallenVariant(t) { const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 113)); return plantVariant(t.sp, plantClass(Math.max(1, t.d)), 1, r() < 0.5 ? 0 : 1); }
 
 // ---- seasons: leaf colour, and the flowers and fruit each species shows in its months (ARCH.show)
 const SEASON_MONTH = { spring: 5, summer: 7, autumn: 10 };
@@ -1109,15 +1788,18 @@ function plantMeshes(v, need) { // (re)allocate a variant's instanced meshes to 
   v.leaf.instanceMatrix = v.bark.instanceMatrix;
   v.bark.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3); v.leaf.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(cap * 3), 3);
   v.bark.customDepthMaterial = bendDepthMat; v.leaf.customDepthMaterial = treeMats.nearFolDepth;
-  for (const m of [v.bark, v.leaf]) { m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
+  for (const m of [v.bark, v.leaf]) { m.layers.enable(1); m.frustumCulled = false; m.castShadow = v.cast; m.receiveShadow = true; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
   v.cap = cap; v.bendA = bend; v.wobA = wob; plantGroup.add(v.bark, v.leaf);
 }
-function refreshPlants(px, pz, force) {
+function refreshPlants(px, pz, force, expire = false) { // expire: only to drop the meshes kept for a crossfade
   if (!force && Math.hypot(px - plantNear.cx, pz - plantNear.cz) < 5) return;
   plantNear.cx = px; plantNear.cz = pz;
   if (PLANT_R <= 0) { for (const v of plantLib.values()) if (v.bark) v.bark.visible = v.leaf.visible = false; uNear.value.set(px, pz, 0); refreshRoots(px, pz); return; }
   const pick = [], R2 = PLANT_R * PLANT_R, c0 = Math.floor((px - PLANT_R + HALF) / 16), c1 = Math.floor((px + PLANT_R + HALF) / 16), d0 = Math.floor((pz - PLANT_R + HALF) / 16), d1 = Math.floor((pz + PLANT_R + HALF) / 16);
   for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) if ((r.x - px) ** 2 + (r.z - pz) ** 2 < R2 && !r.custom) pick.push(r);
+  // trees that have just left the ring keep their meshes while their cards fade in over them (CARD_FADE seconds)
+  if (!expire) { const now = new Set(pick); plantNear.keep = cards.S.fade ? (plantNear.pick || []).filter((r) => !now.has(r) && !r.custom) : []; plantNear.keepUntil = performance.now() + CARD_FADE * 1000 + 60; }
+  plantNear.pick = pick.slice(); for (const r of plantNear.keep || []) pick.push(r);
   for (const r of brokenTrees) { const on = (r.x - px) ** 2 + (r.z - pz) ** 2 < R2; r.custom.bark.visible = r.custom.leaf.visible = on; }
   for (const v of plantLib.values()) v.n = 0;
   for (const r of pick) r.v.n++;
@@ -1132,7 +1814,35 @@ function refreshPlants(px, pz, force) {
     if (v.n) { v.bark.instanceMatrix.needsUpdate = true; v.bark.instanceColor.needsUpdate = true; v.leaf.instanceColor.needsUpdate = true; v.bendA.needsUpdate = true; v.wobA.needsUpdate = true; }
   }
   uNear.value.set(px, pz, PLANT_R); shadowDirty = true;
+  refreshShadowPlants(px, pz);
   refreshRoots(px, pz);
+}
+function shadowMeshes(v, need) { // a variant's shadow-only instanced meshes (own instance attributes; layer 2: the shadow camera's only)
+  if (v.scap >= need) return;
+  if (v.sbark) { plantGroup.remove(v.sbark, v.sleaf); v.sbark.dispose(); v.sleaf.dispose(); }
+  const cap = Math.max(16, 1 << Math.ceil(Math.log2(need)));
+  const bend = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4), wob = new THREE.InstancedBufferAttribute(new Float32Array(cap * 4), 4);
+  const own = (geo) => { const g = new THREE.BufferGeometry(); for (const [k, a] of Object.entries(geo.attributes)) if (k !== 'aBend' && k !== 'aWob') g.setAttribute(k, a); g.setIndex(geo.index); g.setAttribute('aBend', bend); g.setAttribute('aWob', wob); g.userData.shared = true; return g; };
+  const conifer = isConifer(v.sp);
+  v.sbark = new THREE.InstancedMesh(own(v.barkGeo), treeMats.bark, cap); v.sleaf = new THREE.InstancedMesh(own(v.leafGeo), conifer ? treeMats.needle : treeMats.leaf, cap);
+  v.sleaf.instanceMatrix = v.sbark.instanceMatrix; v.sbark.customDepthMaterial = bendDepthMat; v.sleaf.customDepthMaterial = treeMats.nearFolDepth;
+  for (const m of [v.sbark, v.sleaf]) { m.layers.set(2); m.frustumCulled = false; m.castShadow = true; m.receiveShadow = false; m.count = 0; m.instanceMatrix.setUsage(THREE.DynamicDrawUsage); }
+  v.scap = cap; v.sbendA = bend; v.swobA = wob; plantGroup.add(v.sbark, v.sleaf);
+}
+function refreshShadowPlants(px, pz) { // the trees between the ring and SHADOW_R of you: their grown plants, for the shadow map only
+  // (redone every metre you move, so trees switch from their far version's shadow to their own a few at a time, not a ring at once)
+  const R1 = PLANT_R * PLANT_R, R2 = SHADOW_R * SHADOW_R, pick = [], rx = plantNear.cx, rz = plantNear.cz; shadowAt.x = px; shadowAt.z = pz;
+  const c0 = Math.floor((px - SHADOW_R + HALF) / 16), c1 = Math.floor((px + SHADOW_R + HALF) / 16), d0 = Math.floor((pz - SHADOW_R + HALF) / 16), d1 = Math.floor((pz + SHADOW_R + HALF) / 16);
+  for (let ci = c0; ci <= c1; ci++) for (let cj = d0; cj <= d1; cj++) for (const r of plantCells.get(ci * 4096 + cj) || []) { const q = (r.x - px) ** 2 + (r.z - pz) ** 2; if (q < R2 && (r.x - rx) ** 2 + (r.z - rz) ** 2 >= R1 && !r.custom && r.v.cast) pick.push(r); }
+  for (const v of plantLib.values()) v.sn = 0;
+  for (const r of pick) r.v.sn++;
+  for (const v of plantLib.values()) { if (v.sn) shadowMeshes(v, v.sn); v.sfill = 0; }
+  for (const r of pick) { const v = r.v, i = v.sfill++; v.sbark.instanceMatrix.array.set(r.m, i * 16); v.sbendA.array.set(r.bend, i * 4); v.swobA.array.set(r.wob, i * 4); }
+  for (const v of plantLib.values()) if (v.sbark) {
+    v.sbark.count = v.sleaf.count = v.sn; v.sbark.visible = v.sleaf.visible = v.sn > 0;
+    if (v.sn) { v.sbark.instanceMatrix.needsUpdate = true; v.sbendA.needsUpdate = true; v.swobA.needsUpdate = true; }
+  }
+  uShadowNear.value.set(px, pz, SHADOW_R);
 }
 
 // ---- roots: grown per tree from its own site (soil, slope, wetness, rock), so they follow the ground it stands on.
@@ -1144,7 +1854,7 @@ const ROOT_TINT = [[0.56, 0.50, 0.44], [0.60, 0.50, 0.42], [0.58, 0.54, 0.48], [
 function outcropTop(x, z) { let y = -Infinity; for (const o of solidsAt(x, z)) if (o.kind === 'mesh' && o.big !== undefined) y = Math.max(y, topOf(o, x, z)); return y; }
 function rootSite(t) {
   const g = (x, z) => ground(x, z), gx = (g(t.x + 1.5, t.z) - g(t.x - 1.5, t.z)) / 3, gz = (g(t.x, t.z + 1.5) - g(t.x, t.z - 1.5)) / 3;
-  return { soil: t.soil ?? 0.6, slope: [gx, gz], wet: sampleGrid(W.wet, N, t.x, t.z), rocky: sampleGrid(W.rock, N, t.x, t.z) };
+  return { soil: t.soil ?? 0.6, slope: [gx, gz], wet: fld('wet', t.x, t.z), rocky: fld('rock', t.x, t.z) };
 }
 // A root system as the same kind of object as a crown: a graph of segments with wood properties. Built for a standing
 // tree (draped over the ground: buried segments are held by the soil, exposed ones are rods, and an exposed run that
@@ -1196,16 +1906,21 @@ function refreshRoots(px, pz) {
       for (const r of rootCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= R2) { rootPick.push(r); r.d2 = d2; } }
   rootQueue = rootPick.filter((r) => !r.m).sort((a, b) => a.d2 - b.d2);
   rootDirty = true;
-  const L2 = (ROOT_R + 8) ** 2; logPick = [];
-  for (let ci = Math.floor((px - ROOT_R - 8 + HALF) / 16); ci <= Math.floor((px + ROOT_R + 8 + HALF) / 16); ci++)
-    for (let cj = Math.floor((pz - ROOT_R - 8 + HALF) / 16); cj <= Math.floor((pz + ROOT_R + 8 + HALF) / 16); cj++)
-      for (const r of branchLogCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= L2) { logPick.push(r); r.d2 = d2; } }
+  // fallen trees with branches: grown within ROOT_R + 8 of you, and those with their leaves still on out to LEAFY_R (a
+  // crown in leaf is a big shape: as a card near you it was a blur; past LEAFY_R its card is small on screen). Their
+  // collision is only made within the near radius.
+  const L2 = (ROOT_R + 8) ** 2, LR2 = LEAFY_R ** 2; logPick = []; uLogNear.value.set(px, pz, LEAFY_R);
+  for (let ci = Math.floor((px - LEAFY_R + HALF) / 16); ci <= Math.floor((px + LEAFY_R + HALF) / 16); ci++)
+    for (let cj = Math.floor((pz - LEAFY_R + HALF) / 16); cj <= Math.floor((pz + LEAFY_R + HALF) / 16); cj++)
+      for (const r of branchLogCells.get(ci * 4096 + cj) || []) { const d2 = (r.x - px) ** 2 + (r.z - pz) ** 2; if (d2 <= L2 || (d2 <= LR2 && r.t.t < 1)) { logPick.push(r); r.d2 = d2; r.near = d2 <= L2; if (r.near && r.m) logSolidsOn(r); } }
   logQueue = logPick.filter((r) => !r.m).sort((a, b) => a.d2 - b.d2); logDirty = true;
 }
+const LEAFY_R = 100;
+function logSolidsOn(r) { if (r.sol) return; r.sol = true; for (const o of r.m.solids) { o.lrec = r; addSolid(o, o.reach); } }
 function rootWork(budget) {
   const t0 = performance.now();
   while (rootQueue.length && performance.now() - t0 < budget) { const r = rootQueue.shift(); if (!r.m) { r.m = treeRoots(r); if (r.t._prec && !r.wad) limbSolids(r.t._prec); rootDirty = true; } }
-  while (logQueue.length && performance.now() - t0 < budget) { const r = logQueue.shift(); if (!r.m) { r.m = logBranches(r.t, r.gone); for (const o of r.m.solids) { o.lrec = r; addSolid(o, o.reach); } logDirty = true; } }
+  while (logQueue.length && performance.now() - t0 < budget) { const r = logQueue.shift(); if (!r.m) { r.m = logBranches(r.t, r.gone); r.sol = false; if (r.near) logSolidsOn(r); logDirty = true; } }
   if (logDirty && (!logQueue.length || budget === Infinity)) {
     logDirty = false; logAssemble();
   }
@@ -1261,8 +1976,8 @@ function treeSegs(rec) { // world segments of the tree's graph, cached: [x0,y0,z
   }
   return (rec.ws = ws);
 }
-function removeSolid(o) {
-  for (const M of [solidsAll, solidsRock]) if (M) for (const a of M.values()) { const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); }
+function removeSolid(o) { // (from the cells it was added to; before addSolid kept them, every cell was searched)
+  for (const M of [solidsAll, solidsRock]) if (M) { if (o._ck) { for (const key of o._ck) { const a = M.get(key); if (!a) continue; const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); } } else for (const a of M.values()) { const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); } }
   for (const F of [fineAll, fineRock]) if (F) for (const key of o._fk || []) { const a = F.get(key); if (!a) continue; const k = a.indexOf(o); if (k >= 0) a.splice(k, 1); }
 }
 // thick low limbs become solids, tapered like logs, so the body ducks under, steps over or stands on them
@@ -1365,9 +2080,9 @@ function setBodyCollide(on) { PHYS.body = !!on; applyCollide(); }
 let foliageOn = true;
 function setFoliage(on) {
   foliageOn = !!on;
-  for (const m of [mats.leaf, mats.needle, mats.leafStill, mats.needleStill, mats.shrub, mats.fern, mats.grass, mats.litter, treeMats.leaf, treeMats.needle, treeMats.farLeaf, treeMats.farNeedle, impMats?.leaf, ...ownerLeafMats]) if (m) m.visible = foliageOn;
+  for (const m of [mats.leaf, mats.needle, mats.leafStill, mats.needleStill, mats.shrub, mats.fern, mats.grass, mats.litter, treeMats.leaf, treeMats.needle, treeMats.farLeaf, treeMats.farNeedle, impMats?.leaf, fimpMat, ...ownerLeafMats]) if (m) m.visible = foliageOn;
   treeMats.farBark.visible = !foliageOn;
-  renderer.shadowMap.needsUpdate = true;
+  shadowsNow();
   if (!foliageOn) for (const o of [...modal.owners]) if (o.md?.kind === 'plant') modalOff(o); // ground cover stops bending
   if (near?.cells && running) refreshNear(player.x, player.z, true); // refill the near field with or without it
 }
@@ -1405,7 +2120,7 @@ function logBreak(r, node, drop) {
   for (let i = 0; i < P.n; i++) if (g[i]) r.gone[i] = 1;
   for (const o of M.solids) removeSolid(o);
   if (drop) fallOrDrop({ trunkR: 0, src: logSources(M), toW: (x, y, z) => M.W3(x, y, z), nrm: (x, y, z) => [x * M.X.x + y * M.a.x + z * M.Z.x, x * M.X.y + y * M.a.y + z * M.Z.y, x * M.X.z + y * M.a.z + z * M.Z.z], ws: M.segs, xf, P, s: M.s, gone: fresh, node, tint: mix3(TINT.bark[r.t.sp], [0.55, 0.50, 0.44], 0.6).map(lin), conifer: isConifer(r.t.sp), leaves: M.T < 3 });
-  r.m = logBranches(r.t, r.gone); for (const o of r.m.solids) { o.lrec = r; addSolid(o, o.reach); }
+  r.m = logBranches(r.t, r.gone); r.sol = false; logSolidsOn(r);
   if (r.ph) { physRegroup(r, r.m.segs, (i) => r.m.segs[i * 7 + 6] > 0 && !r.gone[i]); logMesh(r); } // the rest keep moving where they are
   logDirty = true; rootWork(0);
 }
@@ -1663,7 +2378,7 @@ function logForget() { // dormant logs (never woken) far behind you: back to bei
   }
 }
 function logAlive(o) { // first woken: its fixed solids gone, its branches (if any) part of it from now on; its instance follows it
-  const p = o.piece; o.live = true;
+  const p = o.piece; o.live = true; p._alive = true;
   for (const so of p._solids) removeSolid(so); p._solids = [];
   const rb = o.blog;
   if (rb && rb.m) { // its branches stop being rods hanging on a fixed stem: they are this object's now
@@ -2209,7 +2924,7 @@ function logAssemble() { // the shared buffers hold every fallen tree near you t
 }
 // closest distance between segments a0-a1 and b0-b1 (arrays of 3), with the parameters
 function segSeg(a0, a1, b0, b1) {
-  const d1 = [a1[0] - a0[0], a1[1] - a0[1], a1[2] - a0[2]], d2 = [b1[0] - b0[0], b1[1] - b0[1], b1[2] - b0[2]], r = [a0[0] - b0[0], a0[1] - b0[1], a0[2] - b0[2]];
+  const d1 = SS_D1, d2 = SS_D2, r = SS_R; for (let k = 0; k < 3; k++) { d1[k] = a1[k] - a0[k]; d2[k] = b1[k] - b0[k]; r[k] = a0[k] - b0[k]; }
   const a = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2], e = d2[0] * d2[0] + d2[1] * d2[1] + d2[2] * d2[2], f = d2[0] * r[0] + d2[1] * r[1] + d2[2] * r[2];
   let s = 0, t = 0;
   if (a < 1e-9 && e < 1e-9) { s = t = 0; } else if (a < 1e-9) { t = clamp(f / e, 0, 1); } else {
@@ -2217,8 +2932,9 @@ function segSeg(a0, a1, b0, b1) {
     if (e < 1e-9) s = clamp(-c / a, 0, 1); else { const b = d1[0] * d2[0] + d1[1] * d2[1] + d1[2] * d2[2], den = a * e - b * b; s = den > 1e-9 ? clamp((b * f - c * e) / den, 0, 1) : 0; t = (b * s + f) / e; if (t < 0) { t = 0; s = clamp(-c / a, 0, 1); } else if (t > 1) { t = 1; s = clamp((b - c) / a, 0, 1); } }
   }
   const px = a0[0] + d1[0] * s - b0[0] - d2[0] * t, py = a0[1] + d1[1] * s - b0[1] - d2[1] * t, pz = a0[2] + d1[2] * s - b0[2] - d2[2] * t;
-  return { d: Math.hypot(px, py, pz), s, t };
+  SEGSEG.d = Math.sqrt(px * px + py * py + pz * pz); SEGSEG.s = s; SEGSEG.t = t; return SEGSEG; // (one result object, reused: every caller reads it at once)
 }
+const SEGSEG = { d: 0, s: 0, t: 0 }, SS_D1 = new Float64Array(3), SS_D2 = new Float64Array(3), SS_R = new Float64Array(3);
 // How much of the plant world near you is inside the body right now: every body capsule against every plant segment
 // within reach, simulated (where the solver has it) or not (rest pose), plus shrubs and seedlings as their volumes.
 // A clip is an overlap deeper than 1 cm. This is the measure the physics is meant to drive to zero.
@@ -2235,7 +2951,7 @@ function clipScan(depth = 0.01) {
   for (const G of phys.groups.values()) { let s = simulated.get(G.owner); if (!s) simulated.set(G.owner, (s = new Set())); for (const i of G.nodes) s.add(i); }
   const close = (ws, k) => Math.min((ws[k] - bx) ** 2 + (ws[k + 2] - bz) ** 2, (ws[k + 3] - bx) ** 2 + (ws[k + 5] - bz) ** 2) < 9 || ((ws[k] + ws[k + 3]) / 2 - bx) ** 2 + ((ws[k + 2] + ws[k + 5]) / 2 - bz) ** 2 < 9;
   const seg = (o, ws, P, i) => { // current segment: rest plus the solver's displacement where simulated
-    if (o.md && o.ph?.xf) { const k = i * 7, X = o.ph.xf, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], o.md.M.nodeB[i] >= 0]; } // modal: where it is drawn
+    if (o.md?.X && o.ph) { const k = i * 7, X = o.md.X, q = new THREE.Quaternion(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]), v = new THREE.Vector3(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q), a = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]]; return [a, [a[0] + v.x, a[1] + v.y, a[2] + v.z], !!partOf(o, i)]; } // modal: where it is drawn
     const k = i * 7, D = o.ph?.data, sim = simulated.get(o)?.has(i), p = P.par[i];
     const e = D ? [D[i * 4], D[i * 4 + 1], D[i * 4 + 2]] : [0, 0, 0], b = D && p >= 0 ? [D[p * 4], D[p * 4 + 1], D[p * 4 + 2]] : [0, 0, 0]; // simulated, or carried by a simulated parent
     return [[ws[k] + b[0], ws[k + 1] + b[1], ws[k + 2] + b[2]], [ws[k + 3] + e[0], ws[k + 4] + e[1], ws[k + 5] + e[2]], sim];
@@ -2281,27 +2997,124 @@ function clipScan(depth = 0.01) {
   }
   return out;
 }
-// ---- modal plants (MD): every plant segment near you is a branch of a cantilever mode (see modal.js). Drawn with the same
-// per-segment turn texture as before; its push-back on the body goes where the rods' did (force, per capsule force, contact
-// point, the overlap the body takes). Plants with a branch hanging or broken off stay modal for good.
-const modal = { owners: new Set(), t: 1, ms: 0, out: null };
-function modalSpec(o, kind) {
-  if (kind === 'tree') { const P = o.v.P, sap = o.t && o.t.d < 8, w = PL.ARCH[o.v.sp].wood; return { P, ws: treeSegs(o), valid: (i) => !o.gone?.[i], fixed: sap ? () => false : (i) => P.ord[i] === 0, E: w.E, MOR: w.MOR, dry: (i) => P.st[i] !== PL.LIVE, leafy: 1 }; }
-  if (kind === 'log') { const M = o.m, P = M.v.P, w = PL.ARCH[o.t.sp].wood; return { P, ws: M.segs, valid: (i) => M.segs[i * 7 + 6] > 0 && !o.gone?.[i], fixed: (i) => P.ord[i] === 0, E: w.E, MOR: w.MOR, dry: (i) => M.T > 1 || P.st[i] !== PL.LIVE, leafy: M.T < 3 ? 0.5 : 0 }; }
-  if (kind === 'root') { const M = o.m, w = PL.ARCH[o.t.sp].wood; return { P: M.P, ws: M.ws, valid: (i) => !M.fixed[i], fixed: (i) => !!M.fixed[i] || !!M.pin?.[i], E: w.E, MOR: w.MOR, dry: () => false, leafy: 0 }; }
-  const T = plantProxy(o), w = PLANT_WOOD[o[0]]; return { P: T.P, ws: T.ws, valid: (i) => !o.gone?.[i], fixed: () => false, E: w.E, MOR: w.MOR, dry: () => false, leafy: 1.5, give: 6 };
+// ---- live structures (docs/physics-v2.md, ST in src/structures.js): every plant near you is a frame of welded beams
+// with a Ritz basis, computed off the main thread. Here is only the generation boundary (an owner's graph and numbers
+// as a structure spec) and the plumbing: the body's capsules in, forces and the overlap the body must take out (to
+// where the rods' went: force, per capsule force, contact point, overlap), and the per-segment turn texture.
+const modal = { owners: new Set(), t: 1, ms: 0, out: null, worker: null, jobs: new Map(), id: 0 };
+const ITEM_SG = 0.5; // small plants' stems: specific gravity [rough]
+function structSpec(o, kind) {
+  const P = kind === 'tree' ? o.v.P : kind === 'log' ? o.m.v.P : kind === 'root' ? o.m.P : plantProxy(o).P;
+  const ws = kind === 'tree' ? treeSegs(o) : kind === 'log' ? o.m.segs : kind === 'root' ? o.m.ws : plantProxy(o).ws, n = Math.min(P.n, ws.length / 7);
+  const W = kind === 'plant' ? { ...PLANT_WOOD[o[0]], sg: ITEM_SG } : PL.ARCH[kind === 'tree' ? o.v.sp : o.t.sp].wood;
+  const dry = (i) => kind === 'tree' ? P.st[i] !== PL.LIVE : kind === 'log' ? o.m.T > 1 || P.st[i] !== PL.LIVE : false;
+  const par = Array.from({ length: n }, (_, i) => P.par[i]), r1 = new Float32Array(n), gone = new Uint8Array(n), extra = new Float64Array(n);
+  r1.fill(-1); for (let i = 0; i < n; i++) { if (o.gone?.[i] || !(ws[i * 7 + 6] > 0)) gone[i] = 1; const p = par[i]; if (p >= 0 && p < n) r1[p] = Math.max(r1[p], ws[i * 7 + 6]); }
+  for (let i = 0; i < n; i++) r1[i] = r1[i] < 0 ? ws[i * 7 + 6] * 0.85 : Math.min(r1[i], ws[i * 7 + 6]); // a segment ends as thick as its thickest child (a tip: a little thinner)
+  if (kind === 'tree' || (kind === 'log' && o.m.T < 3)) { const s2 = (kind === 'tree' ? treeXf(o).s : o.m.s) ** 2; for (const lf of P.leaves || []) if (lf.node < n) extra[lf.node] += 0.1 * lf.size * lf.size * s2 * (kind === 'log' ? 0.5 : 1); }
+  if (kind === 'plant') { const kids = new Uint8Array(n); for (let i = 0; i < n; i++) if (par[i] >= 0) kids[par[i]] = 1; for (let i = 0; i < n; i++) if (!kids[i]) extra[i] += 0.01; } // leaves on a small plant's shoot ends [rough]
+  const rnd = mulberry32(hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 91)), wood = Array.from({ length: n }, (_, i) => PF.woodProps(W, dry(i), (ws[i * 7 + 6] + r1[i]) / 2, rnd));
+  return { n, par, ws, r1, wood: (i) => wood[i], extra, gone, clampRoots: kind !== 'log', ground: (x, z) => ground(x, z), seed: hash3(Math.round(ws[0] * 10), Math.round(ws[2] * 10), 3) };
 }
+// An owner's structure is built and stepped in parts. A welded joint passes nothing on, so whatever is on either side
+// of one is mechanically independent: a fallen crown is dozens of branch systems welded to a trunk that does not move,
+// a root system its laterals welded at the collar. Each part is its own structure, built when the body comes within 3 m
+// of it and stepped only while touched or still moving. (A standing plant welded only at its base is one part.)
+function partsOf(o, spec) {
+  const n = spec.n, comp = new Int32Array(n).fill(-1), groups = new Map();
+  for (let s = 0; s < n; s++) { if (spec.gone[s]) continue; const p = spec.par[s]; comp[s] = p < 0 || p >= n || spec.gone[p] ? s : comp[p]; if (comp[s] < 0) comp[s] = s; let g = groups.get(comp[s]); if (!g) groups.set(comp[s], (g = [])); g.push(s); }
+  return [...groups.values()].map((segs) => {
+    const bb = [Infinity, -Infinity, Infinity, -Infinity, Infinity, -Infinity], ws = spec.ws;
+    for (const s2 of segs) for (const e of [0, 3]) { const r = ws[s2 * 7 + 6]; bb[0] = Math.min(bb[0], ws[s2 * 7 + e] - r); bb[1] = Math.max(bb[1], ws[s2 * 7 + e] + r); bb[2] = Math.min(bb[2], ws[s2 * 7 + e + 1] - r); bb[3] = Math.max(bb[3], ws[s2 * 7 + e + 1] + r); bb[4] = Math.min(bb[4], ws[s2 * 7 + e + 2] - r); bb[5] = Math.max(bb[5], ws[s2 * 7 + e + 2] + r); }
+    return { o, segs: Int32Array.from(segs), bb, S: null, R: null, job: 0 };
+  });
+}
+// the builders: a small pool of workers. Jobs wait on this side and go out a few per worker, nearest part first, so the
+// branch in front of you is not stuck behind everything queued on the way in; a job whose part is no longer wanted is
+// dropped. Finished parts keep their build (the last 200), so coming back costs nothing.
+function modeWorker() {
+  if (modal.pool) return modal.pool.length ? modal.pool : null;
+  modal.pool = []; modal.wait = []; modal.built = [];
+  const src = typeof STRUCT_WORKER_SOURCE === 'string' ? STRUCT_WORKER_SOURCE : null; // the bundle's worker as text; in development, the module file
+  const nW = Math.max(1, Math.min(2, (navigator.hardwareConcurrency || 2) - 1));
+  for (let i = 0; i < nW; i++) {
+    try {
+      const w = src ? new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))) : new Worker(new URL('./mode-worker.js', import.meta.url), { type: 'module' });
+      const slot = { w, ready: false, busy: 0 }; modal.pool.push(slot);
+      slot.ping = setInterval(() => w.postMessage({ ping: 1 }), 100); // (messages around a worker's start can be lost: it is used once it answers a ping)
+      w.onmessage = (e) => {
+        if (e.data.ready) { if (!slot.ready) { slot.ready = true; clearInterval(slot.ping); dispatchBuilds(); } return; }
+        slot.busy--; const pt = modal.jobs.get(e.data.id); modal.jobs.delete(e.data.id);
+        if (pt && pt.job === e.data.id) { pt.job = 0; pt.R = e.data.r; modal.built.push(pt); if (modal.built.length > 200) { const old = modal.built.shift(); if (old !== pt && !old.S) old.R = null; } partReady(pt); }
+        dispatchBuilds();
+      };
+      w.onerror = () => { clearInterval(slot.ping); modal.pool = modal.pool.filter((x) => x !== slot); };
+    } catch (err) { /* no worker: built here */ }
+  }
+  return modal.pool.length ? modal.pool : null;
+}
+const buildKey = (o) => `${o.gone ? o.gone.reduce((a, b) => a + b, 0) : 0}`; // a build stays good until something breaks off
+function dispatchBuilds() {
+  for (const slot of modal.pool || []) while (slot.ready && slot.busy < 4) { // (a few in flight each: a worker never waits a round trip for its next job)
+    modal.wait = modal.wait.filter((j) => j.pt.o.md && j.pt.job === j.id); if (!modal.wait.length) return;
+    let bi = 0, bd = Infinity; modal.wait.forEach((j, i) => { const b2 = j.pt.bb, d = ((b2[0] + b2[1]) / 2 - player.x) ** 2 + ((b2[4] + b2[5]) / 2 - player.z) ** 2; if (d < bd) { bd = d; bi = i; } });
+    const j = modal.wait.splice(bi, 1)[0], tr = [...new Set(Object.values(j.job).filter((v) => v && v.buffer).map((v) => v.buffer))];
+    slot.busy++; modal.jobs.set(j.id, j.pt); slot.w.postMessage({ id: j.id, job: j.job }, tr);
+  }
+}
+// an owner becomes live: drawn through its own turn texture, its parts listed. Parts are built as the body nears them.
 function modalOn(o, kind) {
   if (o.md) return o.md;
-  const sp = modalSpec(o, kind);
-  const M = MD.build(sp.P, sp.ws, { valid: sp.valid, fixed: sp.fixed, E: sp.E * 1e9, MOR: sp.MOR * 1e6, rho: 800, dry: sp.dry, leafy: sp.leafy, give: sp.give, zeta: kind === 'plant' ? 0.15 : 0.1 });
-  physOwnerOn(o, kind); const ph = o.ph; ph.xf = ph.xf || { a2: new Float32Array(sp.P.n * 3), q: new Float32Array(sp.P.n * 4) };
-  o.md = { M, kind, X: { a2: ph.xf.a2, q: ph.xf.q, D: ph.data }, near: 0 }; modal.owners.add(o);
-  MD.pose(M, sp.P, sp.ws, o.md.X, o.gone); modalUpload(o);
+  const spec = structSpec(o, kind);
+  physOwnerOn(o, kind);
+  if (!o._parts || o._parts.key !== buildKey(o) || o._parts.kind !== kind) o._parts = { key: buildKey(o), kind, list: partsOf(o, spec) };
+  const n = spec.n, X = { a2: new Float32Array(n * 3), q: new Float32Array(n * 4), D: new Float32Array(n * 4) };
+  for (let s2 = 0; s2 < n; s2++) { X.q[s2 * 4 + 3] = 1; for (let d = 0; d < 3; d++) X.a2[s2 * 3 + d] = spec.ws[s2 * 7 + d]; if (spec.gone[s2]) X.D[s2 * 4 + 3] = 2; }
+  o.md = { kind, spec, ws: spec.ws, X, parts: o._parts.list, near: 0 }; o.ph.xf = { a2: X.a2, q: X.q }; modal.owners.add(o); // (xf: where its segments are, for a piece that breaks off)
+  o.ph.data.set(X.D.subarray(0, Math.min(X.D.length, o.ph.data.length))); modalUpload(o);
   return o.md;
 }
-function modalOff(o) { modal.owners.delete(o); o.md = null; if (o.ph) physOwnerOff(o); }
-function modalLost(o) { modal.owners.delete(o); o.md = null; }
+function wantPart(pt, box) { // build (or bring back) a part the body is near
+  if (pt.S || pt.job) return; const b2 = pt.bb, g = 0.5;
+  if (box[1] < b2[0] - g || box[0] > b2[1] + g || box[3] < b2[2] - g || box[2] > b2[3] + g || box[5] < b2[4] - g || box[4] > b2[5] + g) return;
+  if (pt.R) { partReady(pt); return; }
+  const md = pt.o.md, keep = new Uint8Array(md.spec.n); for (const s2 of pt.segs) keep[s2] = 1;
+  const job = ST.makeJob({ ...md.spec, gone: Uint8Array.from(keep, (k) => (k ? 0 : 1)) }, 12), pool = modeWorker();
+  if (pool) { const id = ++modal.id; pt.job = id; modal.wait.push({ pt, id, job }); dispatchBuilds(); }
+  else { pt.R = ST.runJob(job); partReady(pt); } // (no worker: here, at once)
+}
+// plant matter is a solid for the movement planner only where its structure says it is stiff: where a leg's push
+// (PART_F, 40 N) moves it less than SOFT_D. What is softer leaves the planner's solids (it is walked through, and bends);
+// what is stiffer stays something to step on, over or round. Until a part is built, its solids stand (as before).
+const SOFT_D = 0.06;
+function plannerSolids(o, R) {
+  if (!R.cLat) return;
+  if (o.md?.kind === 'tree' || o.md?.kind === 'plant') { // a stem to walk round (a sapling, a tall shrub, a seedling) is one only if stiff at body height
+    const ws = o.md.ws, y0 = Math.min(ws[1], ws[4]); let best = -1, br = 0;
+    for (let i = 0; i < R.n; i++) { if (!(R.map[i] >= 0)) continue; const ym = (ws[i * 7 + 1] + ws[i * 7 + 4]) / 2 - y0; if (ym >= 0.5 && ym <= 1.2 && ws[i * 7 + 6] > br) { br = ws[i * 7 + 6]; best = i; } }
+    if (best >= 0) { const soft = R.cLat[best] * PART_F[1] > SOFT_D;
+      if (o.md.kind === 'plant') o._soft = soft;
+      else if (o.t && o.t.d < 8) for (const a of saplingAll.values()) for (const sp of a) if (sp.tx === o.t.x && sp.tz === o.t.z) sp.soft = soft; }
+  }
+  const list = o.md?.kind === 'tree' ? o.solids : o.md?.kind === 'log' ? o.m?.solids : null; if (!list) return;
+  for (const so of list) {
+    if (so.node === undefined) continue; const c = R.cLat[so.node]; if (!(c >= 0)) continue; // (not in this part)
+    const soft = c * PART_F[1] > SOFT_D;
+    if (soft && !so._soft) { removeSolid(so); so._soft = true; }
+    else if (!soft && so._soft) { so._soft = false; addSolid(so, so.reach ?? Math.hypot(so.x1 - so.x0, so.z1 - so.z0) / 2 + so.r); }
+  }
+}
+function partReady(pt) {
+  const o = pt.o; if (!o.md || !o.ph) return;
+  pt.S = ST.fromResult(pt.R, o.md.ws); plannerSolids(o, pt.R); partCopy(pt); modalUpload(o);
+}
+function partCopy(pt) { // a part's pose into its owner's (each part writes only its own segments)
+  const X = pt.o.md.X, S = pt.S, D = pt.o.ph.data;
+  for (const s2 of S.keep) { for (let d = 0; d < 3; d++) X.a2[s2 * 3 + d] = S.a2[s2 * 3 + d]; for (let d = 0; d < 4; d++) { X.q[s2 * 4 + d] = S.qt[s2 * 4 + d]; X.D[s2 * 4 + d] = S.D[s2 * 4 + d]; if (s2 * 4 + d < D.length) D[s2 * 4 + d] = S.D[s2 * 4 + d]; } }
+}
+const partOf = (o, seg) => o.md?.parts.find((pt) => pt.S && pt.S.map[seg] >= 0);
+function modalOff(o) { for (const pt of o.md?.parts || []) { pt.S = null; pt.job = 0; } modal.owners.delete(o); o.md = null; if (o.ph) physOwnerOff(o); }
+function modalLost(o) { for (const pt of o.md?.parts || []) { pt.S = null; pt.job = 0; } modal.owners.delete(o); o.md = null; }
 function modalUpload(o) { // the per-segment turn texture (layout as in rodPatch: base, flag; carried base; turn)
   const ph = o.ph, X = o.md.X, G = ph.gdata, ws = ownerWs(o), P = ownerP(o), n = Math.min(P.n, ws.length / 7);
   for (let i = 0; i < ph.n; i++) { const g = (Math.floor(i / ph.W) * ph.W * 3 + (i % ph.W) * 3) * 4;
@@ -2311,9 +3124,9 @@ function modalUpload(o) { // the per-segment turn texture (layout as in rodPatch
     G[g + 8] = X.q[i * 4]; G[g + 9] = X.q[i * 4 + 1]; G[g + 10] = X.q[i * 4 + 2]; G[g + 11] = X.q[i * 4 + 3]; }
   ph.tex.needsUpdate = true;
 }
-function modalActivate(dt) { // every plant with a segment within reach of the body (or of a falling piece) becomes modal; quiet ones far off stop
-  if ((modal.t += dt) < 0.2) return; modal.t = 0;
-  const C = bodyCapsules(), box = capBox(C, 1.8), bx = player.x, bz = player.z, now = performance.now();
+function modalActivate(dt) { // every plant with a segment within reach of the body (or of a falling piece) becomes live; its parts near the body are built; quiet ones far off stop
+  if ((modal.t += Math.max(0, dt)) < 0.2) return; modal.t = 0;
+  const C = bodyCapsules(), box = capBox(C, 3.0), bx = player.x, bz = player.z, now = performance.now();
   const near = (ws) => { for (let k = 0; k < ws.length; k += 7) { const r = ws[k + 6]; if (Math.max(ws[k], ws[k + 3]) + r >= box[0] && Math.min(ws[k], ws[k + 3]) - r <= box[1] && Math.max(ws[k + 1], ws[k + 4]) + r >= box[2] && Math.min(ws[k + 1], ws[k + 4]) - r <= box[3] && Math.max(ws[k + 2], ws[k + 5]) + r >= box[4] && Math.min(ws[k + 2], ws[k + 5]) - r <= box[5]) return true; } return false; };
   const want = (o, kind, ws) => { if (!plantsOn || !PHYS.bend || !near(ws)) return; modalOn(o, kind).near = now; }; // (with plant collisions off, only a push wakes a plant)
   const ci = Math.floor((bx + HALF) / 16), cj = Math.floor((bz + HALF) / 16);
@@ -2325,35 +3138,39 @@ function modalActivate(dt) { // every plant with a segment within reach of the b
   for (const it of plantItemsNear(bx, bz, 2.5)) want(it, 'plant', plantProxy(it).ws);
   if (PHYS.roots) for (const r of rootPick) { const M = r.m; if (!M || (r.x - bx) ** 2 + (r.z - bz) ** 2 > (M.P.rp * 2.5 + 4) ** 2) continue; want(r, 'root', M.ws); }
   if (pushState.on && pushState.rod) modalOn(pushState.rod.owner, pushState.rod.kind).near = now; // held by the hands: kept live (it was switched off again in the same pass before)
-  for (const o of [...modal.owners]) { const M = o.md.M; if (now - o.md.near < 3000 || M.awake.some((a) => a) || M.hinge.some((h) => h) || o.gone) continue; modalOff(o); }
+  for (const o of modal.owners) for (const pt of o.md.parts) wantPart(pt, box);
+  for (const o of [...modal.owners]) { if (now - o.md.near < 3000 || o.md.parts.some((pt) => pt.S?.awake || pt.job) || o.gone) continue; modalOff(o); }
 }
-const BODY_PUSH = 200, BODY_TOTAL = 300; // the most a body part can push a branch aside with (N); beyond that it is you that yields
+// how hard each body part pushes a plant aside before it is the body that gives (N), and its own give (m/N): the legs
+// hardly push at all (you step on, over or round what stops them), the arms and trunk more [rough]
+const PART_F = [40, 40, 40, 40, 250, 120, 120, 120, 120, 120], PART_C = [1 / 1400, 1 / 1400, 1 / 1400, 1 / 1400, 1 / 2600, 1 / 2600, 1 / 650, 1 / 650, 1 / 650, 1 / 650];
 function modalStep(dt, caps) {
-  const n = caps.length / 7, F = [0, 0, 0], CF = new Float32Array(n * 3), CP = new Float32Array(n * 7), CD = new Float32Array(n * 4), prev = phys.prevCaps && phys.prevCaps.length === caps.length ? phys.prevCaps : caps;
-  const capV = new Float32Array(n * 3); for (let c = 0; c < n; c++) for (let d = 0; d < 3; d++) capV[c * 3 + d] = (caps[c * 7 + d] + caps[c * 7 + 3 + d] - prev[c * 7 + d] - prev[c * 7 + 3 + d]) / 2 / Math.max(dt, 1e-3);
-  const box = capBox(caps, 0.05), pieces = [];
-  for (const f of falls.values()) if (f.awake && (f.x - player.x) ** 2 + (f.z - player.z) ** 2 < 900) pieces.push(freeCaps(f)); // falling pieces push branches aside too (they feel nothing back yet)
-  let awake = 0, hits = 0; const bud1 = { left: BODY_TOTAL }, bud2 = { left: BODY_TOTAL }; // the whole body pushes with at most BODY_TOTAL
+  const n = caps.length / 7, F = [0, 0, 0], CF = new Float32Array(n * 3), CP = new Float32Array(n * 7), CD = new Float32Array(n * 4);
+  const on = plantsOn && PHYS.bend; let awake = 0, hits = 0;
   for (const o of [...modal.owners]) {
     if (!o.md || !o.ph) { modalLost(o); continue; }
-    const md = o.md, M = md.M, P = ownerP(o), ws = ownerWs(o), X = md.X;
-    if (pushState.on && pushState.rod && pushState.rod.owner === o) MD.force(M, X, pushState.rod.node, pushState.F);
-    const aw = MD.step(M, dt); awake += aw;
-    let moved = aw > 0;
-    if (moved) MD.pose(M, P, ws, X, o.gone);
-    let h = plantsOn && PHYS.bend ? MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, null, null, null, box, bud1) : 0; // passes until the branches clear: moving a parent turns what hangs off it, so the
-    for (let pass = 0; h && pass < 2; pass++) { MD.pose(M, P, ws, X, o.gone); h = MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, null, null, null, box, { left: BODY_TOTAL }); } // linear share is only close
-    if (h) { MD.pose(M, P, ws, X, o.gone); h = MD.contact(M, P, ws, X, caps, capV, BODY_PUSH, CF, CP, CD, box, bud2); } hits += h; // the last pass: what the body feels and must take
-    for (const pc of pieces) if (MD.contact(M, P, ws, X, pc, null, 150, null, null, null, capBox(pc, 0.05))) moved = true;
-    if (h) moved = true;
-    if (PHYS.breaks) for (const br of MD.breaks(M, PH.BREAK_R ?? 0.015)) { // the load at a branch's base beat its wood: small and dry snaps off, anything else gives way and hangs
-      if (!br.clean) { moved = true; continue; }
-      MD.remove(M, P, br.node);
-      if (md.kind === 'tree') breakBranch(o, br.node); else if (md.kind === 'log') logBreak(o, br.node, true); else breakOff(o, md.kind, br.node);
-      moved = true; if (!o.md) break;
+    const md = o.md; let changed = false, broke = null;
+    for (const pt of md.parts) {
+      const S = pt.S; if (!S) continue; const loads = [];
+      if (pushState.on && pushState.rod && pushState.rod.owner === o && S.map[pushState.rod.node] >= 0) loads.push({ seg: pushState.rod.node, t: 1, F: pushState.F });
+      const cs = on ? ST.findContacts(S, caps, (c) => PART_F[c] ?? 120, (c) => PART_C[c] ?? 1 / 2600) : [];
+      if (!cs.length && !loads.length && !S.awake) continue;
+      const res = ST.step(S, dt, cs, loads); awake++; changed = true;
+      for (const r of res) {
+        const c = r.c, ci = c.cap, f = r.f; if (c.depth <= 0) continue; hits++;
+        CF[ci * 3] -= c.n[0] * f; CF[ci * 3 + 1] -= c.n[1] * f; CF[ci * 3 + 2] -= c.n[2] * f;
+        if (f >= CP[ci * 7 + 6]) CP.set([c.at[0] + c.n[0] * c.R, c.at[1] + c.n[1] * c.R, c.at[2] + c.n[2] * c.R, -c.n[0], -c.n[1], -c.n[2], f], ci * 7);
+        if (r.left > 1e-5) { CD[ci * 4] -= c.n[0] * r.left; CD[ci * 4 + 1] -= c.n[1] * r.left; CD[ci * 4 + 2] -= c.n[2] * r.left; CD[ci * 4 + 3] = Math.hypot(CD[ci * 4], CD[ci * 4 + 1], CD[ci * 4 + 2]); }
+      }
+      partCopy(pt);
+      if (PHYS.breaks && S.broken.length) { broke = S.broken[0]; break; }
     }
-    if (!o.md || !o.ph) continue;
-    if (moved) { MD.pose(M, P, ws, X, o.gone); modalUpload(o); }
+    if (broke) { // what broke comes away; the owner's parts are made again (with new builds)
+      modalLost(o); o._parts = null;
+      if (md.kind === 'tree') breakBranch(o, broke.seg); else if (md.kind === 'log') logBreak(o, broke.seg, true); else breakOff(o, md.kind, broke.seg);
+      if (o.ph) modalOn(o, md.kind); continue;
+    }
+    if (changed) modalUpload(o);
   }
   for (let c = 0; c < n; c++) { F[0] += CF[c * 3]; F[1] += CF[c * 3 + 1]; F[2] += CF[c * 3 + 2]; }
   modal.out = { force: F, capF: CF, capP: CP, capD: CD }; modal.awake = awake; modal.hits = hits; phys.nodes = awake;
@@ -2573,7 +3390,22 @@ let worldGroup = null; // all meshes for the current world
 let tiles = [];        // {group, cx, cz}
 let near = null;       // near-field scatter batches
 let colTrunks = null, colLogs = null, logCells = null, pieceCells = new Map(), solidSink = null;
-const ground = (x, z) => sampleGrid(W.HF, NF, x, z);
+// ---- patches: the world beyond the first square (src/worldgen.js, "patches"). patchData holds every patch made so far
+// (the generator's record, by pkey); patchLive the installed ones (meshes, solids, plants). Fields are read from whichever
+// patch holds the point; where none is made yet the ground is the terrain before erosion (seen only far off).
+const pkey = (pi, pj) => (pi + 32768) * 65536 + (pj + 32768);
+const patchData = new Map(), patchLive = new Map();
+let patchHit = null, rawH = null;
+function patchAt(x, z) {
+  const pi = Math.floor((x + HALF) / WORLD), pj = Math.floor((z + HALF) / WORLD), c = patchHit;
+  if (c && c.pi === pi && c.pj === pj) return c;
+  const P = patchData.get(pkey(pi, pj)); if (P) patchHit = P; return P || null;
+}
+const liveAt = (x, z) => patchLive.has(pkey(Math.floor((x + HALF) / WORLD), Math.floor((z + HALF) / WORLD)));
+const farGround = (x, z) => (rawH ? rawH(x, z) - W.datum.hmin : 0);
+const ground = (x, z) => { const P = patchAt(x, z); return P ? (P.HF ? sampleGrid(P.HF, NF, x - P.ox, z - P.oz) : sampleGrid(P.H, N, x - P.ox, z - P.oz)) : farGround(x, z); }; // (a reduced patch, far off, has only its 2 m ground)
+// a 2 m (or, for light and conShare, 4 m) field at world (x, z): name is the record's key; dflt where no patch is made
+const fld = (name, x, z, dflt = 0) => { const P = patchAt(x, z); return P ? sampleGrid(P[name], name === 'light' || name === 'conShare' ? P.LN : N, x - P.ox, z - P.oz) : name === 'H' ? farGround(x, z) : dflt; };
 const LITH = { granite: { kind: 'angular', round: 0.5, col: [0.50, 0.48, 0.46], bed: 0, lichen: [0.66, 0.68, 0.56] }, sandstone: { kind: 'slab', round: 0.2, col: [0.58, 0.48, 0.37], bed: 1, lichen: [0.70, 0.66, 0.50] }, basalt: { kind: 'angular', round: 0.08, col: [0.30, 0.30, 0.29], bed: 0, lichen: [0.62, 0.66, 0.52] } };
 let hfTex = null, hcTex = null, ecoATex = null, ecoBTex = null, nearTerrain = null;
 
@@ -2590,55 +3422,142 @@ function dataTex(data, n, format, type, filter) {
   t.minFilter = t.magFilter = filter; t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping; t.generateMipmaps = false; t.needsUpdate = true;
   return t;
 }
+// GPU copies of the ground fields for the shaders. Each is a fixed-size texture that wraps around (toroidal): world vertex
+// (I, J) (at x = I·step − HALF) lives in texel (I mod S, J mod S), and the texture holds the S×S vertices of a window
+// about the player, refilled a strip at a time as the window follows you and wherever a patch arrives. Shaders read only
+// near its middle: the 0.5 m ground within the near patch (48 m), the ecological fields within the fog (about 330 m).
+class FieldWindow {
+  constructor(S, step, comps, Arr, format, type, filter, fill) { // fill(I, J, data, o): world vertex (I, J) into data[o..]
+    Object.assign(this, { S, step, comps, fill, I0: null, J0: null });
+    this.data = new Arr(S * S * comps); this.tex = dataTex(this.data, S, format, type, filter); this.tex.wrapS = this.tex.wrapT = THREE.RepeatWrapping;
+  }
+  follow(x, z, force = false) { // recentre when you are a quarter window from its centre
+    const S = this.S, q = S / 8, I0 = Math.round((x + HALF) / this.step / q) * q - S / 2, J0 = Math.round((z + HALF) / this.step / q) * q - S / 2;
+    if (!force && this.I0 !== null && Math.abs(I0 - this.I0) < S / 4 && Math.abs(J0 - this.J0) < S / 4) return false;
+    const oI = this.I0, oJ = this.J0; this.I0 = I0; this.J0 = J0;
+    if (force || oI === null || Math.abs(I0 - oI) >= S || Math.abs(J0 - oJ) >= S) this.fillRect(I0, I0 + S, J0, J0 + S);
+    else {
+      if (I0 > oI) this.fillRect(oI + S, I0 + S, J0, J0 + S); else if (I0 < oI) this.fillRect(I0, oI, J0, J0 + S);
+      if (J0 > oJ) this.fillRect(I0, I0 + S, oJ + S, J0 + S); else if (J0 < oJ) this.fillRect(I0, I0 + S, J0, oJ);
+    }
+    this.tex.needsUpdate = true; return true;
+  }
+  fillRect(a0, a1, b0, b1) { // world vertices [a0, a1) × [b0, b1), clipped to the window
+    if (this.I0 === null) return;
+    const S = this.S, c = this.comps;
+    a0 = Math.max(a0, this.I0); a1 = Math.min(a1, this.I0 + S); b0 = Math.max(b0, this.J0); b1 = Math.min(b1, this.J0 + S);
+    for (let J = b0; J < b1; J++) { const row = (((J % S) + S) % S) * S; for (let I = a0; I < a1; I++) this.fill(I, J, this.data, (row + ((I % S) + S) % S) * c); }
+  } // (the caller uploads: one texture upload per change, not per strip)
+  *fillPatchSteps(P) { const n = WORLD / this.step, a0 = P.pi * n + HALF / this.step - n / 2, b0 = P.pj * n + HALF / this.step - n / 2, rows = Math.max(16, (1 << 17) / n | 0);
+    for (let b = b0; b <= b0 + n; b += rows) { this.fillRect(a0, a0 + n + 1, b, Math.min(b + rows, b0 + n + 1)); yield; }
+    this.tex.needsUpdate = true; }
+  fillPatch(P) { this.tex.needsUpdate = true; const n = WORLD / this.step; this.fillRect(P.pi * n + HALF / this.step - n / 2, P.pi * n + HALF / this.step + n / 2 + 1, P.pj * n + HALF / this.step - n / 2, P.pj * n + HALF / this.step + n / 2 + 1); }
+}
+// the patch holding world vertex I of a grid with nPer vertices per patch side, and the vertex's index in it
+const vertPatch = (I, J, nPer) => { const pi = Math.floor(I / nPer), pj = Math.floor(J / nPer); return [patchData.get(pkey(pi, pj)), I - pi * nPer, J - pj * nPer]; };
+let fieldWins = null;
 function buildTextures() {
   for (const t of [hfTex, hcTex, ecoATex, ecoBTex]) t?.dispose();
-  hfTex = dataTex(W.HF, NF, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter);
-  hcTex = dataTex(W.H, N, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter);
-  const A = new Uint8Array(N * N * 4), B = new Uint8Array(N * N * 4);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const k = j * N + i, x = i * CELL - HALF, z = j * CELL - HALF, q = (n) => Math.round(clamp(n, 0, 1) * 255);
-    A[k * 4] = q(W.wet[k]); A[k * 4 + 1] = q(sampleGrid(W.light, W.LN, x, z)); A[k * 4 + 2] = q(sampleGrid(W.conShare, W.LN, x, z)); A[k * 4 + 3] = q(W.rock[k]);
-    B[k * 4] = q(W.stream[k]); B[k * 4 + 1] = q(W.soil[k]); B[k * 4 + 3] = 255;
-  }
-  ecoATex = dataTex(A, N, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter);
-  ecoBTex = dataTex(B, N, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter);
-  Object.assign(terrainU, {}); terrainU.uHF.value = hfTex; terrainU.uHC.value = hcTex; terrainU.uEcoA.value = ecoATex; terrainU.uEcoB.value = ecoBTex;
+  const q = (n) => Math.round(clamp(n, 0, 1) * 255);
+  fieldWins = {
+    hf: new FieldWindow(1024, 0.5, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, NF - 1); D[o] = P?.HF ? P.HF[j * NF + i] : ground(I * 0.5 - HALF, J * 0.5 - HALF); }),
+    hc: new FieldWindow(256, CELL, 1, Float32Array, THREE.RedFormat, THREE.FloatType, THREE.NearestFilter, (I, J, D, o) => { const [P, i, j] = vertPatch(I, J, N - 1); D[o] = P ? P.H[j * N + i] : farGround(I * CELL - HALF, J * CELL - HALF); }),
+    ecoA: new FieldWindow(512, CELL, 4, Uint8Array, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter, (I, J, D, o) => {
+      const [P, i, j] = vertPatch(I, J, N - 1); if (!P) { D[o] = 70; D[o + 1] = 90; D[o + 2] = 128; D[o + 3] = 0; return; }
+      const k = j * N + i, x = i * CELL - HALF, z = j * CELL - HALF;
+      D[o] = q(P.wet[k]); D[o + 1] = q(sampleGrid(P.light, P.LN, x, z)); D[o + 2] = q(sampleGrid(P.conShare, P.LN, x, z)); D[o + 3] = q(P.rock[k]); }),
+    ecoB: new FieldWindow(512, CELL, 4, Uint8Array, THREE.RGBAFormat, THREE.UnsignedByteType, THREE.LinearFilter, (I, J, D, o) => {
+      const [P, i, j] = vertPatch(I, J, N - 1), k = j * N + i; D[o] = P ? q(P.stream[k]) : 0; D[o + 1] = P ? q(P.soil[k]) : 128; D[o + 2] = 0; D[o + 3] = 255; }),
+  };
+  hfTex = fieldWins.hf.tex; hcTex = fieldWins.hc.tex; ecoATex = fieldWins.ecoA.tex; ecoBTex = fieldWins.ecoB.tex;
+  terrainU.uHF.value = hfTex; terrainU.uHC.value = hcTex; terrainU.uEcoA.value = ecoATex; terrainU.uEcoB.value = ecoBTex;
   const L = LITH[W.opt.geology] || LITH.granite;
   terrainU.uStone.value.setRGB(L.col[0], L.col[1], L.col[2]);
   rockU.uBedding.value = L.bed; rockU.uPits.value = W.opt.geology === 'basalt' ? 1 : 0; rockU.uLichen.value.setRGB(...L.lichen);
 }
+function followFields(x, z, force = false) { if (fieldWins) for (const w of Object.values(fieldWins)) w.follow(x, z, force); }
 
-function buildWorld() {
-  if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
+// Once per world: clear everything, make the shared meshes and maps, and install the origin patch (all at once, at load).
+// Patches made later are installed by installPatch a slice at a time between frames (see "patch scheduling").
+let worldRocks = null, impKeysAll = new Map(), impCells = new Map(), impMeshes = [], skirtMesh = null;
+function* buildWorld() { // a generator: start() runs it between frames to show progress
+  if (worldGroup) { scene.remove(worldGroup); worldGroup.traverse((o) => { if (o.isMesh && o.geometry && !o.geometry.userData.shared && !Object.values(geos).includes(o.geometry) && !Object.values(rockGeos).some((s) => Object.values(s).includes(o.geometry))) o.geometry.dispose(); }); }
   worldGroup = new THREE.Group(); scene.add(worldGroup);
-  tiles = [];
-  buildTextures();
+  cards.clear(); cards.quality(settings.quality);
+  tiles = []; impKeysAll = new Map(); impCells = new Map(); impMeshes = []; fimpAtlas?.dispose(); fimpAtlas = null; fimpCells = new Map(); fimpVars = new Map(); fimpRows = 0; skirtMesh = null; solidTiles.clear(); skirtH.clear(); buildSkirt.pos = null;
+  patchData.clear(); patchLive.clear(); patchHit = null; installQueue.length = 0; revealQueue.length = 0; genReset();
+  Object.assign(W, { pi: W.pi ?? 0, pj: W.pj ?? 0, ox: W.ox ?? 0, oz: W.oz ?? 0 });
+  patchData.set(pkey(W.pi, W.pj), W);
+  rawH = W.gym || !W.datum ? null : rawTerrain(W.seed);
+  buildTextures(); followFields(0, 0, true);
   const lith = LITH[W.opt.geology] || LITH.granite;
   // weathering: wet climates and granite round rock edges; dry climates keep fresh, sharp joint faces
   const rounding = clamp(({ dry: 0, mesic: 1, wet: 2 }[W.opt.moisture] ?? 1) - (W.opt.geology === 'basalt' ? 1 : 0), 0, 3);
-  const rocks = rockSet(lith.kind, rounding);
-
-  // far terrain mesh (2 m); the near patch covers the ground around the player at 0.5 m
-  const pos = new Float32Array(N * N * 3);
-  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
-    const k = j * N + i; pos[k * 3] = i * CELL - HALF; pos[k * 3 + 1] = W.H[k]; pos[k * 3 + 2] = j * CELL - HALF;
-  }
-  const idx = new Uint32Array((N - 1) * (N - 1) * 6); let q = 0;
-  for (let j = 0; j < N - 1; j++) for (let i = 0; i < N - 1; i++) {
-    const a = j * N + i, b = a + 1, c = a + N, d = c + 1;
-    idx[q++] = a; idx[q++] = c; idx[q++] = b; idx[q++] = b; idx[q++] = c; idx[q++] = d;
-  }
-  const tg = new THREE.BufferGeometry();
-  tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeVertexNormals();
-  const terrain = new THREE.Mesh(tg, terrainMat); terrain.receiveShadow = true;
-  worldGroup.add(terrain, buildSkirt());
-  if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; }
+  worldRocks = rockSet(lith.kind, rounding);
+  if (!nearTerrain) { nearTerrain = new THREE.Mesh(nearPatchGeo(48, 0.5), nearTerrainMat); nearTerrain.frustumCulled = false; nearTerrain.receiveShadow = true; nearTerrain.layers.enable(1); }
   worldGroup.add(nearTerrain);
+  colTrunksAll = colTrunks = new Map(); colLogs = []; logCells = new Map(); solidsAll = solids = new Map(); solidsRock = new Map(); fineAll = fine = new Map(); fineRock = new Map(); pieceCells = new Map(); saplingAll = saplingCells = new Map(); plantCells = new Map(); rootCells = new Map(); branchLogCells = new Map();
+  for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
+  if (!plantGroup) { plantGroup = new THREE.Group(); scene.add(plantGroup); }
+  W.rockStyle = [lith.kind, rounding];
+  yield* installPatch(W, false); // the origin (its yields only let the loading screen show progress)
+  buildSkirt();
+  applyCollide(); // a new world keeps the collision settings
+  setFoliage(foliageOn); // and the foliage setting (the impostor material is new)
 
+  // near-field scatter
+  if (near) for (const nb of Object.values(near.b)) nb.mesh.dispose?.();
+  const Q = settings.quality === 'high', rocks = worldRocks, GC = { gc: true };
+  near = {
+    cells: new Map(), cx: Infinity, cz: Infinity,
+    nz: makeNoise2D(mulberry32(W.seed * 7 + 3)), nz2: makeNoise2D(mulberry32(W.seed * 7 + 4)),
+    b: {
+      shrub: new NearBatch(geos.shrub, mats.shrub, 9000, GC), fern: new NearBatch(geos.fern, mats.fern, 9000, GC),
+      grass: new NearBatch(geos.grass, mats.grass, Q ? 18000 : 11000, GC), sedge: new NearBatch(geos.grass, mats.grass, 7000, GC),
+      herb: new NearBatch(geos.herb, mats.shrub, 7000, GC), litter: new NearBatch(geos.litter, mats.litter, 7000),
+      tleaf: new NearBatch(geos.tleaf, mats.shrub, 3000, GC), tstem: new NearBatch(geos.tstem, mats.wood, 3000, GC),
+      seedB: new NearBatch(geos.broadLo, mats.leaf, 4000, GC), seedC: new NearBatch(geos.coneLo, mats.needle, 4000, GC),
+      twig: new NearBatch(geos.twig, mats.wood, 5000, GC), stick: new NearBatch(geos.stick, mats.wood, 4000, GC), limb: new NearBatch(geos.limb, mats.wood, 2000, { cast: true }),
+      ...Object.fromEntries(rocks.small.map((gm, i) => [`rockS${i}`, new NearBatch(gm, rockMat, 2000)])),
+      ...Object.fromEntries(rocks.big.map((gm, i) => [`rockB${i}`, new NearBatch(gm, rockMat, 300, { cast: true })])),
+      roundS: new NearBatch(rocks.roundS, rockMat, 3000), roundB: new NearBatch(rocks.roundB, rockMat, 500, { cast: true }),
+    },
+  };
+  for (const nb of Object.values(near.b)) worldGroup.add(nb.mesh);
+}
+
+// One patch's meshes, solids and plant records. A generator: it yields every few milliseconds' work, so a patch made
+// during play goes in between frames (the origin runs it straight through at load).
+function* installPatch(P, staged = true) { // staged: its tiles are shown a few a frame afterwards (not at load)
+  const tStart = performance.now(), group = new THREE.Group(), rocks = worldRocks, lith = LITH[W.opt.geology] || LITH.granite, ox = P.ox, oz = P.oz;
+  if (!P.trees && P.treePack) { const T = [], n = P.treePack.length / TREE_STRIDE; for (let i = 0; i < n; i += 2000) { unpackTrees(P.treePack, i, Math.min(n, i + 2000), T); yield; } P.trees = T; P.treePack = null; } // (the worker's reply, unpacked a slice at a time)
+  const live = { P, group, tiles: [], ms: 0, cells: [], solids: [], pieces: [], logs: [], cards: [] }; // (what it put where: uninstallPatch takes it out again)
+  const addS = (o, r) => { addSolid(o, r); live.solids.push(o); }; installPhase = 'terrain';
+  // far terrain (2 m), in 128 m pieces so each can be culled; normals from the heights across piece and patch edges
+  {
+    const SUB = 4, nS = (N - 1) / SUB + 1, Hc = (x, z) => fld('H', x, z);
+    for (let tj = 0; tj < SUB; tj++) for (let ti = 0; ti < SUB; ti++) {
+      const pos = new Float32Array(nS * nS * 3), nor = new Float32Array(nS * nS * 3);
+      for (let j = 0; j < nS; j++) for (let i = 0; i < nS; i++) {
+        const gi = ti * (nS - 1) + i, gj = tj * (nS - 1) + j, k = (j * nS + i) * 3, x = gi * CELL - HALF + ox, z = gj * CELL - HALF + oz;
+        pos[k] = x; pos[k + 1] = P.H[gj * N + gi]; pos[k + 2] = z;
+        const hx = Hc(x + CELL, z) - Hc(x - CELL, z), hz = Hc(x, z + CELL) - Hc(x, z - CELL), l = Math.hypot(hx, 2 * CELL, hz);
+        nor[k] = -hx / l; nor[k + 1] = 2 * CELL / l; nor[k + 2] = -hz / l;
+      }
+      const idx = new Uint32Array((nS - 1) * (nS - 1) * 6); let q = 0;
+      for (let j = 0; j < nS - 1; j++) for (let i = 0; i < nS - 1; i++) { const a = j * nS + i, b = a + 1, c = a + nS, d = c + 1; idx[q++] = a; idx[q++] = c; idx[q++] = b; idx[q++] = b; idx[q++] = c; idx[q++] = d; }
+      const tg = new THREE.BufferGeometry();
+      tg.setAttribute('position', new THREE.BufferAttribute(pos, 3)); tg.setAttribute('normal', new THREE.BufferAttribute(nor, 3)); tg.setIndex(new THREE.BufferAttribute(idx, 1)); tg.computeBoundingSphere();
+      for (const a of [tg.attributes.position, tg.attributes.normal, tg.index]) a.onUpload(function () { this.array = null; }); // (on the GPU from then on: the CPU copy goes)
+      const m = new THREE.Mesh(tg, terrainMat); m.receiveShadow = true; m.userData.cx = ox - HALF + (ti + 0.5) * WORLD / SUB; m.userData.cz = oz - HALF + (tj + 0.5) * WORLD / SUB; m.userData.half = WORLD / SUB / 2; m.userData.terrain = true; m.layers.enable(1); // (layer 1: drawn in the cards' visibility pass)
+      group.add(m); live.tiles.push(m);
+      yield;
+    }
+  }
   // streams: a thin water sheet over channel cells
   {
     const wp = [], wi = [], map = new Int32Array(N * N).fill(-1);
-    for (let k = 0; k < N * N; k++) if (W.stream[k] > 0.3) { map[k] = wp.length / 3; wp.push(pos[k * 3], W.H[k] + 0.1 + 0.12 * W.stream[k], pos[k * 3 + 2]); }
+    for (let k = 0; k < N * N; k++) if (P.stream[k] > 0.3) { map[k] = wp.length / 3; wp.push((k % N) * CELL - HALF + ox, P.H[k] + 0.1 + 0.12 * P.stream[k], Math.floor(k / N) * CELL - HALF + oz); }
     for (let j = 0; j < N - 1; j++) for (let i = 0; i < N - 1; i++) {
       const a = j * N + i, b = a + 1, c = a + N, d = c + 1;
       if (map[a] >= 0 && map[b] >= 0 && map[c] >= 0) wi.push(map[a], map[c], map[b]);
@@ -2646,51 +3565,53 @@ function buildWorld() {
     }
     if (wi.length) {
       const wg = new THREE.BufferGeometry(); wg.setAttribute('position', new THREE.Float32BufferAttribute(wp, 3)); wg.setIndex(wi); wg.computeVertexNormals();
-      const water = new THREE.Mesh(wg, mats.water); water.receiveShadow = true; worldGroup.add(water);
+      const water = new THREE.Mesh(wg, mats.water); water.receiveShadow = true; water.userData.cx = ox; water.userData.cz = oz; water.userData.half = HALF; group.add(water); live.tiles.push(water);
     }
   }
+  installPhase = 'outcrops'; yield;
 
   // trees, snags, logs, root plates, outcrops — batched into 64 m tiles so whole tiles can be culled
   const TILE = 64, NT = WORLD / TILE;
-  const impKeys = new Map(), impItems = [];
-  const B = Array.from({ length: NT * NT }, () => ({ imp: new Batch(), live: new Batch(), trunk: new Batch(), piece: new Batch(), butt: new Batch(), broad: new Batch(), cone: new Batch(), pine: new Batch(), plate: new Batch(), stumpLo: new Batch(), stumpHi: new Batch(), wad: { pos: [], nor: [], uv: [], col: [], idx: [] }, rk: [new Batch(), new Batch(), new Batch(), new Batch()] }));
-  const tileOf = (x, z) => clamp(Math.floor((z + HALF) / TILE), 0, NT - 1) * NT + clamp(Math.floor((x + HALF) / TILE), 0, NT - 1);
-  colTrunksAll = colTrunks = new Map(); colLogs = []; logCells = new Map(); solidsAll = solids = new Map(); solidsRock = new Map(); fineAll = fine = new Map(); fineRock = new Map(); pieceCells = new Map(); saplingAll = saplingCells = new Map(); plantCells = new Map(); rootCells = new Map(); branchLogCells = new Map();
-  for (const r of brokenTrees) { plantGroup.remove(r.custom.bark, r.custom.leaf); } brokenTrees = []; logPick = []; logQueue = []; physReset();
-  if (!plantGroup) { plantGroup = new THREE.Group(); scene.add(plantGroup); }
+  const impItems = [], fimpItems = [];
+  const B = Array.from({ length: NT * NT }, () => ({ imp: new Batch(), fimp: new Batch(), live: new Batch(), trunk: new Batch(), piece: new Batch(), butt: new Batch(), broad: new Batch(), cone: new Batch(), pine: new Batch(), plate: new Batch(), stumpLo: new Batch(), stumpHi: new Batch(), wad: { pos: [], nor: [], uv: [], col: [], idx: [] }, rk: [new Batch(), new Batch(), new Batch(), new Batch()] }));
+  const tileOf = (x, z) => clamp(Math.floor((z - oz + HALF) / TILE), 0, NT - 1) * NT + clamp(Math.floor((x - ox + HALF) / TILE), 0, NT - 1);
   const ckey = (ci, cj) => ci * 4096 + cj;
-  const pushCol = (map, x, z, item, cs = 8) => { const k = ckey(Math.floor((x + HALF) / cs), Math.floor((z + HALF) / cs)); let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(item); };
+  const pushCol = (map, x, z, item, cs = 8) => { const k = ckey(Math.floor((x + HALF) / cs), Math.floor((z + HALF) / cs)); let a = map.get(k); if (!a) map.set(k, (a = [])); a.push(item); live.cells.push(map, k, item); };
+  const colT = colTrunksAll, sapC = saplingAll;
   // bedrock outcrops: large, partly buried blocks on steep rocky ground, aligned with the slope
   {
-    const r = mulberry32(W.seed * 31 + 9);
+    const r = P === W ? mulberry32(W.seed * 31 + 9) : mulberry32(hash3(W.seed * 31 + 9, P.pi, P.pj));
     for (let j = 1; j < N - 1; j += 2) for (let i = 1; i < N - 1; i += 2) {
-      const k = j * N + i, rk = W.rock[k];
+      const k = j * N + i, rk = P.rock[k];
       if (rk < 0.35 || r() > rk * 0.55) continue;
-      const x = i * CELL - HALF + (r() - 0.5) * 3, z = j * CELL - HALF + (r() - 0.5) * 3;
-      if (sampleGrid(W.stream, N, x, z) > 0.3) continue;
+      const x = i * CELL - HALF + ox + (r() - 0.5) * 3, z = j * CELL - HALF + oz + (r() - 0.5) * 3;
+      if (fld('stream', x, z) > 0.3) continue;
       const s = 1.2 + 3.5 * r() * rk, gy = ground(x, z);
       const hx = ground(x + 1, z) - ground(x - 1, z), hz = ground(x, z + 1) - ground(x, z - 1);
       const tilt = Math.min(0.5, Math.hypot(hx, hz) / 2);
       const col = mix3(lith.col, [0.5, 0.5, 0.48], 0.15 * r()), v = 0.85 + 0.25 * r();
       const vi = Math.floor(r() * 4), yaw = r() * 6.283, sx = s * (0.9 + 0.5 * r()), sy = s * (0.75 + 0.5 * r()), sz = s * (0.8 + 0.5 * r()), sink = s * (0.08 + 0.15 * r());
-      B[tileOf(x, z)].rk[vi].add(trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), col[0] * v, col[1] * v, col[2] * v, s);
-      addSolid(Object.assign(meshSolid(rocks.big[vi], trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), x, z), { big: vi }), s * 1.6);
+      B[tileOf(x, z)].rk[vi].add(trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), col[0] * v, col[1] * v, col[2] * v, s, null, null, {});
+      addS(Object.assign(meshSolid(rocks.big[vi], trs(x, gy - sink, z, yaw, sx, sy, sz, Math.atan2(hz, 2) * 0.8 * (tilt > 0 ? 1 : 0), -Math.atan2(hx, 2) * 0.8), x, z), { big: vi }), s * 1.6);
     }
   }
-  W.rockStyle = [lith.kind, rounding];
-  if (W.gym) buildGymExtras(rocks);
-  // deadfall: how each fallen stem came to rest among the standing ones, on terrain and rock (decided once per world)
-  if (!W.deadfall) { const t0 = performance.now(); W.deadfall = settleDeadfall(W, rockSupport); W.deadfall.ms = Math.round(performance.now() - t0); }
-  for (const t of W.trees) {
+  if (P.gym) buildGymExtras(rocks);
+  installPhase = 'deadfall'; yield;
+  // deadfall: how each fallen stem came to rest among the standing ones, on terrain and rock (decided once per patch)
+  if (!P.deadfall) { const t0 = performance.now(), st = settleDeadfallSteps(P, rockSupport); let r; while (!(r = st.next()).done) yield; P.deadfall = r.value; P.deadfall.ms = Math.round(performance.now() - t0); }
+  installPhase = 'trees';
+  let nTree = 0;
+  for (const t of P.trees) {
+    if (++nTree % 80 === 0) { installProg = { phase: 'trees', i: nTree, n: P.trees.length }; yield; }
     if (t.crushed) continue;
-    const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 77)), b = B[tileOf(t.x, t.z)], P = SPECIES[t.sp];
-    const gy = ground(t.x, t.z), kind = P.kind, rad = t.d / 100, f0 = t.form;
+    const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 77)), b = B[tileOf(t.x, t.z)], P0 = SPECIES[t.sp];
+    const gy = ground(t.x, t.z), kind = P0.kind, rad = t.d / 100, f0 = t.form;
     // a tree at the edge of a gap, with a strong light gradient across it, grows a one-sided crown reaching into the light;
     // the variant reaches toward its +x, so turn the tree that way (broadleaves and pine: fir and spruce hold their shape)
     // wind-flagged: on an exposed ridge, any species loses the limbs on its windward side and its crown streams downwind
     const flagged = t.st === 0 && t.d >= 6 && (t.ex ?? 0) > 0.45;
-    const oneSided = flagged || (t.st === 0 && t.d >= 6 && P.phot >= 0.6 && (f0?.pull ?? 0) / P.phot > 0.8); // about the most lopsided 15 %
-    let yaw = r() * Math.PI * 2; if (oneSided) yaw = (flagged ? -W.windDir : Math.atan2(-f0.gz, f0.gx)) + (yaw - Math.PI) * 0.08;
+    const oneSided = flagged || (t.st === 0 && t.d >= 6 && P0.phot >= 0.6 && (f0?.pull ?? 0) / P0.phot > 0.8); // about the most lopsided 15 %
+    let yaw = r() * Math.PI * 2; if (oneSided) yaw = (flagged ? -P.windDir : Math.atan2(-f0.gz, f0.gx)) + (yaw - Math.PI) * 0.08;
     const vari = 0.88 + 0.24 * r();
     const f = t.form || { lx: 0, lz: 0, sx: 0, sz: 0, A: 0, k: 1, ph: 0 };
     const cy0 = Math.cos(yaw), sy0 = Math.sin(yaw);
@@ -2709,35 +3630,35 @@ function buildWorld() {
       const dx = (o1[0] + o2[0]) / 2, dz = (o1[1] + o2[1]) / 2;
       if (kind !== 'conifer') r(); // (kept: the old card crown drew a number here, and later draws follow it)
       b.live.add(trs(t.x, gy - 0.15, t.z, yaw, rad, H, rad), bt[0] * vari, bt[1] * vari, bt[2] * vari, t.d, bendAttr, wobAttr); // plain far trunks: drawn only with foliage hidden (the impostors carry their own)
-      { // far: an impostor of this species' grown tree, scaled like the near variant
-        const fci = FAR_CLASS(t.d), fshape = oneSided && fci === 4 ? 3 : 1, fkey = `${t.sp}:${fci}:${fshape}`;
-        if (!impKeys.has(fkey)) impKeys.set(fkey, { sp: t.sp, ci: fci, shape: fshape });
+      const r2 = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 91)), A = PL.ARCH[t.sp];
+      const shape = r2() < A.fork ? 2 : oneSided ? 3 : shadeK < 0.9 ? 0 : 1, ci = plantClass(Math.max(1, t.d));
+      { // far: an impostor of the crown the near ring will draw (its size class and shape), scaled like the near variant
+        const fci = ci, fshape = shape, fkey = `${t.sp}:${fci}:${fshape}`;
+        if (!impKeysAll.has(fkey)) impKeysAll.set(fkey, { sp: t.sp, ci: fci, shape: fshape });
         impItems.push({ b, t, gy, yaw, cr, h, cv, bendAttr, wobAttr, fkey });
       }
       { // the grown plant drawn near the player: a library variant by size class and crown shape, scaled to this tree
-        const r2 = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 91)), A = PL.ARCH[t.sp];
-        const shape = r2() < A.fork ? 2 : oneSided ? 3 : shadeK < 0.9 ? 0 : 1;
-        const v = plantVariant(t.sp, plantClass(Math.max(1, t.d)), shape, r2() < 0.5 ? 0 : 1), sx = v.hRep * (cr / v.crRep);
+        const v = plantVariant(t.sp, ci, shape, r2() < 0.5 ? 0 : 1), sx = v.hRep * (cr / v.crRep);
         const rec = { x: t.x, z: t.z, v, m: trs(t.x, gy - 0.15, t.z, yaw, sx, h, sx).elements.slice(), bc: [lin(bt[0] * vari), lin(bt[1] * vari), lin(bt[2] * vari)], lc: [lin(lt[0] * cv), lin(lt[1] * cv), lin(lt[2] * cv)], bend: bendAttr, wob: wobAttr };
         pushCol(plantCells, t.x, t.z, rec, 16); rec.t = t; t._prec = rec;
       }
       if (t.d >= 3) pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z }, 16);
-      if (t.d >= 8) pushCol(colTrunks, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
-      else if (h > 1.3) pushCol(saplingCells, t.x, t.z, { sap: true, tx: t.x, tz: t.z, tol: Math.hypot(dx, dz) + 0.05, x: t.x + dx * 0.3, z: t.z + dz * 0.3, r: 0.04 + t.d / 200, h, R: cr * 0.9, base: h - crownLen });
+      if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
+      else if (h > 1.3) pushCol(sapC, t.x, t.z, { sap: true, tx: t.x, tz: t.z, tol: Math.hypot(dx, dz) + 0.05, x: t.x + dx * 0.3, z: t.z + dz * 0.3, r: 0.04 + t.d / 200, h, R: cr * 0.9, base: h - crownLen });
     } else if (t.st === 1) {
       const grey = mix3(TINT.bark[t.sp], [0.62, 0.60, 0.56], clamp(t.t / 20, 0, 0.8));
       if (t.d >= 3) pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z }, 16);
       if (t.sh < (t.h || treeHeight(t.sp, t.d)) * 0.7) { // a broken stem: a stump with a splintered top
         const low = t.sh < 2.5, m = trs(t.x, gy - 0.15, t.z, yaw, rad * 0.5, t.sh + 0.15, rad * 0.5);
-        (low ? b.stumpLo : b.stumpHi).add(m, grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
-        if (t.sh + 0.15 < SCRAMBLE + 0.2) addSolid(Object.assign(meshSolid(geos.stumpLo, m.clone(), t.x, t.z), { stump: true }), rad * 0.8); // low enough to step or climb onto
-        else if (t.d >= 8) pushCol(colTrunks, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
+        (low ? b.stumpLo : b.stumpHi).add(m, grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr, {});
+        if (t.sh + 0.15 < SCRAMBLE + 0.2) addS(Object.assign(meshSolid(geos.stumpLo, m.clone(), t.x, t.z), { stump: true }), rad * 0.8); // low enough to step or climb onto
+        else if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       } else {
-        b.trunk.add(trs(t.x, gy - 0.15, t.z, yaw, rad, t.sh, rad), grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr);
-        if (t.d >= 8) pushCol(colTrunks, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
+        b.trunk.add(trs(t.x, gy - 0.15, t.z, yaw, rad, t.sh, rad), grey[0] * vari, grey[1] * vari, grey[2] * vari, t.d * 0.7, [0, 0, f.bl[2], f.bl[3]], wobAttr, {});
+        if (t.d >= 8) pushCol(colT, t.x, t.z, { x: t.x, z: t.z, r: t.d / 200 + 0.25 });
       }
     } else if (t.st === 2) {
-      const T = (15 + 1.3 * t.d) * P.decay, fd = clamp(t.t / T, 0, 1), cls = 1 + Math.floor(fd * 4.999), R = t.rest;
+      const T = (15 + 1.3 * t.d) * P0.decay, fd = clamp(t.t / T, 0, 1), cls = 1 + Math.floor(fd * 4.999), R = t.rest;
       const dirx = Math.cos(R.a), dirz = Math.sin(R.a), rr = (t.d / 200) * (1 - 0.15 * fd);
       const col = cls <= 2 ? mix3(TINT.bark[t.sp], [0.42, 0.34, 0.27], SPECIES[t.sp].pale ? 0.3 : 0.6) : mix3([0.44, 0.36, 0.28], [0.34, 0.37, 0.21], (cls - 3) / 2);
       for (const p of R.pieces) {
@@ -2749,55 +3670,73 @@ function buildWorld() {
         const lm = along(p.x0, p.y0, p.z0, p.x1 - p.x0, p.y1 - p.y0, p.z1 - p.z0, R.sx * ks, len, R.sz * ks);
         Object.assign(p, { _mat: lm.elements.slice(), _col: [col[0] * vari, col[1] * vari, col[2] * vari], _r: (R.sx + R.sz) / 2 * ks, _t: t, _fd: fd, _geo: whole ? 'trunk' : p.u0 === 0 ? 'butt' : 'piece', _free: undefined });
         batch.add(lm, col[0] * vari, col[1] * vari, col[2] * vari, t.d * 0.4 * (p.u1 - p.u0), [0, 0, 0, 0], wob, p);
-        solidSink = []; if (t.d >= 5) logSolids(p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, R.sx * ks, R.sz * ks, wob, whole ? trunkProfile : p.u0 === 0 ? buttProfile : () => 1); p._solids = solidSink; solidSink = null;
-        for (const so of p._solids) so.logPiece = p;
+        p._solids = []; if (t.d >= 5) { p._solArgs = [p.x0, p.y0, p.z0, p.x1, p.y1, p.z1, R.sx * ks, R.sz * ks, wob, whole ? trunkProfile : p.u0 === 0 ? buttProfile : () => 1]; solidTileOf((p.x0 + p.x1) / 2, (p.z0 + p.z1) / 2).pieces.push(p); live.pieces.push(p); } // (its collision is built when you come near: logSolidsNear)
         if (t.d >= 3) pushCol(pieceCells, (p.x0 + p.x1) / 2, (p.z0 + p.z1) / 2, p, 16);
         if (t.d >= 12) {
           const log = { x0: p.x0, z0: p.z0, x1: p.x1, z1: p.z1, y0: p.y0 + rr * 0.8, y1: p.y1 + rr * 0.8, r: rr, cls };
-          colLogs.push(log);
+          colLogs.push(log); live.logs.push(log);
           const steps = Math.ceil(Math.hypot(p.x1 - p.x0, p.z1 - p.z0) / 8);
           for (let s2 = 0; s2 <= steps; s2++) { const f2 = s2 / steps; pushCol(logCells, p.x0 + (p.x1 - p.x0) * f2, p.z0 + (p.z1 - p.z0) * f2, log); }
         }
       }
-      if (t.d >= 12 && t.t < 30 && R.pieces.length === 1 && R.pieces[0].u0 === 0 && R.pieces[0].u1 === 1) { const q = R.pieces[0], rb = { t, x: (q.x0 + q.x1) / 2, z: (q.z0 + q.z1) / 2 }; t._blog = rb; pushCol(branchLogCells, rb.x, rb.z, rb, 16); }
+      if (t.d >= 12 && t.t < 30 && R.pieces.length === 1 && R.pieces[0].u0 === 0 && R.pieces[0].u1 === 1) { const q = R.pieces[0], rb = { t, x: (q.x0 + q.x1) / 2, z: (q.z0 + q.z1) / 2 }; t._blog = rb; pushCol(branchLogCells, rb.x, rb.z, rb, 16); if (t.t < 1) fimpItems.push({ b, t, rb }); }
       if (t.up && t.t < 70) {
         // the plate is what the root graph had inside the plate radius (the same radius as the pit it left), turned up with
         // the stem: a soil clump round the collar with the roots that tore out with it, broken off at its rim
         const soilI = t.soil ?? 0.6, pr = plateRadius(t.d, soilI) * 1.1, pf = 1 - t.t / 70, cyP = ground(t.x, t.z) + pr * 0.55 * pf + 0.1, th = plateThickness(t.d, soilI) * (0.7 + 0.5 * pf);
-        b.plate.add(along(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, dirx, 0, dirz, pr * (0.55 + 0.25 * pf), th, pr * (0.4 + 0.4 * pf)), 0.62 * vari, 0.52 * vari, 0.42 * vari);
+        b.plate.add(along(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, dirx, 0, dirz, pr * (0.55 + 0.25 * pf), th, pr * (0.4 + 0.4 * pf)), 0.62 * vari, 0.52 * vari, 0.42 * vari, 1, null, null, {});
         wadRoots(b.wad, t, t.x - dirx * 0.1, cyP, t.z - dirz * 0.1, dirx, dirz, pr, pf);
         pushCol(rootCells, t.x, t.z, { t, x: t.x, z: t.z, wad: { cx: t.x - dirx * 0.1, cy: cyP, cz: t.z - dirz * 0.1, dx: dirx, dz: dirz, pr, pf } }, 16); // near you, the same roots as a physical graph
         // the wad is a near-vertical soil wall: ellipsoid thin along the fall direction
-        addSolid(ellipsoid(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, pr * (0.7 + 0.3 * pf), pr * (0.5 + 0.5 * pf), th * 0.5, -dirz, dirx), pr);
+        addS(ellipsoid(t.x - dirx * 0.15, cyP, t.z - dirz * 0.15, pr * (0.7 + 0.3 * pf), pr * (0.5 + 0.5 * pf), th * 0.5, -dirz, dirx), pr);
       }
     }
   }
-  { // bake the distant-tree atlas from the grown variants, then place every live tree's impostor in its tile
-    const t0 = performance.now(), cells = bakeImpostors(impKeys);
-    for (const it of impItems) {
-      const c = cells.get(it.fkey), [sp, ci, shape] = it.fkey.split(':').map(Number), v = plantVariant(sp, ci, shape, 0), sx = v.hRep * (it.cr / v.crRep);
-      it.b.imp.add(trs(it.t.x, it.gy - 0.15, it.t.z, it.yaw, sx, it.h * c[4], sx), it.cv, it.cv, it.cv, it.t.d, it.bendAttr, it.wobAttr, null, c);
+  installPhase = 'impostors'; yield;
+  { // distant trees: impostors of the grown variants. The atlas is baked for every key seen so far; a patch with new ones
+    // rebakes it (the atlas height is fixed by the region's possible keys, so cells already placed keep their place)
+    const before = impKeysAll.size;
+    if (before !== impCells.size) {
+      const t0 = performance.now(), mats0 = impMats; impCells = staged ? bakeImpostors(impKeysAll, impCells.size ? impCells : null) : yield* bakeImpostorSteps(impKeysAll, impCells.size ? impCells : null, true);
+      if (impMats !== mats0) for (const m of impMeshes) { m.material = impMats.leaf; m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; }
+      W.impostors = { keys: impKeysAll.size, ms: Math.round(performance.now() - t0), growMs: bakeImpostors.growMs, atlas: [impAtlas.width, impAtlas.height] };
+      yield;
     }
-    W.impostors = { keys: impKeys.size, trees: impItems.length, ms: Math.round(performance.now() - t0), growMs: bakeImpostors.growMs, atlas: [impAtlas.width, impAtlas.height] };
+    { // fresh fallen trees: their crowns' cards (new variants baked into the atlas, a couple a slice)
+      const keys = new Map(); for (const it of fimpItems) { it.v = fallenVariant(it.t); keys.set(it.v.key, it.v); }
+      const t0 = performance.now(); let nf = 0; for (const _ of bakeFallenSteps(keys)) { installProg = { phase: 'fallen crowns', i: ++nf, n: keys.size }; installPhase = 'fallen crowns'; yield; }
+      installPhase = 'impostors';
+      if (fimpItems.length) W.fallenCards = { trees: fimpItems.length, keys: fimpCells.size, ms: Math.round(performance.now() - t0), atlas: [fimpAtlas.width, fimpAtlas.height] };
+      for (const it of fimpItems) { const c = fimpCells.get(it.v.key); if (c) it.b.fimp.add(fallenCardMatrix(it.t, c), 1, 1, 1, it.t.d, null, null, null, [c.col, c.row, it.rb.x, it.rb.z]); }
+    }
+    for (const it of impItems) {
+      const c = impCells.get(it.fkey), [sp, ci, shape] = it.fkey.split(':').map(Number), v = plantVariant(sp, ci, shape, 0), sx = v.hRep * (it.cr / v.crRep);
+      const R = it.t._prec, ref = { at: [it.t.x, it.t.z], get _alive() { return !!R.custom; }, parts: [ // its card is a picture of its own grown plant
+        { geo: R.v.barkGeo, mat: treeMats.bark, m: R.m, col: R.bc, bend: R.bend, wob: R.wob }, { geo: R.v.leafGeo, mat: isConifer(R.v.sp) ? treeMats.needle : treeMats.leaf, m: R.m, col: R.lc, bend: R.bend, wob: R.wob }] };
+      it.b.imp.add(trs(it.t.x, it.gy - 0.15, it.t.z, it.yaw, sx, it.h * c[4], sx), it.cv, it.cv, it.cv, it.t.d, it.bendAttr, it.wobAttr, ref, c);
+    }
   }
+  installPhase = 'tiles';
   for (let ti = 0; ti < B.length; ti++) {
+    if (ti) { installProg = { phase: 'tiles', i: ti, n: B.length }; yield; }
     const g = new THREE.Group(), b = B[ti];
-    { const m = b.plate.build(geos.plate, mats.soil); if (m) g.add(m); }
+    { const m = b.plate.build(geos.plate, mats.soil); if (m) { g.add(m); cardRecs(b.plate, geos.plate, mats.soil, live); } }
     g.userData.hi = []; g.userData.lo = [];
     if (b.wad.idx.length) { const gw = arraysGeo(b.wad); gw.setAttribute('aBase', new THREE.Float32BufferAttribute(b.wad.base, 2)); const m = new THREE.Mesh(gw, wadFarMat); m.castShadow = true; m.receiveShadow = true; g.add(m); g.userData.hi.push(m); }
-    for (const [batch, geo] of [[b.stumpLo, geos.stumpLo], [b.stumpHi, geos.stumpHi]]) { const m = batch.build(geo, mats.bark, { farMin: 12, form: true }); if (m) { g.add(m); g.userData.hi.push(m); } }
-    b.rk.forEach((rb, i) => { const hi = rb.build(rocks.big[i], rockMat); if (!hi) return; const lo = lodTwin(hi, rocks.bigLo[i], true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); });
-    {
-      for (const [batch, hiG, loG] of [[b.trunk, geos.trunk, geos.trunkLo], [b.piece, geos.piece, geos.pieceLo], [b.butt, geos.butt, geos.buttLo]]) {
-        const hi = batch.build(hiG, mats.bark, { farMin: 9, form: true });
-        if (hi) { const lo = lodTwin(hi, loG, true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); }
-      }
+    for (const [batch, geo] of [[b.stumpLo, geos.stumpLo], [b.stumpHi, geos.stumpHi]]) { const m = batch.build(geo, mats.bark, { farMin: 12, form: true }); if (m) { g.add(m); g.userData.hi.push(m); cardRecs(batch, geo, mats.bark, live); } }
+    b.rk.forEach((rb, i) => { const hi = rb.build(rocks.big[i], rockMat); if (!hi) return; const lo = lodTwin(hi, rocks.bigLo[i], true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); cardRecs(rb, rocks.big[i], rockMat, live); });
+    for (const [batch, hiG, loG] of [[b.trunk, geos.trunk, geos.trunkLo], [b.piece, geos.piece, geos.pieceLo], [b.butt, geos.butt, geos.buttLo]]) {
+      if (batch.items.length > 200) yield; // (a tile thick with logs: one batch a slice)
+      const hi = batch.build(hiG, mats.bark, { farMin: 9, form: true });
+      if (hi) { const lo = lodTwin(hi, loG, true); g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); cardRecs(batch, hiG, mats.bark, live); }
     }
     { // distant live trees: impostor cards (one draw for the tile, at every distance)
+      if (b.imp.items.length > 300) yield;
       const m = b.imp.build(geos.imp, impMats.leaf, { form: true, extra: ['aImp', (c) => [c[0], c[1], c[2], c[3]]] });
-      if (m) { m.customDepthMaterial = impMats.depth; g.add(m); }
+      if (m) { m.customDepthMaterial = impMats.depth; m.material.visible = foliageOn; g.add(m); impMeshes.push(m); cardRecs(b.imp, null, null, live); }
+      const f = b.fimp.build(geos.fimp, fimpMat, { cast: false, form: true, extra: ['aFimp', (c) => c] }); // (fresh fallen crowns, beyond their near meshes)
+      if (f) { f.boundingSphere.radius += 15; fimpMat.visible = foliageOn; g.add(f); }
     }
-    // crowns get a full and a reduced geometry sharing one instance buffer; the loop picks one by distance
     {
       const hi = b.live.build(geos.trunk, treeMats.farBark, { farMin: 9, form: true });
       if (hi) { const lo = lodTwin(hi, geos.trunkLo, true); hi.customDepthMaterial = lo.customDepthMaterial = treeMats.farBarkDepth; g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo); }
@@ -2807,56 +3746,77 @@ function buildWorld() {
       const lo = lodTwin(hi, loG, false); hi.customDepthMaterial = lo.customDepthMaterial = treeMats.farFolDepth;
       g.add(hi, lo); g.userData.hi.push(hi); g.userData.lo.push(lo);
     }
-    g.userData.cx = (ti % NT) * TILE - HALF + TILE / 2; g.userData.cz = Math.floor(ti / NT) * TILE - HALF + TILE / 2;
-    worldGroup.add(g); tiles.push(g);
+    g.userData.cx = (ti % NT) * TILE - HALF + TILE / 2 + ox; g.userData.cz = Math.floor(ti / NT) * TILE - HALF + TILE / 2 + oz;
+    group.add(g); tiles.push(g);
   }
-  for (const [k, a] of logCells) logCells.set(k, [...new Set(a)]);
-  applyCollide(); // a new world keeps the collision settings
-  setFoliage(foliageOn); // and the foliage setting (the impostor material is new)
-
-  // near-field scatter
-  if (near) for (const nb of Object.values(near.b)) nb.mesh.dispose?.();
-  const Q = settings.quality === 'high';
-  near = {
-    cells: new Map(), cx: Infinity, cz: Infinity,
-    nz: makeNoise2D(mulberry32(W.seed * 7 + 3)), nz2: makeNoise2D(mulberry32(W.seed * 7 + 4)),
-    b: {
-      shrub: new NearBatch(geos.shrub, mats.shrub, 9000), fern: new NearBatch(geos.fern, mats.fern, 9000),
-      grass: new NearBatch(geos.grass, mats.grass, Q ? 18000 : 11000), sedge: new NearBatch(geos.grass, mats.grass, 7000),
-      herb: new NearBatch(geos.herb, mats.shrub, 7000), litter: new NearBatch(geos.litter, mats.litter, 7000),
-      tleaf: new NearBatch(geos.tleaf, mats.shrub, 3000), tstem: new NearBatch(geos.tstem, mats.wood, 3000),
-      seedB: new NearBatch(geos.broadLo, mats.leaf, 4000), seedC: new NearBatch(geos.coneLo, mats.needle, 4000),
-      twig: new NearBatch(geos.twig, mats.wood, 5000), stick: new NearBatch(geos.stick, mats.wood, 4000), limb: new NearBatch(geos.limb, mats.wood, 2000, { cast: true }),
-      ...Object.fromEntries(rocks.small.map((gm, i) => [`rockS${i}`, new NearBatch(gm, rockMat, 2000)])),
-      ...Object.fromEntries(rocks.big.map((gm, i) => [`rockB${i}`, new NearBatch(gm, rockMat, 300, { cast: true })])),
-      roundS: new NearBatch(rocks.roundS, rockMat, 3000), roundB: new NearBatch(rocks.roundB, rockMat, 500, { cast: true }),
-    },
-  };
-  for (const nb of Object.values(near.b)) worldGroup.add(nb.mesh);
+  for (const [k, a] of logCells) if (a.length > 1) logCells.set(k, [...new Set(a)]);
+  // nothing in a patch's meshes moves (logs that come alive hide their instance and draw elsewhere): their world matrices are
+  // set once here, and the renderer's walk over the scene skips the whole patch (it was a quarter of the frame with nine)
+  group.updateMatrixWorld(true); group.traverse((o) => { o.matrixAutoUpdate = false; o.matrixWorldAutoUpdate = false; });
+  installPhase = 'fields';
+  for (const w of Object.values(fieldWins)) { for (const _ of w.fillPatchSteps(P)) yield; } // (the textures' copy of this patch's ground, a strip a slice)
+  if (staged) { for (const L of group.children) L.userData.hold = true; revealQueue.push(...group.children); } // shown a few a frame (each first draw uploads its buffers)
+  worldGroup.add(group);
+  patchLive.set(pkey(P.pi, P.pj), live);
+  live.ms = Math.round(performance.now() - tStart);
+  if (near && Math.hypot(Math.max(0, Math.abs(player.x - ox) - HALF), Math.max(0, Math.abs(player.z - oz) - HALF)) < 130) near.cx = Infinity; // ground cover reaches 110 m: refilled if this patch is within it
+  if (skirtMesh) buildSkirt();
 }
 
+// Low-resolution land beyond the installed patches (the terrain before erosion), so the edge of what is made dissolves
+// into haze instead of ending at a cliff. 16 m cells over the 5×5 patches about the one you are in, rebuilt when a patch
+// is installed or you change patch.
+// A patch you have left far behind goes out again: its meshes (the GPU's copies too), collision, cell entries and log pieces.
+// The generator's record stays: the patch is reinstalled from it if you come back (its deadfall is kept), and patches made
+// later are fitted to it.
+function uninstallPatch(k) {
+  const L = patchLive.get(k); if (!L) return;
+  patchLive.delete(k); worldGroup.remove(L.group);
+  for (const r of L.cards) cards.remove(r);
+  const meshes = new Set(), baseGeo = new Set([...Object.values(geos), ...Object.values(rockGeos).flatMap((r) => Object.values(r))]);
+  L.group.traverse((o) => { if (!o.isMesh) return; meshes.add(o); if (o.isInstancedMesh) o.dispose(); if (o.geometry && !o.geometry.userData.shared && !baseGeo.has(o.geometry)) o.geometry.dispose(); });
+  const gs = new Set(L.group.children); tiles = tiles.filter((t) => !gs.has(t)); for (let i = revealQueue.length - 1; i >= 0; i--) if (gs.has(revealQueue[i])) revealQueue.splice(i, 1); impMeshes = impMeshes.filter((m) => !meshes.has(m));
+  const drop = new Map(); // map -> key -> items of this patch
+  for (let i = 0; i < L.cells.length; i += 3) { const [M, key, it] = [L.cells[i], L.cells[i + 1], L.cells[i + 2]]; let m = drop.get(M); if (!m) drop.set(M, (m = new Map())); let st = m.get(key); if (!st) m.set(key, (st = new Set())); st.add(it); }
+  for (const [M, m] of drop) for (const [key, st] of m) { const a = M.get(key); if (!a) continue; const b = a.filter((it) => !st.has(it)); if (b.length) M.set(key, b); else M.delete(key); }
+  for (const o of L.solids) removeSolid(o);
+  const ps = new Set(L.pieces); for (const p of L.pieces) { for (const so of p._solids) removeSolid(so); p._solids = []; }
+  for (const [tk, T] of solidTiles) { T.pieces = T.pieces.filter((p) => !ps.has(p)); if (!T.pieces.length) solidTiles.delete(tk); }
+  const ls = new Set(L.logs); colLogs = colLogs.filter((l) => !ls.has(l));
+  for (const t of L.P.trees) { t._prec = undefined; t._blog = undefined; if (t.rest) for (const p of t.rest.pieces) { p._inst = undefined; p._mat = undefined; p._solArgs = undefined; } } // (rebuilt on reinstall)
+  if (near) near.cx = Infinity; if (skirtMesh) buildSkirt();
+}
+
+// A patch two or more away from yours keeps only what its successors are fitted to and its 2 m fields (about 3.5 MB of the
+// 25–60 MB a made, installed patch holds); coming back, it is made again in the worker, identically.
+function reducePatch(P) {
+  P.pred = predRecord(P); P.reduced = true;
+  for (const k of ['trees', 'HF', 'deadfall', 'stats']) P[k] = null;
+  if (patchHit === P) patchHit = null;
+}
+
+const skirtH = new Map();
 function buildSkirt() {
-  // Low-resolution land beyond the simulated square, so the world edge dissolves into haze instead of ending at a cliff.
-  const R0 = HALF, R1 = 1100, rings = 22, seg = 96, nz = makeNoise2D(mulberry32(W.seed + 404));
-  const pos = [], idx = [];
-  for (let r = 0; r <= rings; r++) for (let s = 0; s < seg; s++) {
-    const a = (s / seg) * Math.PI * 2, f = r / rings, rad = R0 * 1.0 + (R1 - R0) * f * f;
-    const sq = Math.max(Math.abs(Math.cos(a)), Math.abs(Math.sin(a)));
-    const rr = r === 0 ? R0 - 2 : rad, x = (Math.cos(a) / sq) * rr, z = (Math.sin(a) / sq) * rr;
-    const ex = clamp(x, -HALF, HALF), ez = clamp(z, -HALF, HALF);
-    const h0 = sampleGrid(W.H, N, ex, ez), far = clamp((Math.hypot(x - ex, z - ez)) / 300, 0, 1);
-    const y = lerp(h0, W.hmax * 0.4, far * 0.6) + nz(x / 260, z / 260) * 30 * far + nz(x / 70, z / 70) * 4 * Math.min(1, far * 3) - (r === 0 ? 0.3 : 0);
-    pos.push(x, y, z);
+  if (skirtMesh) { skirtMesh.parent?.remove(skirtMesh); }
+  const c = 16, ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD), n = (5 * WORLD) / c, x0 = (ci - 2) * WORLD - HALF, z0 = (cj - 2) * WORLD - HALF;
+  if (!buildSkirt.pos || buildSkirt.at !== `${ci},${cj}`) { // heights (the terrain before erosion) only when the centre patch changes, and each vertex's only once (kept by grid index)
+    const pos = new Float32Array((n + 1) * (n + 1) * 3), H = skirtH;
+    for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) {
+      const x = x0 + i * c, z = z0 + j * c, k = (j * (n + 1) + i) * 3, key = Math.round((x + HALF) / c) * 1048576 + Math.round((z + HALF) / c);
+      let h = H.get(key); if (h === undefined) { h = (rawH ? farGround(x, z) : 0) - 0.4; H.set(key, h); }
+      pos[k] = x; pos[k + 1] = h; pos[k + 2] = z;
+    }
+    if (H.size > 200000) H.clear(); // (a long walk: start over)
+    buildSkirt.pos = pos; buildSkirt.at = `${ci},${cj}`;
   }
-  for (let r = 0; r < rings; r++) for (let s = 0; s < seg; s++) {
-    const a = r * seg + s, b = r * seg + ((s + 1) % seg), c = a + seg, d = b + seg;
-    idx.push(a, b, c, b, d, c);
+  const pos = buildSkirt.pos, idx = [];
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    if (liveAt(x0 + (i + 0.5) * c, z0 + (j + 0.5) * c)) continue;
+    const a = j * (n + 1) + i, b = a + 1, cc = a + n + 1, d = cc + 1; idx.push(a, cc, b, b, cc, d);
   }
-  const g = new THREE.BufferGeometry();
-  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setIndex(idx); g.computeVertexNormals();
-  if (g.attributes.normal.getY(seg * 2) < 0) { for (let i = 0; i < idx.length; i += 3) { const t = idx[i + 1]; idx[i + 1] = idx[i + 2]; idx[i + 2] = t; } g.setIndex(idx); g.computeVertexNormals(); }
-  return new THREE.Mesh(g, terrainMat);
+  const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setIndex(idx);
+  if (!buildSkirt.nor || buildSkirt.norAt !== buildSkirt.at) { g.computeVertexNormals(); buildSkirt.nor = g.attributes.normal; buildSkirt.norAt = buildSkirt.at; } else g.setAttribute('normal', buildSkirt.nor);
+  skirtMesh = new THREE.Mesh(g, terrainMat); skirtMesh.userData.at = [ci, cj]; worldGroup.add(skirtMesh);
 }
 
 // ---------------------------------------------------------------- near-field ground cover (deterministic per 8 m cell)
@@ -2864,9 +3824,9 @@ function rockBatch(type, v) { if (type === 'rockS') return near.b[`rockS${Math.f
 const NC = 8;
 function fieldAt(x, z) {
   return {
-    L: sampleGrid(W.light, W.LN, x, z), wet: sampleGrid(W.wet, N, x, z), m: sampleGrid(W.moist, N, x, z),
-    s: sampleGrid(W.stream, N, x, z), rk: sampleGrid(W.rock, N, x, z), sl: sampleGrid(W.slope, N, x, z),
-    con: sampleGrid(W.conShare, W.LN, x, z), soil: sampleGrid(W.soil, N, x, z),
+    L: fld('light', x, z), wet: fld('wet', x, z), m: fld('moist', x, z),
+    s: fld('stream', x, z), rk: fld('rock', x, z), sl: fld('slope', x, z),
+    con: fld('conShare', x, z), soil: fld('soil', x, z),
   };
 }
 function genCell(ci, cj) {
@@ -2879,7 +3839,7 @@ function genCell(ci, cj) {
   const dry = 1 - f.m, open = 1 - f.s;
   const pois = (lam) => { let L = Math.exp(-lam), k = 0, p = 1; do { k++; p *= r(); } while (p > L); return k - 1; };
   const rnd = () => [x0 + r() * NC, z0 + r() * NC];
-  const Lat = (x, z) => sampleGrid(W.light, W.LN, x, z);
+  const Lat = (x, z) => fld('light', x, z);
   // tall shrubs (1.5–4 m): gap edges and moderately open ground, clonal patches; a few shade-tolerant ones under canopy
   const nTall = pois((0.25 + 4.5 * smoothstep(0.06, 0.45, f.L)) * clump2 * clump2 * 1.8 * (0.4 + 0.9 * f.m) * open * (1 - 0.85 * f.rk));
   for (let k = 0; k < nTall; k++) { const [x, z] = rnd(); const h = 1.5 + 2.5 * r() * (0.5 + Lat(x, z)); items.push(['tall', x, z, r() * 6.28, h * (0.55 + 0.3 * r()), h, 0.8 + 0.3 * r(), r()]); }
@@ -2920,13 +3880,13 @@ function genCell(ci, cj) {
   for (let k = 0; k < nRock; k++) { const [x, z] = rnd(); const big = r() < 0.06 + 0.15 * f.rk; const s = big ? 0.6 + 1.6 * r() : 0.07 + 0.3 * r() * r(); items.push([big ? 'rockB' : 'rockS', x, z, r() * 6.28, s, s, 0.85 + 0.25 * r(), r()]); }
   // scree: frost- and gravity-shed fragments collect below rocky ground, on moderate slopes
   {
-    const hx = sampleGrid(W.H, N, x0 + 6, z0 + 4) - sampleGrid(W.H, N, x0 + 2, z0 + 4), hz = sampleGrid(W.H, N, x0 + 4, z0 + 6) - sampleGrid(W.H, N, x0 + 4, z0 + 2);
-    const gm = Math.hypot(hx, hz) + 1e-6, upRock = Math.max(sampleGrid(W.rock, N, x0 + 4 + (hx / gm) * 10, z0 + 4 + (hz / gm) * 10), sampleGrid(W.rock, N, x0 + 4 + (hx / gm) * 20, z0 + 4 + (hz / gm) * 20));
+    const hx = fld('H', x0 + 6, z0 + 4) - fld('H', x0 + 2, z0 + 4), hz = fld('H', x0 + 4, z0 + 6) - fld('H', x0 + 4, z0 + 2);
+    const gm = Math.hypot(hx, hz) + 1e-6, upRock = Math.max(fld('rock', x0 + 4 + (hx / gm) * 10, z0 + 4 + (hz / gm) * 10), fld('rock', x0 + 4 + (hx / gm) * 20, z0 + 4 + (hz / gm) * 20));
     const nScree = pois(14 * smoothstep(0.3, 0.8, upRock) * smoothstep(0.12, 0.35, f.sl) * (1 - 0.5 * f.rk) * (1 - f.s));
     for (let k = 0; k < nScree; k++) { const [x, z] = rnd(); const s = 0.08 + 0.45 * r() * r(); items.push(['rockS', x, z, r() * 6.28, s, s, 0.8 + 0.3 * r(), r()]); }
   }
   const nCob = pois(9 * smoothstep(0.35, 0.85, f.s));
-  for (let k = 0; k < nCob; k++) { const [x, z] = rnd(); if (sampleGrid(W.stream, N, x, z) < 0.3) continue; const big = r() < 0.08; const s = big ? 0.4 + 0.6 * r() : 0.06 + 0.18 * r(); items.push([big ? 'roundB' : 'roundS', x, z, r() * 6.28, s, s, 0.85 + 0.25 * r(), r()]); }
+  for (let k = 0; k < nCob; k++) { const [x, z] = rnd(); if (fld('stream', x, z) < 0.3) continue; const big = r() < 0.08; const s = big ? 0.4 + 0.6 * r() : 0.06 + 0.18 * r(); items.push([big ? 'roundB' : 'roundS', x, z, r() * 6.28, s, s, 0.85 + 0.25 * r(), r()]); }
   return items;
 }
 const _n = new THREE.Vector3(), _t = new THREE.Vector3(), _b = new THREE.Vector3();
@@ -2936,6 +3896,7 @@ function onGround(x, y, z, yaw, s) { // a flat item lying on the local slope
   _m.makeBasis(_t.multiplyScalar(s), _n.multiplyScalar(s), _b.multiplyScalar(s)); _m.setPosition(x, y, z); return _m;
 }
 function refreshNear(px, pz, force = false) {
+  if (force) logSolidsNear(); // (a jump: the collision about where you land, before the first step)
   const due = force || Math.hypot(px - near.cx, pz - near.cz) >= 6;
   if (force || !due) refreshPlants(px, pz, force); // never both refreshes in one frame: the trees catch up next frame
   rootWork(force ? Infinity : 1.5);
@@ -2946,9 +3907,9 @@ function refreshNear(px, pz, force = false) {
   const RAD = { tall: 85, scree: 70, shrub: 75, fern: 60, grass: Q ? 45 : 32, sedge: 34, herb: 30, litter: 26, seedB: 40, seedC: 40, twig: 30, stick: 45, limb: 60, rockS: 70, rockB: 110, roundS: 60, roundB: 90 };
   const maxR = 110, c0 = Math.floor((px - maxR + HALF) / NC), c1 = Math.floor((px + maxR + HALF) / NC), r0 = Math.floor((pz - maxR + HALF) / NC), r1 = Math.floor((pz + maxR + HALF) / NC);
   const keep = new Set();
-  for (let cj = Math.max(0, r0); cj <= Math.min(WORLD / NC - 1, r1); cj++) for (let ci = Math.max(0, c0); ci <= Math.min(WORLD / NC - 1, c1); ci++) {
+  for (let cj = r0; cj <= r1; cj++) for (let ci = c0; ci <= c1; ci++) {
     const cx = ci * NC - HALF + NC / 2, cz = cj * NC - HALF + NC / 2, d = Math.hypot(cx - px, cz - pz);
-    if (d > maxR + 6) continue;
+    if (d > maxR + 6 || !liveAt(cx, cz)) continue; // (ground cover only where its patch is installed: it reads the patch's logs)
     const key = ci * 4096 + cj; keep.add(key);
     let items = near.cells.get(key); if (!items) { items = genCell(ci, cj); near.cells.set(key, items); }
     for (const it of items) {
@@ -3029,6 +3990,7 @@ function buildGymExtras(rocks) {
   });
 }
 function gymCell(ci, cj) { // a little grass and litter, plus captured near-field items in this cell
+  if (W.lod) return []; // (the LOD line: bare ground)
   const r = mulberry32(hash3(ci, cj, 5)), items = [], x0 = ci * NC - HALF, z0 = cj * NC - HALF;
   for (let k = 0; k < 26; k++) { const s = 0.2 + 0.3 * r(); items.push(['grass', x0 + r() * NC, z0 + r() * NC, r() * 6.28, s * 1.6, s, 0.8 + 0.3 * r(), r()]); }
   for (let k = 0; k < 8; k++) { const s = 0.35 + 0.5 * r(); items.push(['litter', x0 + r() * NC, z0 + r() * NC, r() * 6.28, s, s, 0.8 + 0.35 * r(), r()]); }
@@ -3036,14 +3998,16 @@ function gymCell(ci, cj) { // a little grass and litter, plus captured near-fiel
   return items;
 }
 function goStation(i) {
+  if (W.lod) { const t = W.trees[0]; player.x = t.x - 20; player.z = t.z + 6; player.yaw = -Math.PI / 2; player.pitch = -0.02; showStation(); return; } // (the LOD line: start off its first tree, looking along it)
   const n = W.gym.stations.length; gymAt = ((i % n) + n) % n;
   const [x, z] = gymToWorld(gymAt, 0, -4);
   player.x = x; player.z = z; player.yaw = 0; player.pitch = W.gym.stations[gymAt].pitch ?? -0.12;
   refreshNear(x, z, true); resetRig(); showStation();
 }
-function showStation() { const s = W.gym.stations[gymAt]; $('hudWorld').textContent = `Gym ${gymAt + 1}/${W.gym.stations.length} · ${s.name}`; $('hudHere').textContent = gymStatus(); }
+function showStation() { if (W.lod) { $('hudWorld').textContent = `LOD line · ${W.trees.length} trees`; $('hudHere').textContent = 'every species at two sizes, along x'; return; }
+ const s = W.gym.stations[gymAt]; $('hudWorld').textContent = `Gym ${gymAt + 1}/${W.gym.stations.length} · ${s.name}`; $('hudHere').textContent = gymStatus(); }
 const gymProgress = () => { const [, oz] = stationOrigin(gymAt); return oz - player.z; };
-function gymStatus() { const s = W.gym.stations[gymAt]; return `intended: ${s.plan || '—'} · [ ] or ◀ ▶ to change, R or ↺ to restart`; }
+function gymStatus() { if (W.lod) return 'every species at two sizes, along x'; const s = W.gym.stations[gymAt]; return `intended: ${s.plan || '—'} · [ ] or ◀ ▶ to change, R or ↺ to restart`; }
 // How deep the body is in any gym solid: each of its capsules (sampled along) against the exact boxes and the rails.
 const _gp = new THREE.Vector3();
 function gymPen() {
@@ -3116,7 +4080,7 @@ function captureSpot(R = 5) {
   const n = 2 * Math.round(R / 0.5) + 1, h = [];
   for (let b = 0; b < n; b++) for (let a = 0; a < n; a++) { const x = (a - (n - 1) / 2) * 0.5, f = (b - (n - 1) / 2) * 0.5; h.push(q(ground(px + x * Rt[0] + f * F[0], pz + x * Rt[1] + f * F[1]) - g0)); }
   feats.push({ grid: { step: 0.5, n, h } });
-  for (const t of W.trees) {
+  for (const t of patchAt(px, pz)?.trees || []) {
     if (t.st === 2 && t.rest) for (const p of t.rest.pieces) {
       if (W.gym && t.gym === undefined) continue;
       // keep the part of the piece within R + 2 m of you
@@ -3196,10 +4160,10 @@ let solidsAll = null, solidsRock = null, colTrunksAll = null, saplingAll = null;
 // one 8 m cell, and every point query used to scan them all. Each solid is listed in the 1 m cells its footprint
 // touches (a capsule within its radius along its length; a rock or box by its bounding box, padded 0.5 m).
 let fine = null, fineAll = null, fineRock = null; const NO_FINE = new Map(), NO_LIST = [];
-const ckey1 = (x, z) => Math.floor(x + HALF) * 4096 + Math.floor(z + HALF);
+const ckey1 = (x, z) => Math.floor(x + HALF) * 1048576 + Math.floor(z + HALF); // (1 m cells: a wide multiplier, so keys stay distinct kilometres out)
 const solidsAt = (x, z) => fine.get(ckey1(x, z)) || NO_LIST;
 function fineKeys(o) {
-  const keys = new Set(), box = (x0, z0, x1, z1) => { for (let i = Math.floor(x0 + HALF); i <= Math.floor(x1 + HALF); i++) for (let j = Math.floor(z0 + HALF); j <= Math.floor(z1 + HALF); j++) keys.add(i * 4096 + j); };
+  const keys = new Set(), box = (x0, z0, x1, z1) => { for (let i = Math.floor(x0 + HALF); i <= Math.floor(x1 + HALF); i++) for (let j = Math.floor(z0 + HALF); j <= Math.floor(z1 + HALF); j++) keys.add(i * 1048576 + j); };
   if (o.kind === 'mesh' || o.kind === 'box') box(o.x0 - 0.5, o.z0 - 0.5, o.x1 + 0.5, o.z1 + 0.5);
   else if (o.kind === 'ell') { const m = Math.max(o.ax, o.az) + 0.1; box(o.x - m, o.z - m, o.x + m, o.z + m); }
   else if (o.x0 !== undefined) {
@@ -3211,6 +4175,23 @@ function fineKeys(o) {
 const isPlantSolid = (o) => o.kind === 'log' || o.stump;
 let saplingCells = null; // small simulated trees (dbh < 8 cm): stems to walk around, crowns to push
 const ckey8 = (x, z) => Math.floor((x + HALF) / 8) * 4096 + Math.floor((z + HALF) / 8);
+// Log collision is built only near you: thousands of short segments per patch, held for nine patches, were most of a
+// patch's memory. Pieces are listed by 64 m tile (by their midpoint); twice a second, tiles within SOLID_ON of you build
+// their pieces' solids and tiles beyond SOLID_OFF drop them (a piece that has come alive as a free object has its own).
+const SOLID_ON = 100, SOLID_OFF = 170, solidTiles = new Map();
+function solidTileOf(x, z) { const i = Math.floor((x + HALF) / 64), j = Math.floor((z + HALF) / 64), k = i * 4096 + j; let T = solidTiles.get(k); if (!T) solidTiles.set(k, (T = { cx: i * 64 - HALF + 32, cz: j * 64 - HALF + 32, pieces: [], on: false })); return T; }
+function logSolidsNear() {
+  for (const T of solidTiles.values()) {
+    const d = Math.hypot(Math.max(0, Math.abs(T.cx - player.x) - 32), Math.max(0, Math.abs(T.cz - player.z) - 32));
+    if (!T.on && d < SOLID_ON) {
+      T.on = true;
+      for (const p of T.pieces) { if (p._solids.length || p._alive) continue; solidSink = []; logSolids(...p._solArgs); p._solids = solidSink; solidSink = null; for (const so of p._solids) so.logPiece = p; }
+    } else if (T.on && d > SOLID_OFF) {
+      T.on = false;
+      for (const p of T.pieces) if (!p._alive && p._free === undefined) { for (const so of p._solids) removeSolid(so); p._solids = []; }
+    }
+  }
+}
 // A fallen stem as collision: a chain of short segments following exactly what the bark shader draws for it
 // (straight axis + sinuosity wobble, lathe-profile taper, vertically slumped cross-section). Short segments also
 // register in every grid cell the log crosses.
@@ -3233,7 +4214,7 @@ function logSolids(bx, y0, bz, tx, y1, tz, sx, sz, wob, prof = trunkProfile) {
   }
 }
 // A box as an exact solid (the gym's): at any (x, z) it fills one span of height, [lo, hi] (topOf returns hi and leaves lo in
-// logUnder/logBottom, as a stem's underside), so what is under a roof is free space, not the inside of a wall.
+// LOGU[0]/LOGU[1], as a stem's underside), so what is under a roof is free space, not the inside of a wall.
 function boxSolid(b) {
   const R = trs(b.x, b.y, b.z, b.yaw * DEG, 1, 1, 1, b.pitch * DEG, b.roll * DEG).clone(), inv = R.clone().invert(), hw = b.size[0] / 2, h = b.size[1], hl = b.size[2] / 2;
   const o = { kind: 'box', x: b.x, z: b.z, e: Float64Array.from(inv.elements), r: Float64Array.from(R.elements), hw, h, hl, x0: Infinity, x1: -Infinity, z0: Infinity, z1: -Infinity, y0: Infinity, y1: -Infinity };
@@ -3254,16 +4235,17 @@ function addSolid(o, r) {
   if (solidSink) solidSink.push(o);
   const maps = isPlantSolid(o) ? [solidsAll] : [solidsAll, solidsRock]; // the rock-only map leaves plant matter out
   o._fk = fineKeys(o); for (const F of isPlantSolid(o) ? [fineAll] : [fineAll, fineRock]) for (const k of o._fk) { let a = F.get(k); if (!a) F.set(k, (a = [])); a.push(o); }
+  o._ck = [];
   if (o.kind === 'mesh' || o.kind === 'box') { // every 8 m cell the world box touches
     for (let ci = Math.floor((o.x0 + HALF) / 8); ci <= Math.floor((o.x1 + HALF) / 8); ci++)
       for (let cj = Math.floor((o.z0 + HALF) / 8); cj <= Math.floor((o.z1 + HALF) / 8); cj++) {
-        const k = ci * 4096 + cj; for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
+        const k = ci * 4096 + cj; o._ck.push(k); for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
       }
     return;
   }
   const seen = new Set();
   for (const [ox, oz] of [[0, 0], [r, 0], [-r, 0], [0, r], [0, -r], [r, r], [-r, -r], [r, -r], [-r, r]]) {
-    const k = ckey8(o.x + ox, o.z + oz); if (seen.has(k)) continue; seen.add(k);
+    const k = ckey8(o.x + ox, o.z + oz); if (seen.has(k)) continue; seen.add(k); o._ck.push(k);
     for (const M of maps) { let a = M.get(k); if (!a) M.set(k, (a = [])); a.push(o); }
   }
 }
@@ -3316,7 +4298,7 @@ function meshSolid(geo, matrix, x, z) {
   return { kind: 'mesh', x, z, geo, e: matrix.elements.slice(), tf: null, x0: bb.min.x, x1: bb.max.x, z0: bb.min.z, z1: bb.max.z };
 }
 function topOf(o, x, z) {
-  if (o.kind === 'box') { if (x < o.x0 || x > o.x1 || z < o.z0 || z > o.z1) return -Infinity; const sp = boxSpan(o, x, z); if (!sp) return -Infinity; logUnder = logBottom = sp[0]; return sp[1]; }
+  if (o.kind === 'box') { if (x < o.x0 || x > o.x1 || z < o.z0 || z > o.z1) return -Infinity; const sp = boxSpan(o, x, z); if (!sp) return -Infinity; LOGU[0] = LOGU[1] = sp[0]; return sp[1]; }
   if (o.kind === 'mesh') {
     if (x < o.x0 || x > o.x1 || z < o.z0 || z > o.z1) return -Infinity;
     return sampleTop(o.tf || (o.tf = topField(o.geo, o.e)), x, z);
@@ -3332,7 +4314,7 @@ function topOf(o, x, z) {
   if (o.r0 === undefined) return d < o.r ? lerp(o.ya0, o.ya1, t) + Math.sqrt(o.r * o.r - d * d) : -Infinity;
   const rx = lerp(o.r0, o.r1, t); if (d >= rx) return -Infinity; // tapered, slumped (elliptical) section
   const yc = lerp(o.ya0, o.ya1, t), dz = lerp(o.rz0, o.rz1, t) * Math.sqrt(1 - (d / rx) ** 2);
-  logUnder = yc - dz; logBottom = yc - lerp(o.rz0, o.rz1, t);
+  LOGU[0] = yc - dz; LOGU[1] = yc - lerp(o.rz0, o.rz1, t);
   return yc + dz;
 }
 const BRANCH_R = { twig: 0.012, stick: 0.022, limb: 0.032 }; // radius as a fraction of length (matches crookedGeo)
@@ -3386,9 +4368,9 @@ function nearRockSolid(it) { // near-field rock item -> mesh solid, using exactl
   const [type, x, z, yaw, a, , , v] = it, nb = rockBatch(type, v), gy = ground(x, z);
   return meshSolid(nb.mesh.geometry, trs(x, gy - a * 0.25, z, yaw, a * (0.8 + 0.5 * v), a, a * (1.2 - 0.4 * v), (v - 0.5) * 0.3, 0), x, z);
 }
-function rockSupport(x, z) { // ground and the static solids registered so far (outcrops, when deadfall settles)
+function rockSupport(x, z) { // ground and the static rock registered so far (outcrops, when deadfall settles)
   let y = ground(x, z);
-  const list = solidsAt(x, z);
+  const list = fineRock?.get(ckey1(x, z));
   if (list) for (const o of list) { const t = topOf(o, x, z); if (t > y) y = t; }
   return y;
 }
@@ -3397,13 +4379,13 @@ function rockSupport(x, z) { // ground and the static solids registered so far (
 // `supportRef` is the height of the feet the query is for (set once per movement step); a stem resting near the ground
 // always counts, so lookups a little uphill of the feet still see logs lying there.
 const DUCK_MIN = 1.0; // lowest head-top height (above the feet) a stooped, knee-bent walk reaches; below it, hands and knees
-let supportRef = Infinity, logUnder = 0, logBottom = 0; // logUnder: a stem's underside at the point asked; logBottom: its lowest, under its axis
+let supportRef = Infinity; const LOGU = new Float64Array(2); // [0]: a stem's underside at the point asked; [1]: its lowest, under its axis (in a typed array: written on every support query, and a plain module variable holding a fraction allocates each time)
 let supKind = 'soil', footKind = 'soil'; // what the last supportAt / footSupport stood on: soil, rock or wood
 function supportAt(x, z) {
   let y = ground(x, z), kind = 'soil';
   const list = solidsAt(x, z);
   const clear = Math.max(supportRef, y) + CLEAR4; // y is the ground here; a stem with more headroom under it than that is passed beneath
-  if (list) for (const o of list) { logUnder = -Infinity; const t = topOf(o, x, z); if (t > y && logUnder < clear) { y = t; kind = o.kind === 'log' ? 'wood' : o.kind === 'ell' ? 'soil' : 'rock'; } }
+  if (list) for (const o of list) { LOGU[0] = -Infinity; const t = topOf(o, x, z); if (t > y && LOGU[0] < clear) { y = t; kind = o.kind === 'log' ? 'wood' : o.kind === 'ell' ? 'soil' : 'rock'; } }
   const ci = Math.floor((x + HALF) / NC), cj = Math.floor((z + HALF) / NC);
   for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { // big near-field rocks can overhang their cell
     const items = near?.cells.get((ci + di) * 4096 + cj + dj); if (!items) continue;
@@ -3423,8 +4405,8 @@ function ceilingAt(x, z, feet, along) {
   for (const o of list) {
     if (!(o.kind === 'log' && o.r0 !== undefined) && o.kind !== 'box') continue;
     if (along && o.kind === 'log') { const vx = o.x1 - o.x0, vz = o.z1 - o.z0, l = Math.hypot(vx, vz) || 1; if (Math.abs(vx * along[0] + vz * along[1]) / l > 0.85 && Math.abs(o.ya1 - o.ya0) / l > 0.3) continue; }
-    logUnder = -Infinity; if (topOf(o, x, z) === -Infinity) continue;
-    if (logBottom > feet + CLEAR4 && logUnder < c) c = logUnder; // a stem lower than crawling height is something to go over
+    LOGU[0] = -Infinity; if (topOf(o, x, z) === -Infinity) continue;
+    if (LOGU[1] > feet + CLEAR4 && LOGU[0] < c) c = LOGU[0]; // a stem lower than crawling height is something to go over
   }
   if (body.plan) for (const g of body.plan.ceil) { // stiff plant segments overhead (planScan): their underside where they pass over (x, z)
     const vx = g.B[0] - g.A[0], vz = g.B[2] - g.A[2], l2 = vx * vx + vz * vz, t = l2 > 1e-8 ? clamp(((x - g.A[0]) * vx + (z - g.A[2]) * vz) / l2, 0, 1) : 0;
@@ -3449,7 +4431,7 @@ function footSupport(x, z) { // the highest footing under a foot-sized ring (and
   return y;
 }
 const feetAt = (x, z) => footSupport(x, z);
-const slopeAt = (x, z) => Math.hypot(sampleGrid(W.H, N, x + 1, z) - sampleGrid(W.H, N, x - 1, z), sampleGrid(W.H, N, x, z + 1) - sampleGrid(W.H, N, x, z - 1)) / 2;
+const slopeAt = (x, z) => Math.hypot(fld('H', x + 1, z) - fld('H', x - 1, z), fld('H', x, z + 1) - fld('H', x, z - 1)) / 2;
 const supportGrad = (x, z, e = 0.15) => Math.hypot(supportAt(x + e, z) - supportAt(x - e, z), supportAt(x, z + e) - supportAt(x, z - e)) / (2 * e);
 function trunkHit(x, z, px, pz) { for (const t of nearbyTrunks(x, z)) { const d = Math.hypot(t.x - x, t.z - z); if (d < t.r && !(px !== undefined && d > Math.hypot(t.x - px, t.z - pz) + 1e-4)) return true; } return false; } // (from (px, pz): a move further out of a trunk you are already inside is not a hit, so you can always ease out)
 function blockedAt(x, z) { return trunkHit(x, z) || footSupport(x, z) - ground(x, z) > SCRAMBLE; }
@@ -3517,26 +4499,29 @@ function resetRig(feetY) { // stand at the player's x, z: on the ground (not a s
 // through in the next 1.6 m is asked how hard it would have to be pushed to clear the body (the modal model's compliance at
 // that point, through every branch to its anchor). What gives under an easy push (PUSH_OK) is walked through and bends;
 // what does not is an obstacle: overhead (its underside above 1.2 m) it is ducked under, otherwise it is stepped round.
+// The give is the structure's static compliance at that point (ST.compliance) in series with the body part's own; what
+// the legs would meet (under 0.6 m) is judged by what the legs push with (PART_F), so a root or stiff stem low down is
+// stepped on, over or round, not walked through.
 // Nothing found: the push-back stops you, as before.
 const PUSH_OK = 150, PLAN_R = 0.26, PLAN_AHEAD = 1.6;
 function planScan(px, pz, ux, uz) {
   const feet = rig.feet, out = { ceil: [], side: [], push: 0, stiff: 0 }, ex = ux * PLAN_AHEAD, ez = uz * PLAN_AHEAD;
   const bx0 = Math.min(px, px + ex) - 0.6, bx1 = Math.max(px, px + ex) + 0.6, bz0 = Math.min(pz, pz + ez) - 0.6, bz1 = Math.max(pz, pz + ez) + 0.6, y0 = feet + 0.1, y1 = feet + 2.0;
   const q = new THREE.Quaternion(), v = new THREE.Vector3();
-  for (const o of modal.owners) {
-    const md = o.md; if (!md || !o.ph) continue; const M = md.M, X = md.X, ws = ownerWs(o), n = Math.min(M.n, ws.length / 7);
-    for (let i = 0; i < n; i++) {
-      if (M.nodeB[i] < 0) continue; const k = i * 7, r = ws[k + 6];
-      const A = [X.a2[i * 3], X.a2[i * 3 + 1], X.a2[i * 3 + 2]];
-      q.set(X.q[i * 4], X.q[i * 4 + 1], X.q[i * 4 + 2], X.q[i * 4 + 3]); v.set(ws[k + 3] - ws[k], ws[k + 4] - ws[k + 1], ws[k + 5] - ws[k + 2]).applyQuaternion(q);
-      const B = [A[0] + v.x, A[1] + v.y, A[2] + v.z];
+  const seg = new Float64Array(7), dir = [-uz, 0, ux]; // the push to clear the body is across the way (either side: the softer)
+  for (const o of modal.owners) for (const pt of o.md?.parts || []) {
+    const md = o.md, S = pt.S; if (!S || !o.ph || S.rigid) continue;
+    if (S.bb && (bx1 < S.bb[0] - 1 || bx0 > S.bb[1] + 1 || bz1 < S.bb[4] - 1 || bz0 > S.bb[5] + 1)) continue; // (nowhere near the way ahead)
+    for (const i of S.keep) {
+      ST.drawnSeg(S, i, seg); const r = seg[6], A = [seg[0], seg[1], seg[2]], B = [seg[3], seg[4], seg[5]];
       if (Math.max(A[0], B[0]) < bx0 || Math.min(A[0], B[0]) > bx1 || Math.max(A[2], B[2]) < bz0 || Math.min(A[2], B[2]) > bz1 || Math.max(A[1], B[1]) < y0 || Math.min(A[1], B[1]) > y1) continue;
       for (let d = 0.25; d <= PLAN_AHEAD + 1e-6; d += 0.15) {
         const cx = px + ux * d, cz = pz + uz * d, h = segSeg(A, B, [cx, feet + 0.3, cz], [cx, feet + 1.7, cz]);
         if (h.d >= PLAN_R + r) continue;
-        const C = MD.compliance(M, i, h.s), need = PLAN_R + r - h.d + 0.05, F = C > 0 ? need / C : Infinity;
-        if (F <= PUSH_OK) { out.push++; break; }
-        const P = [A[0] + (B[0] - A[0]) * h.s, A[1] + (B[1] - A[1]) * h.s, A[2] + (B[2] - A[2]) * h.s]; out.stiff++;
+        const P = [A[0] + (B[0] - A[0]) * h.s, A[1] + (B[1] - A[1]) * h.s, A[2] + (B[2] - A[2]) * h.s], low = P[1] - feet < 0.6; // what the legs meet, they hardly push
+        const C = Math.min(ST.compliance(S, i, h.s, dir), ST.compliance(S, i, h.s, [uz, 0, -ux])) + (low ? PART_C[1] : PART_C[4]), need = PLAN_R + r - h.d + 0.05, F = C > 0 ? need / C : Infinity;
+        if (F <= (low ? PART_F[1] : PUSH_OK)) { out.push++; break; }
+        out.stiff++;
         const key = (md.keys || (md.keys = new Map())).get(i) || md.keys.set(i, {}).get(i);
         if (P[1] - feet > 1.2) out.ceil.push({ A, B, r }); else if (P[1] + r - feet > STEP) out.side.push({ it: key, x: P[0], z: P[2], r: r + 0.04 }); // (low enough to step onto: stepped onto, not steered round)
         break;
@@ -3550,13 +4535,14 @@ function stemObstacles(x, z) {
   for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
     const items = near?.cells.get((ci + di) * 4096 + cj + dj); if (!items) continue;
     for (const it of items) {
+      if (it._soft) continue; // (its structure says it gives: walked through, and bent)
       if (it[0] === 'tall' && it[5] >= 1.2) out.push({ it, x: it[1], z: it[2], r: 0.16 + 0.1 * it[4], h: it[5], R: it[4] * 0.75 });
       else if ((it[0] === 'seedB' || it[0] === 'seedC') && it[5] >= 0.95) out.push({ it, x: it[1], z: it[2], r: 0.07, h: it[5], R: it[4] });
     }
   }
   const si = Math.floor((x + HALF) / 8), sj = Math.floor((z + HALF) / 8);
   for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
-    const a = saplingCells?.get((si + di) * 4096 + sj + dj); if (a) for (const sp of a) out.push({ it: sp, x: sp.x, z: sp.z, r: sp.r, h: sp.h, R: sp.R });
+    const a = saplingCells?.get((si + di) * 4096 + sj + dj); if (a) for (const sp of a) if (!sp.soft) out.push({ it: sp, x: sp.x, z: sp.z, r: sp.r, h: sp.h, R: sp.R });
   }
   return out;
 }
@@ -3672,8 +4658,8 @@ let colWhy = ''; // (what blocked the last column asked: for tests)
 function colBlocked(px, pz, lo, hi) { // is any solid in the column at (px, pz) between heights lo and hi?
   for (const t of nearbyTrunks(px, pz)) if (Math.hypot(t.x - px, t.z - pz) < t.r - 0.25) { colWhy = 'trunk'; return true; } // (the bark itself: t.r carries the body's own 0.25 m, for its centre)
   for (const o of solidsAt(px, pz)) {
-    logUnder = -Infinity; const t = topOf(o, px, pz); if (t === -Infinity) continue;
-    const b = o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? logUnder : -Infinity; // meshes (rocks) are solid to the ground
+    LOGU[0] = -Infinity; const t = topOf(o, px, pz); if (t === -Infinity) continue;
+    const b = o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? LOGU[0] : -Infinity; // meshes (rocks) are solid to the ground
     if (t > lo && b < hi) { colWhy = `${o.kind} top ${(t - lo).toFixed(2)} above the band's foot, bottom ${b === -Infinity ? 'ground' : (b - lo).toFixed(2)}`; return true; }
   }
   return false;
@@ -3873,7 +4859,7 @@ function overOrUnder(px, pz, ux, uz, dt) {
 const OVER_S = RIG.leg - 0.04, OVER_A = 0.06; // pelvis above the feet standing; an ankle above its footing
 function colSpans(x, z) { // the solids in the column at (x, z): [bottom, top] of each (rocks reach the ground)
   const out = [];
-  for (const o of solidsAt(x, z)) { logUnder = -Infinity; const t = topOf(o, x, z); if (t === -Infinity) continue; out.push([o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? logUnder : -Infinity, t]); }
+  for (const o of solidsAt(x, z)) { LOGU[0] = -Infinity; const t = topOf(o, x, z); if (t === -Infinity) continue; out.push([o.kind === 'box' || (o.kind === 'log' && o.r0 !== undefined) ? LOGU[0] : -Infinity, t]); }
   return out;
 }
 function windowsAt(x, z) { // the windows in the column at (x, z): each floor (the ground or a solid's top, not inside another solid) and the room above it
@@ -4227,7 +5213,6 @@ function movePlayer(dt) {
     if (step > 0 && !vault) {
       const raw = Math.atan2(dz, dx); // the way you push, before any steering
       [dx, dz] = steerAround(px, pz, dx, dz);
-      const lim = (v) => clamp(v, -HALF + 6, HALF - 6);
       const gapC = gapPlan(px, pz, dx, dz, dt); // a narrow gap only a side-on body fits: a committed plan (to its mouth, turn, through)
       { const cr = crossPlan(px, pz, dx, dz); if (cr) { dx = cr[0]; dz = cr[1]; } } // squared up to a barrier being stepped over
       let wide = false; { const l = Math.hypot(dx, dz) || 1, ux0 = dx / l, uz0 = dz / l, lo = rig.feet + STEP + 0.02, hi = rig.feet + CLEAR4; // a wall across the way (blocked at both shoulders and the middle): you stop, not slide along it
@@ -4236,7 +5221,8 @@ function movePlayer(dt) {
       const inStem = (([cx, cz]) => cx !== px || cz !== pz)(stemPushOut(px, pz)); // standing inside a stem's push-out ring already
       const tryMove = (mx, mz, sd, tag) => { // can the body go to (px + mx, pz + mz)? where it ends up, or null. No side effects.
         if (!mx && !mz) return null;
-        let [nx, nz] = stemPushOut(lim(px + mx), lim(pz + mz));
+        if (!liveAt(px + mx + Math.sign(mx) * 2, pz + mz + Math.sign(mz) * 2)) return null; // the next patch is not in yet: the edge of what is made holds you
+        let [nx, nz] = stemPushOut(px + mx, pz + mz);
         { // pushed out round a stem: a slide along it, never a throw backwards or further than the step (that is a stop: no response)
           const ex = nx - px, ez = nz - pz, el = Math.hypot(ex, ez), ml = Math.hypot(mx, mz);
           if (inStem) { if (el > ml + 0.02) { nx = px + ex * (ml + 0.02) / el; nz = pz + ez * (ml + 0.02) / el; } } // (already inside one: eased out, 2 cm a step at most)
@@ -4918,7 +5904,7 @@ function updateBody(dt, moved, run, dx, dz, fwdInput) {
     const cur = body.shimYaw ?? body.yaw ?? player.yaw, dy = Math.atan2(Math.sin(yawT - cur), Math.cos(yawT - cur));
     body.shimYaw = cur + dy * Math.min(1, dt * 8); body.shimTurn = sh ? Math.abs(dy) : 1; body.shimOn = sh || !!cr || Math.abs(dy) > 0.05; // (it holds the facing while sideways or turning back)
   }
-  const uphill = moved > 0 ? (sampleGrid(W.H, N, player.x + ux, player.z + uz) - sampleGrid(W.H, N, player.x - ux, player.z - uz)) / 2 : 0;
+  const uphill = moved > 0 ? (fld('H', player.x + ux, player.z + uz) - fld('H', player.x - ux, player.z - uz)) / 2 : 0;
   const steep = smoothstep(0.1, 0.8, uphill);
   const four = body.four;
   surfaceFrame(dt, ux, uz, moved > 0);
@@ -5272,28 +6258,30 @@ function toggle(id, force) {
     const show = p === id ? (force ?? $(p).hidden) : false;
     $(p).hidden = !show; $(b).setAttribute('aria-pressed', String(show));
   }
-  if (id === 'pMap' && !$('pMap').hidden) drawMapTop();
+  if (id === 'pMap' && !$('pMap').hidden) { if (patchAt(player.x, player.z) !== mapP) drawMapBase(); drawMapTop(); } // (the base is drawn for the patch you are in, when the map is opened)
   if (id === 'pStand' && !$('pStand').hidden) drawFigures();
 }
 for (const [p, b] of Object.entries(panels)) $(b).addEventListener('click', () => toggle(p));
 document.querySelectorAll('[data-close]').forEach((el) => el.addEventListener('click', () => toggle(null)));
 
 const SPECIES_COLOR = ['#4f9fc0', '#d4ad3a', '#d0674a', '#e6e1d3', '#5a7fd6', '#8f6a3c', '#a8d05a', '#b7d36b', '#5f8f80', '#e05a7a', '#f08a30', '#c8c08a', '#9aa6a0', '#b4835a', '#3f8a4a', '#d0402a', '#e8c040', '#f0ece0']; // map identity colours, in SPECIES order
-function mapLegend() { // the species this world grows
-  const has = SPECIES.map(() => false); for (const t of W.trees) if (t.st === 0 && t.d >= 10) has[t.sp] = true;
+let mapP = null; // the map shows the patch you are in
+function mapLegend() { // the species this patch grows
+  const has = SPECIES.map(() => false); for (const t of mapP.trees || []) if (t.st === 0 && t.d >= 10) has[t.sp] = true;
   $('mapLegend').innerHTML = SPECIES.map((s, i) => has[i] ? `<span><i style="background:${SPECIES_COLOR[i]}"></i>${s.name}</span>` : '').join('') +
     '<span><i class="line" style="background:#a0784e"></i>Log</span><span><i style="background:#8d8a84"></i>Snag</span><span><i class="line" style="background:#6fa3c9"></i>Stream</span>';
 }
 
 function drawMapBase() {
+  mapP = patchAt(player.x, player.z) || W; const ox = mapP.ox || 0, oz = mapP.oz || 0;
   mapLegend();
   const c = $('mapBase'), g = c.getContext('2d'), S = c.width, img = g.createImageData(S, S), k = S / WORLD;
   const L = new THREE.Vector3(-0.5, 0.8, -0.6).normalize();
   for (let py = 0; py < S; py++) for (let px = 0; px < S; px++) {
-    const x = px / k - HALF, z = py / k - HALF;
+    const x = px / k - HALF + ox, z = py / k - HALF + oz;
     const hx = (ground(x + 2, z) - ground(x - 2, z)) / 4, hz = (ground(x, z + 2) - ground(x, z - 2)) / 4;
     const nl = (-hx * L.x + L.y - hz * L.z) / Math.sqrt(hx * hx + 1 + hz * hz);
-    const li = sampleGrid(W.light, W.LN, x, z), st = sampleGrid(W.stream, N, x, z);
+    const li = fld('light', x, z), st = fld('stream', x, z);
     let col = mix3([0.20, 0.27, 0.18], [0.66, 0.60, 0.44], clamp(li * 1.6, 0, 1));
     col = mix3(col, [0.42, 0.62, 0.76], smoothstep(0.35, 0.7, st));
     const sh = 0.55 + 0.6 * clamp(nl, 0, 1);
@@ -5303,18 +6291,18 @@ function drawMapBase() {
   // contours every 5 m
   g.fillStyle = 'rgba(30,24,16,0.28)';
   for (let py = 0; py < S; py += 1) for (let px = 0; px < S; px += 1) {
-    const x = px / k - HALF, z = py / k - HALF, h = Math.floor(ground(x, z) / 5);
+    const x = px / k - HALF + ox, z = py / k - HALF + oz, h = Math.floor(ground(x, z) / 5);
     if (Math.floor(ground(x + 1 / k, z) / 5) !== h || Math.floor(ground(x, z + 1 / k) / 5) !== h) g.fillRect(px, py, 1, 1);
   }
-  for (const t of W.trees) {
-    const x = (t.x + HALF) * k, y = (t.z + HALF) * k;
+  for (const t of mapP.trees || []) {
+    const x = (t.x - ox + HALF) * k, y = (t.z - oz + HALF) * k;
     if (t.st === 2 && t.d >= 10) {
       g.strokeStyle = 'rgba(160,120,78,0.95)'; g.lineWidth = Math.max(1, (t.d / 100) * k * 2.5);
       for (const p of t.rest?.pieces || []) { g.beginPath(); g.moveTo(x + (p.x0 - t.x) * k, y + (p.z0 - t.z) * k); g.lineTo(x + (p.x1 - t.x) * k, y + (p.z1 - t.z) * k); g.stroke(); }
     }
   }
-  for (const t of W.trees) {
-    const x = (t.x + HALF) * k, y = (t.z + HALF) * k;
+  for (const t of mapP.trees || []) {
+    const x = (t.x - ox + HALF) * k, y = (t.z - oz + HALF) * k;
     if (t.crushed) continue;
     if (t.st === 0 && t.d >= 10) { g.fillStyle = SPECIES_COLOR[t.sp] + '90'; g.beginPath(); g.arc(x, y, Math.max(1.1, crownRadius(t.sp, t.d) * k * 0.32), 0, 6.283); g.fill(); }
     else if (t.st === 1 && t.d >= 10) { g.fillStyle = '#8d8a84'; g.fillRect(x - 1.5, y - 1.5, 3, 3); }
@@ -5323,7 +6311,7 @@ function drawMapBase() {
 function drawMapTop() {
   const c = $('mapTop'), g = c.getContext('2d'), S = c.width, k = S / WORLD;
   g.clearRect(0, 0, S, S);
-  const x = (player.x + HALF) * k, y = (player.z + HALF) * k;
+  const x = (player.x - (mapP?.ox || 0) + HALF) * k, y = (player.z - (mapP?.oz || 0) + HALF) * k;
   g.save(); g.translate(x, y); g.rotate(-player.yaw);
   g.fillStyle = '#d9a25b'; g.strokeStyle = '#1c1914'; g.lineWidth = 2;
   g.beginPath(); g.moveTo(0, -14); g.lineTo(9, 10); g.lineTo(0, 5); g.lineTo(-9, 10); g.closePath(); g.stroke(); g.fill();
@@ -5334,8 +6322,8 @@ function drawMapTop() {
 }
 $('mapTop').addEventListener('click', (e) => {
   const r = e.currentTarget.getBoundingClientRect();
-  const x = ((e.clientX - r.left) / r.width) * WORLD - HALF, z = ((e.clientY - r.top) / r.height) * WORLD - HALF;
-  if (Math.abs(x) > HALF - 8 || Math.abs(z) > HALF - 8) return;
+  const ox = mapP?.ox || 0, oz = mapP?.oz || 0, x = ((e.clientX - r.left) / r.width) * WORLD - HALF + ox, z = ((e.clientY - r.top) / r.height) * WORLD - HALF + oz;
+  if (Math.abs(x - ox) > HALF - 8 || Math.abs(z - oz) > HALF - 8) return;
   let tx = x, tz = z;
   for (let k = 0; k < 20 && blockedAt(tx, tz); k++) { tx += Math.cos(k) * 0.8; tz += Math.sin(k) * 0.8; }
   player.x = tx; player.z = tz; refreshNear(tx, tz, true); resetRig(); drawMapTop();
@@ -5432,16 +6420,75 @@ function applyQuality() {
   sun.castShadow = true;
   sun.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024);
   sun.shadow.map?.dispose(); sun.shadow.map = null;
+  sunNear.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024); sunNear.shadow.map?.dispose(); sunNear.shadow.map = null;
+  sunFeet.shadow.mapSize.set(high ? 2048 : 1024, high ? 2048 : 1024); sunFeet.shadow.map?.dispose(); sunFeet.shadow.map = null;
   resize();
 }
 function resize() { renderer.setSize(innerWidth, innerHeight, false); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); }
 addEventListener('resize', resize);
 
 let last = performance.now(), frames = 0, fpsT = 0, frameNo = 0, running = false;
+// ---------------------------------------------------------------- patch scheduling
+// Twice a second, the patches about the one you are in (within one, nearest first) are wanted; a wanted patch's
+// predecessors are wanted before it (src/worldgen.js: a patch is made from them). A worker makes one patch at a time; a
+// made patch is installed a few milliseconds per frame (more when you are close to its edge).
+const gen = { worker: null, ready: false, busy: null, queue: [], id: 0, t: 0, made: 0, ms: 0 }, installQueue = [];
+const INSTALL_MS = 4, INSTALL_MS_NEAR = 14, INSTALL_R = 180, UNINSTALL_R = 260, GEN_R = 260, REDUCE_R = 320; // a patch is installed when its nearest edge is this close (the fog hides 97% at 180 m: past it the low-resolution skirt is enough), and goes out again past the second; made (in the worker) within GEN_R, so it is ready in time; reduced to its 2 m fields past REDUCE_R
+let installPhase = '', installProg = null; // (installProg: how far through the current phase, for the loading screen)
+function genReset() { gen.queue.length = 0; gen.busy = null; gen.id++; } // a reply for an older world is dropped by its id
+function genWorker() {
+  if (gen.worker) return gen.worker;
+  const src = typeof GEN_WORKER_SOURCE === 'string' ? GEN_WORKER_SOURCE : null; // the bundle's worker as text; in development, the module file
+  try { gen.worker = src ? new Worker(URL.createObjectURL(new Blob([src], { type: 'text/javascript' }))) : new Worker(new URL('./gen-worker.js', import.meta.url), { type: 'module' }); }
+  catch (e) { console.warn('no patch worker', e); gen.worker = false; return null; }
+  gen.worker.onmessage = (e) => {
+    if (e.data.ready) { gen.ready = true; return; }
+    const job = gen.busy; if (!job || e.data.id !== job.id) return;
+    gen.busy = null; gen.made++; gen.ms = Date.now() - job.t0;
+    const old = patchData.get(job.k); if (old?.reduced) { Object.assign(old, e.data.w); delete old.reduced; delete old.pred; } else patchData.set(job.k, e.data.w); // (a reduced patch made again: the same record, filled back in)
+  };
+  gen.worker.onerror = (e) => { console.error('patch worker', e.message); gen.busy = null; };
+  const ping = () => { if (!gen.ready) { gen.worker.postMessage({ ping: 1 }); setTimeout(ping, 200); } }; ping(); // (a message sent while it starts can be lost)
+  return gen.worker;
+}
+function wantPatch(pi, pj) {
+  const k = pkey(pi, pj); if ((patchData.has(k) && !patchData.get(k).reduced) || gen.busy?.k === k || gen.queue.some((q) => q.k === k)) return;
+  for (const [a, b] of predecessors(pi, pj)) wantPatch(a, b);
+  gen.queue.push({ pi, pj, k });
+}
+function patchTick(dt) {
+  if (W.gym || !W.datum) { if ((gen.t -= dt) <= 0) { gen.t = 0.5; logSolidsNear(); } return; }
+  const ci = Math.floor((player.x + HALF) / WORLD), cj = Math.floor((player.z + HALF) / WORLD);
+  if ((gen.t -= dt) <= 0) {
+    gen.t = 0.5;
+    const around = [];
+    for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) around.push([ci + di, cj + dj, Math.hypot(clamp(player.x, (ci + di) * WORLD - HALF, (ci + di) * WORLD + HALF) - player.x, clamp(player.z, (cj + dj) * WORLD - HALF, (cj + dj) * WORLD + HALF) - player.z)]);
+    around.sort((a, b) => a[2] - b[2]);
+    for (const [a, b, d] of around) if (d < GEN_R) wantPatch(a, b);
+    for (const [a, b, d] of around) { const k = pkey(a, b), P = patchData.get(k); if (P && !P.reduced && d < INSTALL_R && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) installQueue.push({ k, it: installPatch(P), d: 0 }); }
+    for (const [k, L] of patchLive) { const d = Math.hypot(Math.max(0, Math.abs(player.x - L.P.ox) - HALF), Math.max(0, Math.abs(player.z - L.P.oz) - HALF)); if (d > UNINSTALL_R && !installQueue.some((q) => q.k === k)) uninstallPatch(k); }
+    for (const [k, P] of patchData) if (!P.reduced && !P.gym && Math.hypot(Math.max(0, Math.abs(player.x - P.ox) - HALF), Math.max(0, Math.abs(player.z - P.oz) - HALF)) > REDUCE_R && !patchLive.has(k) && !installQueue.some((q) => q.k === k)) reducePatch(P);
+    logSolidsNear();
+    if (skirtMesh && (skirtMesh.userData.at[0] !== ci || skirtMesh.userData.at[1] !== cj)) { buildSkirt(); if (!$('pMap').hidden && patchAt(player.x, player.z) !== mapP) drawMapBase(); }
+  }
+  const w = genWorker();
+  if (w && gen.ready && !gen.busy) {
+    const q = gen.queue.findIndex((j) => predecessors(j.pi, j.pj).every(([a, b]) => patchData.has(pkey(a, b))));
+    if (q >= 0) {
+      const job = gen.queue.splice(q, 1)[0]; job.id = gen.id * 100000 + gen.made + 1; job.t0 = Date.now(); gen.busy = job;
+      w.postMessage({ id: job.id, opt: W.opt, at: { pi: job.pi, pj: job.pj, datum: W.datum, preds: predecessors(job.pi, job.pj).map(([a, b]) => { const Q = patchData.get(pkey(a, b)); return Q.reduced ? Q.pred : predRecord(Q); }) } });
+    }
+  }
+  if (installQueue.length) {
+    const J = installQueue[0], P = patchData.get(J.k), edge = Math.max(Math.abs(player.x - P.ox), Math.abs(player.z - P.oz)) - HALF; // how far you are from its edge
+    const budget = edge < 40 ? INSTALL_MS_NEAR : INSTALL_MS, t0 = performance.now();
+    while (performance.now() - t0 < budget) { const a = performance.now(), done = J.it.next().done, ph = installPhase, dt1 = performance.now() - a; if (dt1 > (gen.maxStep || 0)) { gen.maxStep = dt1; gen.maxPhase = ph; } gen.byPhase ||= {}; gen.byPhase[ph] = Math.max(gen.byPhase[ph] || 0, Math.round(dt1)); if (done) { installQueue.shift(); break; } }
+  }
+}
 function loop(now) {
   requestAnimationFrame(loop);
   if (!running) return;
-  const dt = Math.min(0.1, (now - last) / 1000), interval = now - last; last = now;
+  const dt = Math.max(0, Math.min(0.1, (now - last) / 1000)), interval = now - last; last = now; // (a frame stamped before the clock was read is not negative time)
   frameBody(dt, now, interval);
 }
 function frameBody(dt, now, interval) { // one frame of the game (the loop's body; tests drive it with a fixed step)
@@ -5451,7 +6498,10 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   movePlayer(dt);
   physStep(dt);
   const c1 = performance.now();
+  patchTick(dt); followFields(player.x, player.z);
   refreshNear(player.x, player.z);
+  if (PLANT_R > 0 && Math.hypot(player.x - shadowAt.x, player.z - shadowAt.z) > 1) { refreshShadowPlants(player.x, player.z); shadowDirty = true; }
+  if (plantNear.keep.length && performance.now() > plantNear.keepUntil) { plantNear.keep = []; refreshPlants(plantNear.cx, plantNear.cz, true, true); } // (the crossfade is over: those meshes go)
   const c2 = performance.now();
   applyCamera();
   breakTarget(); pushUpdate(dt);
@@ -5460,9 +6510,13 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   const texel = 96 / sun.shadow.mapSize.x, sx = Math.round(player.x / texel) * texel, sz = Math.round(player.z / texel) * texel;
   sun.target.position.set(sx, player.eye - 1.6, sz); sun.position.copy(sun.target.position).addScaledVector(sunDir, 150);
   const shadowNow = perfOpt.shadow > 0 && (frameNo % perfOpt.shadow === 0 || shadowDirty); shadowDirty = false; if (shadowNow) shadowCount++;
-  renderer.shadowMap.needsUpdate = shadowNow;
+  nearShadowAtPlayer();
+  // the near map every frame; the main map on its own interval (its light skips a redraw by turning auto-update off for this frame)
+  farTick();
+  shadowJobs.feet = sunFeet.castShadow && (FEET_SH.on || FEET_SH.offPending || !sunFeet.shadow.map); shadowJobs.main = shadowNow; shadowJobs.near = sunNear.castShadow && ((NEAR_SH.on && (NEAR_SH.every === 1 || !shadowNow)) || NEAR_SH.offPending || !sunNear.shadow.map); // (every 2nd: on the frames the main map skips) // (drawn after this frame's view: scene.onAfterRender)
   updateTiles();
   terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8);
+  cards.update(camera, renderer.getDrawingBufferSize(_dbs).y);
   const c3 = performance.now();
   gpuBegin();
   renderer.render(scene, camera);
@@ -5471,10 +6525,13 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
   frameNo++; frames++; fpsT += dt;
   if (fpsT > 0.5) {
     $('fps').textContent = `${Math.round(frames / fpsT)} fps`; frames = 0; fpsT = 0;
+    { // a line above the counter while patches are being made or installed (see "patch scheduling")
+      const n = $('patchNote'), q = gen.queue.length + (gen.busy ? 1 : 0), msg = gen.busy ? `making land ahead · ${q} to go` : installQueue.length ? `placing land ahead · ${installQueue.length} to go` : q ? `land ahead queued · ${q}` : '';
+      n.hidden = !msg; if (msg) n.textContent = msg; }
     const f = fieldAt(player.x, player.z);
     if (W.gym) $('hudHere').textContent = gymStatus(); else $('hudHere').textContent = `elev ${ground(player.x, player.z).toFixed(0)} m · slope ${Math.round(Math.atan(f.sl) * 57.3)}° · sky ${Math.round(f.L * 100)}% · wet ${f.wet.toFixed(2)}`;
     if (!$('pMap').hidden) drawMapTop();
-    if (!$('pPerf').hidden) $('perfLive').textContent = perfSummary(120);
+    if (!$('pPerf').hidden) $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`;
   }
 }
 
@@ -5485,7 +6542,7 @@ function frameBody(dt, now, interval) { // one frame of the game (the loop's bod
 // are kept apart, since shadows update every other frame by default and an uneven pair of frames reads as judder.
 // Note: a 60 Hz display rounds frame intervals to 16.7 ms steps, so the CPU and GPU times say more than fps does.
 const perfOpt = { shadow: 2, roots: true, ground: true, pr: 'auto' };
-const perf = { n: 600, i: 0, count: 0, spikes: [], label: 'live', rows: new Float32Array(600 * 10), gpuQ: [], gpuPool: [], gpu: null };
+const perf = { n: 600, i: 0, count: 0, plants: new Float32Array(600), spikes: [], label: 'live', rows: new Float32Array(600 * 10), gpuQ: [], gpuPool: [], gpu: null };
 {
   const gl = renderer.getContext();
   const ext = gl.getExtension && gl.getExtension('EXT_disjoint_timer_query_webgl2');
@@ -5510,7 +6567,7 @@ function gpuEnd(shadow) {
 }
 function perfFrame(interval, move, nearT, setup, submit, shadow) {
   const r = perf.rows, k = perf.i * 10, info = renderer.info.render;
-  r[k] = interval; r[k + 1] = move; r[k + 2] = nearT; r[k + 3] = setup; r[k + 4] = submit; r[k + 5] = shadow ? 1 : 0;
+  perf.plants[perf.i] = modal.ms; r[k] = interval; r[k + 1] = move; r[k + 2] = nearT; r[k + 3] = setup; r[k + 4] = submit; r[k + 5] = shadow ? 1 : 0;
   r[k + 6] = info.calls; r[k + 7] = info.triangles; r[k + 8] = lastGpu; r[k + 9] = lastGpuShadow; lastGpu = NaN; // GPU results arrive late: col 9 says whether that frame drew shadows
   perf.i = (perf.i + 1) % perf.n; perf.count++;
   if (interval > 24 && perf.count > 30) { // a dropped frame: keep what the CPU was doing in it and the frame before
@@ -5525,29 +6582,40 @@ function perfStats(frames) { // over the last `frames` frames
   const q = (a, p) => { const b = a.filter((v) => !Number.isNaN(v)).sort((x, y) => x - y); return b.length ? b[Math.min(b.length - 1, Math.floor(p * b.length))] : NaN; };
   const sh = (c, want) => cols[c].filter((_, j) => cols[5][j] === want);
   const gS = cols[8].filter((_, j) => cols[9][j] === 1), gN = cols[8].filter((_, j) => cols[9][j] === 0);
-  return { m, med: q(cols[0], 0.5), p95: q(cols[0], 0.95), max: q(cols[0], 1), move: q(cols[1], 0.5), moveMax: q(cols[1], 1), near: q(cols[2], 0.5), nearMax: q(cols[2], 1), setup: q(cols[3], 0.5),
+  const pl = []; for (let j = 1; j <= m; j++) pl.push(perf.plants[(perf.i - j + perf.n) % perf.n]);
+  return { plants: q(pl, 0.5), plantsMax: q(pl, 1), m, med: q(cols[0], 0.5), p95: q(cols[0], 0.95), max: q(cols[0], 1), move: q(cols[1], 0.5), moveMax: q(cols[1], 1), near: q(cols[2], 0.5), nearMax: q(cols[2], 1), setup: q(cols[3], 0.5),
     submit: q(cols[4], 0.5), submitShadow: q(sh(4, 1), 0.5), submitPlain: q(sh(4, 0), 0.5), calls: q(cols[6], 0.5), tris: q(cols[7], 0.5),
     gpu: q(cols[8], 0.5), gpuShadow: q(gS, 0.5), gpuPlain: q(gN, 0.5) };
 }
 const f1 = (v) => (Number.isNaN(v) ? '—' : v.toFixed(1));
+function cardsReport() { // the card cache (src/cards.js): what it holds and what keeping it up to date costs
+  const st = cards.stats, S = cards.S, v = st.vis || [];
+  if (!S.on) return 'object cards: off (old far versions)';
+  return `object cards: ${st.cards} of ${st.active} objects in reach (${st.inView} in view) · ε ${S.eps} px · out to ${S.cardR} m
+  bakes ${st.bakesPerSec}/s · stale in view ${st.stale} · worst error in view ${st.maxErr} px · card CPU ${(st.updMs || 0).toFixed(2)} ms/frame (bakes ${st.bakeMs.toFixed(2)}) · pool ${(cards.usage() * 100).toFixed(0)}% of ${S.maxPages * 16} MB (${cards.pages.length * 16} MB made) · evicted ${st.evicted} · no room ${st.failed}
+  every card one texel per pixel at the near edge of its distance band (25–35, 35–50, 50–71, 71–100, 100–120 m); nearer cards push farther ones out when the pool is full
+  cards in view reach ${st.reach ?? '—'} m · objects in the card band in view without a card (far version shown) ${st.missing ?? '—'} · pushed out ${st.pushedOut || 0}`;
+}
 function perfSummary(frames) {
   const s = perfStats(frames);
   return `frame   median ${f1(s.med)} ms (${Math.round(1000 / s.med)} fps) · 95% ${f1(s.p95)} · worst ${f1(s.max)}
-cpu     body ${f1(s.move)} · near refresh ${f1(s.near)} (worst ${f1(s.nearMax)}) · set-up ${f1(s.setup)} · render submit ${f1(s.submit)} (shadow frames ${f1(s.submitShadow)}, others ${f1(s.submitPlain)})
+cpu     body ${f1(s.move)} (of it plants ${f1(s.plants)}, worst ${f1(s.plantsMax)}) · near refresh ${f1(s.near)} (worst ${f1(s.nearMax)}) · set-up ${f1(s.setup)} · render submit ${f1(s.submit)} (shadow frames ${f1(s.submitShadow)}, others ${f1(s.submitPlain)})
 gpu     ${perf.gpu ? `${f1(s.gpu)} ms (shadow frames ${f1(s.gpuShadow)}, others ${f1(s.gpuPlain)})` : 'no timer in this browser'}
 scene   ${Math.round(s.calls)} draw calls · ${(s.tris / 1e6).toFixed(2)} M triangles (shadow pass included)
-physics ${f1(phys.ms)} ms on the ${phys.worker ? 'worker thread' : 'main thread'} · ${phys.nodes} branch segments in ${phys.groups.size} groups · push-back ${Math.round(Math.hypot(...phys.force))} N`;
+patches  ${patchLive.size} installed · ${patchData.size} made${gen.busy ? ' · making one' : ''} (last ${(gen.ms / 1000).toFixed(1)} s) · ${gen.queue.length} queued · ${installQueue.length ? 'installing one' : 'none to install'}
+plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0)} of ${[...modal.owners].reduce((a, o) => a + o.md.parts.length, 0)} parts built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
-  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
-  sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
+  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; if (SHADOW_R !== +$('qLeafSh').value) { SHADOW_R = +$('qLeafSh').value; shadowAt.x = 1e9; } if (sunPictures !== ($('qSunPic').value === '1')) setSunPictures($('qSunPic').value === '1'); perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value, +$('qShBlur').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
+  cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
+  sun.castShadow = sunNear.castShadow = sunFar.castShadow = sunFeet.castShadow = perfOpt.shadow > 0; feetShadowsOn($('qFeetSh').value === '1' && $('qNearSh').value !== '0'); nearShadowsOn($('qNearSh').value !== '0'); NEAR_SH.every = +$('qNearSh').value || 2; farShadowsOn($('qFarSh').value !== '0', Math.max(1, +$('qFarSh').value)); if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
   if (near) for (const nb of Object.values(near.b)) nb.mesh.visible = perfOpt.ground;
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol']) $(id).addEventListener('change', applyPerfOpt);
-function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = perfSummary(120); } }
+for (const id of ['qShadow', 'qShFilter', 'qShBlur', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
+function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
 addEventListener('keydown', (e) => { if (e.code === 'KeyP' && !keyTarget(e)) perfPanel(); });
@@ -5559,10 +6627,129 @@ screen   ${innerWidth}×${innerHeight} css px · devicePixelRatio ${devicePixelR
 world    ${W.gym ? 'gym' : `seed ${W.seed} · ${W.age} yr · ${W.opt.moisture} · ${W.opt.storms} · ${W.opt.geology}`} · at ${player.x.toFixed(0)}, ${player.z.toFixed(0)}`;
 }
 $('bPerfCopy').addEventListener('click', async () => {
-  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}`;
+  const txt = $('perfOut').value || `${perfHeader()}\n\nlive, last 4 s\n${perfSummary(240)}\n\n${cardsReport()}\n\n${gpuMemReport()}${memTestNote() ? `\n${memTestNote()}` : ''}`;
   $('perfOut').value = txt;
   try { await navigator.clipboard.writeText(txt); $('bPerfCopy').textContent = 'Copied'; } catch (e) { $('perfOut').select(); $('bPerfCopy').textContent = 'Select and copy'; }
   setTimeout(() => { $('bPerfCopy').textContent = 'Copy report'; }, 2000);
+});
+// The bake benchmark: what one bake costs on this device, to choose the error threshold, the texels per pixel and how far
+// meshes reach. Each case is timed by making the graphics card finish (reading back one pixel) and subtracting the cost
+// of that read alone; a case runs inside one task, so the game's own frames do not interleave. Cases:
+//   objects: a grown sapling, a mid tree and a big tree, each baked at 32, 128 and 512 px (fixed cost and triangles
+//            against pixels)
+//   switching: 16 mid-tree bakes into 16 separate targets, against the same 16 into one atlas (one target)
+//   empty: 16 target switches that only clear (the fixed cost alone)
+//   region: everything in a 64 m square of the world 100 m and 250 m ahead, baked as one picture at 256 to 1024 px
+async function bakeBenchmark(log) {
+  const gl = renderer.getContext(), px = new Uint8Array(4), sync = (rt) => renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, px);
+  const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevShadow = renderer.shadowMap.needsUpdate;
+  renderer.autoClear = false; renderer.shadowMap.needsUpdate = false;
+  const targets = new Map(), target = (w, h) => { const k = `${w}x${h}`; if (!targets.has(k)) targets.set(k, new THREE.WebGLRenderTarget(w, h, { generateMipmaps: false })); return targets.get(k); };
+  const time1 = (rt, n, f) => { sync(rt); const t0 = performance.now(); for (let i = 0; i < n; i++) f(i); sync(rt); return (performance.now() - t0) / n; };
+  const time = (rt, n, f) => Math.min(time1(rt, n, f), time1(rt, n, f), time1(rt, n, f)); // (best of three: the first can carry a compile or an upload)
+  const idle = (rt) => time(rt, 1, () => {}); // a bare sync
+  const pause = () => new Promise((r) => setTimeout(r, 30));
+  const lines = []; const say = (s) => { lines.push(s); log(lines.join('\n')); };
+  // a species the world has plenty of
+  const counts = new Map(); for (const t of W.trees) if (t.st === 0) counts.set(t.sp, (counts.get(t.sp) || 0) + 1);
+  const sp = [...counts.entries()].sort((a, b) => b[1] - a[1])[0][0];
+  const obj = (ci) => { const v = plantVariant(sp, ci, 1, 0), s = new THREE.Scene(), conifer = isConifer(sp);
+    const lm = new THREE.MeshBasicMaterial({ map: conifer ? tex.needle : tex.leaf, alphaTest: 0.4, side: THREE.DoubleSide, vertexColors: true }), bm = new THREE.MeshBasicMaterial({ map: tex.bark });
+    s.add(new THREE.Mesh(v.barkGeo, bm), new THREE.Mesh(v.leafGeo, lm)); const tris = (v.barkGeo.index.count + v.leafGeo.index.count) / 3; return { s, tris, mats: [lm, bm] }; };
+  const ocam = new THREE.OrthographicCamera(-0.6, 0.6, 1.05, -0.05, 0.1, 10); ocam.position.set(0, 0.5, 5); ocam.lookAt(0, 0.5, 0);
+  try {
+    say(`bake benchmark · species ${SPECIES[sp].name ?? sp} · ${renderer.domElement.width}×${renderer.domElement.height} canvas`);
+    const one = target(512, 512); idle(one); const base = Math.min(idle(one), idle(one), idle(one));
+    say(`a bare sync (subtracted below): ${base.toFixed(2)} ms`);
+    for (const [name, ci] of [['sapling', 1], ['mid tree', 3], ['big tree', 5]]) {
+      const O = obj(ci); const row = [];
+      for (const S of [32, 128, 512]) {
+        const rt = target(S, S); renderer.setRenderTarget(rt); renderer.render(O.s, ocam); sync(rt); // (compile, upload)
+        const ms = time(rt, 8, () => { renderer.setRenderTarget(rt); renderer.clear(true, true, false); renderer.render(O.s, ocam); }) - base / 8;
+        row.push(`${S} px ${ms.toFixed(2)} ms`);
+      }
+      say(`${name} (${Math.round(O.tris)} triangles): ${row.join(' · ')}`); O.mats.forEach((m) => m.dispose()); await pause();
+    }
+    { // switching: 16 targets against one atlas
+      const O = obj(3), sep = Array.from({ length: 16 }, () => new THREE.WebGLRenderTarget(128, 128, { generateMipmaps: false })), atlas = target(512, 512);
+      for (const rt of sep) { renderer.setRenderTarget(rt); renderer.render(O.s, ocam); } sync(sep[15]);
+      const a = time(sep[15], 1, () => { for (const rt of sep) { renderer.setRenderTarget(rt); renderer.clear(true, true, false); renderer.render(O.s, ocam); } }) - base;
+      const b = time(atlas, 1, () => { for (let i = 0; i < 16; i++) { atlas.viewport.set((i % 4) * 128, Math.floor(i / 4) * 128, 128, 128); atlas.scissor.copy(atlas.viewport); atlas.scissorTest = true; renderer.setRenderTarget(atlas); renderer.clear(true, true, false); renderer.render(O.s, ocam); } atlas.scissorTest = false; atlas.viewport.set(0, 0, 512, 512); }) - base;
+      const e = time(sep[15], 1, () => { for (const rt of sep) { renderer.setRenderTarget(rt); renderer.clear(true, true, false); } }) - base;
+      say(`16 mid-tree bakes at 128 px: 16 targets ${a.toFixed(1)} ms (${(a / 16).toFixed(2)} each) · one atlas ${b.toFixed(1)} ms (${(b / 16).toFixed(2)} each) · 16 empty target switches ${e.toFixed(2)} ms`);
+      sep.forEach((rt) => rt.dispose()); O.mats.forEach((m) => m.dispose()); await pause();
+    }
+    { // a region of the world as one picture
+      const fx = -Math.sin(player.yaw), fz = -Math.cos(player.yaw), eye = new THREE.Vector3(player.x, ground(player.x, player.z) + 1.7, player.z);
+      for (const d of [100, 250]) {
+        const cx = player.x + fx * d, cz = player.z + fz * d, cy = farGround(cx, cz) + 8, cam = new THREE.PerspectiveCamera(2 * Math.atan(46 / d) * 180 / Math.PI, 1, Math.max(1, d - 50), d + 50);
+        cam.position.copy(eye); cam.lookAt(cx, cy, cz); cam.updateProjectionMatrix(); cam.updateMatrixWorld();
+        const row = [];
+        for (const S of [256, 512, 1024]) {
+          const rt = target(S, S); renderer.setRenderTarget(rt); renderer.render(scene, cam); sync(rt);
+          const ms = time1(rt, 2, () => { renderer.setRenderTarget(rt); renderer.clear(true, true, false); renderer.render(scene, cam); }) - base / 2;
+          row.push(`${S} px ${ms.toFixed(1)} ms`);
+        }
+        renderer.setRenderTarget(target(256, 256)); renderer.render(scene, cam); const I = renderer.info.render;
+        say(`64 m of world ${d} m ahead (${Math.round(I.triangles / 1000)}k triangles, ${I.calls} draws): ${row.join(' · ')}`); await pause();
+      }
+    }
+    say('times are per bake, after the graphics card has finished it; the game draws ~60 frames a second at 16 ms each');
+  } finally {
+    for (const rt of targets.values()) rt.dispose();
+    renderer.setRenderTarget(prevRT); renderer.autoClear = prevAuto; renderer.shadowMap.needsUpdate = prevShadow; shadowsNow();
+  }
+  return lines.join('\n');
+}
+// Graphics memory test: a web page cannot ask the device how much graphics memory it has, so this finds out the hard
+// way. It keeps adding 16 MB textures (each drawn into, so the memory is really taken, not only promised) until the
+// browser refuses one, the graphics context is lost, or you stop it. Each step is saved on the device first, so if the
+// app crashes the next load still says how far it got.
+const MEMTEST_KEY = 'foothold.memtest';
+function memTestNote() {
+  let r = null; try { r = JSON.parse(localStorage.getItem(MEMTEST_KEY) || 'null'); } catch (e) { /* ignore */ }
+  if (!r) return '';
+  const how = r.end || 'the page or app stopped (a crash, if you did not leave it)';
+  return `last memory test: reached ${r.mb} MB of test textures on top of ${r.base} MB already in use (total ${r.mb + r.base} MB) · ended: ${how} · ${new Date(r.t).toLocaleString()}`;
+}
+let memTest = null, memArmed = false;
+$('bMem').addEventListener('click', async () => {
+  if (memTest) { memTest.stop = true; return; }
+  // (asked on the button itself: the page's host may block pop-up dialogs, and a blocked confirm() answers no)
+  if (!memArmed) { memArmed = true; $('bMem').textContent = 'Tap again to start (the app may freeze or close)'; setTimeout(() => { if (memArmed && !memTest) { memArmed = false; $('bMem').textContent = 'Memory test (until it fails)'; } }, 5000); return; }
+  memArmed = false;
+  const was = running; running = false; memTest = { stop: false, targets: [] }; $('bMem').textContent = 'Stop memory test';
+  const gl = renderer.getContext(), T = gpuMem.totals(), base = Math.round((T.buffers + T.textures + T.renderbuffers + T.canvas) / 1048576);
+  const save = (mb, end) => { try { localStorage.setItem(MEMTEST_KEY, JSON.stringify({ mb, base, end, t: Date.now() })); } catch (e) { /* ignore */ } };
+  let lost = false; const onLost = () => { lost = true; }; canvas.addEventListener('webglcontextlost', onLost);
+  let mb = 0, end = null; save(0, null);
+  const pc = renderer.getClearColor(new THREE.Color()), pa = renderer.getClearAlpha(), prt = renderer.getRenderTarget();
+  try {
+    while (!memTest.stop) {
+      const rt = new THREE.WebGLRenderTarget(2048, 2048, { depthBuffer: false, generateMipmaps: false });
+      renderer.setRenderTarget(rt); renderer.setClearColor(new THREE.Color(Math.random(), Math.random(), Math.random()), 1); renderer.clear(true, false, false);
+      const px = new Uint8Array(4); renderer.readRenderTargetPixels(rt, 0, 0, 1, 1, px); // (waits for the GPU: the memory is really in use)
+      const err = gl.getError();
+      if (lost || gl.isContextLost()) { end = 'the graphics context was lost'; break; }
+      if (err === gl.OUT_OF_MEMORY) { end = 'the browser said out of memory'; rt.dispose(); break; }
+      memTest.targets.push(rt); mb += 16; save(mb, null);
+      $('perfLive').textContent = `memory test: ${mb} MB of test textures on top of ${base} MB (total ${mb + base} MB) · tap Stop to end`;
+      renderer.setRenderTarget(prt); renderer.setClearColor(pc, pa); renderer.render(scene, camera); // (the game still drawn, so a slowdown shows)
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    if (!end) end = 'stopped by you';
+  } catch (e) { end = `error: ${e.message}`; }
+  save(mb, end);
+  for (const rt of memTest.targets) rt.dispose();
+  renderer.setRenderTarget(prt); renderer.setClearColor(pc, pa); canvas.removeEventListener('webglcontextlost', onLost);
+  memTest = null; $('bMem').textContent = 'Memory test (until it fails)'; running = was;
+  $('perfLive').textContent = memTestNote();
+});
+$('bBake').addEventListener('click', async () => {
+  if (benching) return; benching = true; $('bBake').disabled = true; const was = running; running = false;
+  try { const txt = await bakeBenchmark((t) => { $('perfLive').textContent = t; }); $('perfOut').value = `${perfHeader()}\n\n${txt}\n\n${gpuMemReport()}`; }
+  catch (e) { $('perfLive').textContent = `bake benchmark failed: ${e.message}`; }
+  benching = false; $('bBake').disabled = false; running = was;
 });
 // The benchmark: stand still, then for each configuration settle for 1.5 s (shader compiles, refills) and measure 3 s.
 const BENCH = [
@@ -5570,9 +6757,19 @@ const BENCH = [
   ['plant collisions off', { qPlantCol: '0' }],
   ['foliage hidden', { qFoliage: '0' }],
   ['body collisions off', { qBodyCol: '0' }],
+  ['cards off (old far versions)', { qCards: '0' }],
   ['shadows off', { qShadow: '0' }],
   ['shadows every frame', { qShadow: '1' }],
   ['shadows every 4th frame', { qShadow: '4' }],
+  ['shadow filter plain (not sun disc)', { qShFilter: 'plain' }],
+  ['shadow blur half', { qShBlur: '0.5' }],
+  ['feet shadow map off', { qFeetSh: '0' }],
+  ['near shadow map off', { qNearSh: '0' }],
+  ['near shadow map every frame', { qNearSh: '1' }],
+  ['leafy tree meshes cast to 35 m', { qLeafSh: '35' }],
+  ['leafy tree meshes cast to 50 m', { qLeafSh: '50' }],
+  ['impostor shadows (no sun pictures)', { qSunPic: '0' }],
+  ['far shadow tiles off', { qFarSh: '0' }],
   ['no grown trees (cards only)', { qRing: '0' }],
   ['grown trees within 20 m', { qRing: '20' }],
   ['grown trees within 40 m', { qRing: '40' }],
@@ -5585,7 +6782,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qShBlur', 'qNearSh', 'qFeetSh', 'qFarSh', 'qLeafSh', 'qSunPic', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
@@ -5605,6 +6802,8 @@ $('bBench').addEventListener('click', async () => {
   const table = rows.map(([n, s]) => `${pad(n, 30)} ${pad(f1(s.med), 6)} ${pad(f1(s.p95), 6)} ${pad(String(s.drops) + '/' + s.m, 8)} ${pad(f1(s.move), 5)} ${pad(f1(s.moveMax), 6)} ${pad(f1(s.submit), 7)} ${pad(f1(s.near), 5)} ${pad(f1(s.gpu), 7)} ${pad(String(Math.round(s.calls)), 6)} ${(s.tris / 1e6).toFixed(2)}M${s === b ? '' : `   gpu ${Number.isNaN(s.gpu) ? '—' : (s.gpu - b.gpu >= 0 ? '+' : '') + f1(s.gpu - b.gpu)} · frame ${(s.med - b.med >= 0 ? '+' : '') + f1(s.med - b.med)}`}`).join('\n');
   $('perfOut').value = `${perfHeader()}
 
+${cardsReport()}
+
 benchmark, ${walk ? 'walking an arc' : 'standing still'} (ms; frame = time between frames, median and 95th percentile; drops = frames over 24 ms / frames;
 body = CPU for movement, collisions and plant physics (median, worst); submit = CPU to issue the render; near = CPU for near-field, tree and root refresh; gpu = GPU time)
 ${pad('configuration', 30)} ${pad('frame', 6)} ${pad('p95', 6)} ${pad('drops', 8)} ${pad('body', 5)} ${pad('worst', 6)} ${pad('submit', 7)} ${pad('near', 5)} ${pad('gpu', 7)} ${pad('calls', 6)} tris
@@ -5620,12 +6819,19 @@ ${perfSummary(240)}`;
 });
 renderer.shadowMap.autoUpdate = false;
 
+// Past this distance the fog leaves under 1/10 000 of anything's colour (FogExp2, density 0.0105): tiles and terrain pieces
+// whose nearest edge is further are not drawn.
+const FOG_CULL = 290;
+const revealQueue = []; // a new patch's tiles and terrain pieces, shown a few a frame
+let tilesAllHi = false; // (tests: every tile's full meshes, for a reference image)
 function updateTiles() {
+  for (let k = 0; k < 4 && revealQueue.length; k++) revealQueue.shift().userData.hold = false;
+  for (const L of patchLive.values()) for (const m of L.tiles) { const h = m.userData.half, dx = Math.max(0, Math.abs(m.userData.cx - player.x) - h), dz = Math.max(0, Math.abs(m.userData.cz - player.z) - h); m.visible = Math.hypot(dx, dz) < FOG_CULL && !m.userData.hold; }
   for (const t of tiles) {
     const dx = Math.max(0, Math.abs(t.userData.cx - player.x) - 32), dz = Math.max(0, Math.abs(t.userData.cz - player.z) - 32);
     const d = Math.hypot(dx, dz);
-    t.visible = d < 330;
-    const nearTile = d < 30;
+    t.visible = d < FOG_CULL && !t.userData.hold;
+    const nearTile = tilesAllHi || d < 30;
     if (t.userData.wasNear !== nearTile) { t.userData.wasNear = nearTile; shadowDirty = true; }
     for (const m of t.userData.hi) m.visible = nearTile;
     for (const m of t.userData.lo) m.visible = !nearTile;
@@ -5640,18 +6846,31 @@ async function start() {
   try {
     applyQuality();
     if (settings.place === 'gym') W = buildGymWorld(loadCaptures());
+    else if (settings.place === 'lod') W = buildLodWorld();
     else W = await generateWorld({ seed: settings.seed, age: settings.age, moisture: settings.moisture, storms: settings.storms, geology: settings.geology, region: settings.region, season: settings.season }, async (msg, p) => {
       stage.textContent = msg; fill.style.width = `${Math.round(p * 100)}%`; await nextFrame();
     });
     $('gymNav').hidden = !W.gym;
-    stage.textContent = 'Building meshes'; await nextFrame();
-    buildWorld(); spawn(); refreshNear(player.x, player.z, true);
+    stage.textContent = 'Building meshes'; fill.style.width = '0%'; await nextFrame();
+    { // in slices of about 50 ms, each followed by a frame that shows how far it has got
+      const phases = ['terrain', 'outcrops', 'deadfall', 'trees', 'impostors', 'fallen crowns', 'tiles', 'fields'], wt = [1, 1, 2, 3, 8, 2, 2, 1], it = buildWorld(); // (wt: rough shares of the time, for the bar)
+      installPhase = ''; installProg = null; let t0 = performance.now(), done = false;
+      while (!done) {
+        done = it.next().done;
+        if (!done && performance.now() - t0 < 50) continue;
+        const k = phases.indexOf(installPhase), pr = installProg && installProg.phase === installPhase ? installProg : null;
+        stage.textContent = `Building meshes: ${installPhase || 'setting up'}${pr ? ` ${Math.min(pr.i, pr.n).toLocaleString()} / ${pr.n.toLocaleString()}` : ''}`;
+        fill.style.width = `${Math.round(100 * (k < 0 ? 0 : wt.slice(0, k).reduce((x, y) => x + y, 0) + wt[k] * (pr ? Math.min(1, pr.i / pr.n) : 0)) / wt.reduce((x, y) => x + y, 0))}%`;
+        await nextFrame(); t0 = performance.now();
+      }
+    }
+    stage.textContent = 'Placing you and the plants near you'; await nextFrame(); spawn(); refreshNear(player.x, player.z, true);
     drawMapBase(); fillStand();
     const s = W.stats;
     if (W.gym) showStation(); else $('hudWorld').textContent = `seed ${W.seed} · ${W.age} yr · ${Math.round(s.stems)} trees/ha · ${s.logVol.toFixed(0)} m³/ha down wood`;
     $('genNote').textContent = `Last generation took ${(W.genMs / 1000).toFixed(1)} s on this device for ${W.trees.length.toLocaleString()} stems, snags and logs.`;
     fill.style.width = '100%';
-    renderer.shadowMap.needsUpdate = true;
+    shadowsNow();
     renderer.compile(scene, camera);
     $('loading').hidden = true;
     last = performance.now(); running = true;
@@ -5664,9 +6883,12 @@ start();
 
 // Small debugging handle for automated screenshots and console poking.
 window.foothold = {
-  get world() { return W; }, get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
-  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, MD, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
+  get world() { return W; }, tickPatches(ms, dt = 1 / 60) { const t0 = performance.now(); while (performance.now() - t0 < ms) patchTick(dt); }, patches: () => ({ maxStep: +(gen.maxStep || 0).toFixed(1), maxPhase: gen.maxPhase, byPhase: gen.byPhase, made: [...patchData.values()].map((P) => `${P.pi},${P.pj}`), live: [...patchLive.values()].map((L) => ({ at: `${L.P.pi},${L.P.pj}`, ms: L.ms })), busy: gen.busy ? `${gen.busy.pi},${gen.busy.pj}` : null, queue: gen.queue.map((q) => `${q.pi},${q.pj}`), installing: installQueue.length, lastMs: gen.ms, ready: gen.ready }), get supportRef() { return supportRef; }, mats, player, settings, ground: (x, z) => ground(x, z), resetRig, input, RIG, body, applyCam: () => applyCamera(), nearCells: () => near.cells, nearBatches: () => near.b, frame(dt, now) { frameBody(dt, now, dt * 1000); }, get shadowCount() { return shadowCount; }, perfOpt: () => perfOpt, step(dt) { movePlayer(dt); physStep(dt); refreshNear(player.x, player.z); },
+  crowns: () => logPick.filter((r) => r.m && r.m.solids.length).map((r) => ({ x: +((r.m.box[0] + r.m.box[1]) / 2).toFixed(2), z: +((r.m.box[2] + r.m.box[3]) / 2).toFixed(2), solids: r.m.solids.length, soft: r.m.solids.filter((so) => so._soft).length, live: !!r.md?.parts.some((pt) => pt.S), parts: r.md?.parts.length, built: r.md?.parts.filter((pt) => pt.S).length })),
+  probe: () => { const bx = player.x, bz = player.z, ci = Math.floor((bx + HALF) / 16), cj = Math.floor((bz + HALF) / 16); let cells = 0; for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) cells += (plantCells.get((ci + di) * 4096 + cj + dj) || []).length; return { plantsOn, bend: PHYS.bend, foliageOn, items: plantItemsNear(bx, bz, 2.5).length, cells, logs: logPick.length, modalT: modal.t }; },
+  physics: { switches: PHYS, setPlantCollide, setBodyCollide, setFoliage, ST, FR, modeWorker, modal: () => modal, clipScan, contacts: () => body.contacts, falls: () => falls, state: () => phys, useMain() { physReset('main'); }, audit(on = true) { if (!phys.core) physReset('main'); phys.core.audit = on; return phys.core; }, /* energy per stage on every free object (main thread): core.free.get(id).au */ useWorker() { physReset('worker'); }, capsules: () => bodyCapsules() },
   branches: { crunchSegs, crunchStack, branchLoad, get crunchList() { return crunchList; }, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, logBranches, plantVariant, target: () => breakTargetAt, pick() { const r = running; running = true; breakTarget(); running = r; return breakTargetAt; }, push: pushState, pushStart, pushStop, pushUpdate, breakBranch, treeSegs, plantCells: () => plantCells, brokenTrees: () => brokenTrees, limbSolids, logBranchCells: () => branchLogCells },
+  structures: () => ({ owners: modal.owners.size, withModes: [...modal.owners].filter((o) => o.md?.parts.some((pt) => pt.S)).length, parts: [...modal.owners].reduce((a, o) => a + o.md.parts.length, 0), partsBuilt: [...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0), pending: (modal.wait?.length || 0) + modal.jobs.size, hits: modal.hits, awake: modal.awake, ms: modal.ms, worker: !!modal.pool?.length, nodes: [...modal.owners].reduce((a, o) => a + o.md.parts.reduce((b2, pt) => b2 + (pt.S?.F.n || 0), 0), 0), kinds: [...modal.owners].map((o) => o.md?.kind), hidden: [...modal.owners].filter((o) => o.md).map((o) => { const D = o.ph.data; let h = 0, n = 0; for (let i = 3; i < D.length; i += 4) { n++; if (D[i] === 2) h++; } return o.md.kind + ' ' + h + '/' + n; }) }),
   plants: { lib: plantLib, roots: () => rootMeshObj, rootQueue: () => rootQueue, rootCells: () => rootCells, PL },
   debug: { branchSolids: () => [...new Set([...solids.values()].flat())].filter((o) => o.limb || o.branch), overTrack: (mode, side = -1, n = 120) => { // a way over, solved pose by pose, as joint positions in the barrier's frame [a along its normal from the near face, y up, s to the right] (for sim/)
       const B = body.barrier || ledgeAhead(player.x, player.z, -Math.sin(player.yaw), -Math.cos(player.yaw)); if (!B) return null; const sc = overScript('mantle', B), keys = overWorld(B, sc, side, bodyPose());
@@ -5682,9 +6904,21 @@ window.foothold = {
   bio: { BIO, stats: bioStats, reset() { bioStats.n = 0; bioStats.over = {}; bioStats.peakT = {}; bioStats.peakS = {}; } },
   loco: { stemAt, stemUnder, assess, grade, holdsNear, placeContact, stability, quadAllows, limbAt, GAIT4, TRACTION, get need() { return body.need; }, get q() { return body.q; } }, col: { topOf, supportAt, ceilingAt, duckPosture, saplings: () => saplingCells, steerAround, stemPushOut, stemObstacles, footSupport, supportGrad, slopeAt, trunkHit, solids: () => solids }, rig,
   pause() { running = false; },
+  gpuMem: () => ({ ...gpuMem.totals(), report: gpuMemReport() }), bakeBenchmark: () => bakeBenchmark(() => {}),
+  truth(R, allHi = true) { // a reference: every grown tree (and every tile's full meshes) out to R (or back to normal with R = 0)
+    tilesAllHi = R > 0 && allHi; PLANT_R = R > 0 ? R : +$('qRing').value; plantNear.cx = 1e9; refreshPlants(player.x, player.z, true); updateTiles(); },
+  frameAt(x, z, yaw, pitch, force = true) { player.x = x; player.z = z; player.yaw = yaw; player.pitch = pitch; player.eye = ground(x, z) + 1.65; if (body.eye) Object.assign(body.eye, { x, y: player.eye, z }); refreshNear(x, z, force); applyCamera(); sky.position.copy(camera.position); nearShadowAtPlayer(); shadowsNow(); uTime.value = 0; updateTiles(); },
+  farProbe(x, z) { // (tests) the far map's stored depth at a ground point vs the point's own
+    const y = ground(x, z), v = new THREE.Vector4(x, y, z, 1).applyMatrix4(farMatrix), u = ((v.x % 1) + 1) % 1, w = ((v.y % 1) + 1) % 1;
+    const px = new Uint8Array(4); renderer.readRenderTargetPixels(farAtlas, Math.floor(u * FAR_SH.N), Math.floor(w * FAR_SH.N), 1, 1, px);
+    const d = (px[0] / 16777216 + px[1] / 65536 + px[2] / 256 + px[3]) / 255 * 255 / 256;
+    return { y, coordZ: v.z, stored: d, diffM: (v.z - d) * FAR_SH.range, px: [...px], cTop: FAR_SH.cTop, slot: [Math.floor(u * 8), Math.floor(w * 8)] }; },
+  farFill() { FAR_SH.cTop = null; for (let k = 0; k < FAR_SH.n * FAR_SH.n; k++) { farTick(true); renderer.render(scene, camera); } return { drawn: FAR_SH.drawn, ms: FAR_SH.ms }; }, FAR_SH, NEAR_SH, sun: () => { const a = new Uint8Array(sunAtlas.width * sunAtlas.height * 4); renderer.readRenderTargetPixels(sunAtlas, 0, 0, sunAtlas.width, sunAtlas.height, a); let cov = 0; for (let i = 3; i < a.length; i += 4) cov += a[i] > 127; return { SUNC, w: sunAtlas.width, h: sunAtlas.height, cov, meta: [...sunMeta.image.data.slice(0, 8)], meta1: [...sunMeta.image.data.slice(SUNC.cap * 4, SUNC.cap * 4 + 8)], G: sunU.uSunG.value.toArray(), impDepth: impMats.depth === impMats.sunDepth }; }, // (tests: farFill draws every tile round you, a render each) FAR_SH, NEAR_SH,
+  cards, cardsStep() { cards.update(camera, renderer.getDrawingBufferSize(_dbs).y); }, uNear, player: () => player, camera: () => camera, renderer: () => renderer,
+  fallen: { uLogNear, fimpU, fallenCrown, fallenVariant, scene: () => scene, mat: () => fimpMat, cells: () => fimpCells, atlas: () => fimpAtlas, logBuf: () => logBuf, logLeafBuf: () => logLeafBuf, render() { rootWork(Infinity); renderer.render(scene, camera); }, pixels(y0 = 0, h = 768) { const rt = fimpAtlas, a = new Uint8Array(rt.width * h * 4); renderer.readRenderTargetPixels(rt, 0, y0, rt.width, h, a); let s = ''; for (let i = 0; i < a.length; i += 8192) s += String.fromCharCode.apply(null, a.subarray(i, i + 8192)); return { w: rt.width, h, b64: btoa(s) }; } }, // (fresh fallen trees' far cards: inspection)
   info() { return { near: Object.fromEntries(Object.entries(near.b).map(([k, v]) => [k, v.n])), calls: renderer.info.render.calls, triangles: renderer.info.render.triangles, geometries: renderer.info.memory.geometries }; },
   view(x, y, z, tx, ty, tz) { // free camera for inspection: player stands at the target so near detail loads there
-    player.x = tx; player.z = tz; this.renderOnce(); camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; renderer.render(scene, camera);
+    player.x = tx; player.z = tz; this.renderOnce(); camera.position.set(x, y, z); camera.lookAt(tx, ty, tz); sky.position.copy(camera.position); shadowsNow(); renderer.render(scene, camera);
   },
-  renderOnce() { refreshNear(player.x, player.z, true); applyCamera(); sky.position.copy(camera.position); renderer.shadowMap.needsUpdate = true; uTime.value = 0; updateTiles(); terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8); renderer.render(scene, camera); },
+  renderOnce() { refreshNear(player.x, player.z, true); applyCamera(); sky.position.copy(camera.position); nearShadowAtPlayer(); shadowsNow(); uTime.value = 0; updateTiles(); terrainU.uCenter.value.set(Math.round(player.x / 8) * 8, Math.round(player.z / 8) * 8); renderer.render(scene, camera); renderer.render(scene, camera); }, // (twice: the shadow maps are drawn after a render, for the next)
 };

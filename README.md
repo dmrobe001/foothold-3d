@@ -140,5 +140,5 @@ The same seed and settings always give the same world.
 
 ## Status
 
-Prototype. The world is 512 m × 512 m (26 ha). Generation takes 3–5 s on a laptop and longer on phones.
+Prototype. The world is made as 512 m × 512 m (26 ha) patches. The first takes 3–5 s on a laptop at load (longer on phones); the patches around you are made in the background as you walk (see `docs/worldgen.md`, "Beyond the first square").
 Next steps under consideration are in `docs/worldgen.md`.

@@ -31,7 +31,9 @@ const MU_FRESH = 0.7, MU_ROTTEN = 0.5; // steepest cross-slope (rise/run) a log 
 const SLIDE_STEP = 0.25, SLIDE_MAX = 80;
 const MIN_PIECE = 1.5;
 
-export function settleDeadfall(W, support) {
+export function settleDeadfall(W, support) { const it = settleDeadfallSteps(W, support); let r; do r = it.next(); while (!r.done); return r.value; }
+// the same, a slice at a time (it yields every few logs), so a patch arriving during play can settle between frames
+export function* settleDeadfallSteps(W, support) {
   const age = W.age, trees = W.trees, stats = { logs: 0, lodged: 0, glanced: 0, crushed: 0, slid: 0, slidM: 0, broken: 0, pieces: 0, nudged: 0, leaned: 0 };
   const fallYear = (t) => age - t.t;
   const standingAt = (n, yr) => !n.crushed && n.bornAt <= yr && (n.st === 0 || n.st === 1 || (n.st === 2 && fallYear(n) > yr));
@@ -146,7 +148,7 @@ export function settleDeadfall(W, support) {
 
   const logs = trees.filter((t) => t.st === 2).sort((a, b) => fallYear(a) - fallYear(b));
   for (const t of logs) {
-    stats.logs++;
+    if (++stats.logs % 6 === 0) yield;
     const r = mulberry32(hash3(Math.round(t.x * 10), Math.round(t.z * 10), 91)), yr = fallYear(t);
     const T = DECAY_T(t), fd = clamp(t.t / T, 0, 1), rad = t.d / 100;
     const sxL = rad * (1 - 0.15 * fd), szL = rad * (1 - 0.35 * fd), rr = (t.d / 200) * (1 - 0.15 * fd), sink = rr * (0.1 + 0.9 * fd);
@@ -267,7 +269,9 @@ export function settleDeadfall(W, support) {
   for (let pass = 0; pass < 9; pass++) {
     const last = pass === 8; // a stem still wedged between logs after that many nudges never made it
     const next = new Set();
+    let nn = 0;
     for (const n of work) {
+      if (++nn % 400 === 0) yield;
       if ((n.st !== 0 && n.st !== 1) || n.crushed) continue;
       const k0 = Math.floor((n.x + HALF) / PG), k1 = Math.floor((n.z + HALF) / PG), rn = n.d / 200, seen = new Set();
       for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) {

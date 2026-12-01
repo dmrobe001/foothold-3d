@@ -57,12 +57,12 @@
   .figure canvas { width: 100%; height: 150px; display: block; }
   .readout { font-family: var(--mono); font-size: 11px; color: var(--ink-2); min-height: 1.4em; }
   .note { font-size: 12px; color: var(--ink-3); line-height: 1.45; margin-top: 12px; }
-  .form { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
-  .form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-3); letter-spacing: 0.06em; text-transform: uppercase; }
-  .form select, .form input { background: var(--panel-solid); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 15px; text-transform: none; letter-spacing: 0; min-width: 0; }
+  .form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px 12px; }
+  .form label { min-width: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-3); letter-spacing: 0.06em; text-transform: uppercase; }
+  .form select, .form input { background: var(--panel-solid); border: 1px solid var(--line); border-radius: 6px; padding: 8px; font-size: 15px; text-transform: none; letter-spacing: 0; min-width: 0; width: 100%; max-width: 100%; text-overflow: ellipsis; }
   .form .seedrow { display: flex; gap: 6px; }
   .form .seedrow input { flex: 1; font-family: var(--mono); }
-  .actions { display: flex; gap: 8px; margin-top: 14px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
   #mapwrap { position: relative; width: 100%; aspect-ratio: 1; max-width: 100%; }
   #mapwrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: 4px; }
   .legend { display: flex; flex-wrap: wrap; gap: 6px 14px; margin-top: 8px; font-size: 12px; color: var(--ink-2); }
@@ -72,6 +72,7 @@
   #knob { position: absolute; left: 50%; top: 50%; width: 52px; height: 52px; margin: -26px 0 0 -26px; border-radius: 50%; background: rgba(236, 230, 216, 0.32); border: 1px solid rgba(236, 230, 216, 0.45); }
   #bBreak { position: fixed; right: calc(12px + env(safe-area-inset-right, 0px)); bottom: calc(110px + env(safe-area-inset-bottom, 0px)); }
   #hint { position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom, 0px)); transform: translateX(-50%); padding: 7px 12px; font-size: 13px; color: var(--ink-2); pointer-events: none; transition: opacity 1.2s; white-space: nowrap; }
+  #patchNote { position: fixed; right: calc(10px + env(safe-area-inset-right, 0px)); bottom: calc(30px + env(safe-area-inset-bottom, 0px)); font-family: var(--mono); font-size: 10px; color: rgba(236, 230, 216, 0.6); pointer-events: none; padding: 0 4px; white-space: nowrap; }
   #fps { position: fixed; right: calc(10px + env(safe-area-inset-right, 0px)); bottom: calc(8px + env(safe-area-inset-bottom, 0px)); font-family: var(--mono); font-size: 10px; color: rgba(236, 230, 216, 0.6); pointer-events: auto; cursor: pointer; padding: 6px 4px; }
   #perfLive { font-family: var(--mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; margin: 8px 0; }
   #perfOut { width: 100%; min-height: 140px; font-family: var(--mono); font-size: 10px; background: rgba(0,0,0,0.25); color: inherit; border: 1px solid var(--line); border-radius: 6px; }
@@ -139,7 +140,7 @@
   <h2>World</h2>
   <p class="sub">Every world is reproducible from these settings. Regenerating re-runs terrain, hydrology and the forest simulation.</p>
   <div class="form">
-    <label for="fPlace">Place<select id="fPlace"><option value="forest">Forest</option><option value="gym">Testing gym</option></select></label>
+    <label for="fPlace">Place<select id="fPlace"><option value="forest">Forest</option><option value="gym">Testing gym</option><option value="lod">LOD line (trees on bare ground)</option></select></label>
     <label for="fSeed">Seed<span class="seedrow"><input id="fSeed" type="number" inputmode="numeric" min="1" max="999999"><button class="btn" id="bDice" type="button" aria-label="Random seed">↻</button></span></label>
     <label for="fAge">Years since fire<select id="fAge"><option value="40">40 · young</option><option value="90">90</option><option value="160">160 · mature</option><option value="300">300 · old growth</option></select></label>
     <label for="fRegion">Region<select id="fRegion"><option value="temperate">Cool temperate</option><option value="mediterranean">Mediterranean</option><option value="mountain">Mountain</option></select></label>
@@ -163,6 +164,7 @@
 <button class="btn" id="bBreak" hidden>Push</button>
 <div id="hint" class="chip">Drag to look · WASD to walk · Shift to run · Q to step carefully</div>
 <div id="fps" role="button" aria-label="Performance" title="Performance (P)"></div>
+<div id="patchNote" aria-live="polite" hidden></div>
 
 <section class="panel" id="pPerf" hidden>
   <button class="btn close" id="perfClose">Close</button>
@@ -171,7 +173,20 @@
   <div id="perfLive"></div>
   <div class="form">
     <label for="qShadow">Shadows<select id="qShadow"><option value="1">Every frame</option><option value="2" selected>Every 2nd frame</option><option value="4">Every 4th frame</option><option value="0">Off</option></select></label>
-    <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="32" selected>32 m</option><option value="40">40 m</option></select></label>
+    <label for="qShFilter">Shadow edges<select id="qShFilter"><option value="pcss" selected>Sun disc (blur grows with height)</option><option value="plain">Plain filter (old)</option></select></label>
+    <label for="qShBlur">Shadow blur strength<select id="qShBlur"><option value="1" selected>Sun disc (physical)</option><option value="0.5">Half</option><option value="0.25">Quarter</option></select></label>
+    <label for="qFeetSh">Feet shadows (8 m map, finest)<select id="qFeetSh"><option value="1" selected>On, every frame</option><option value="0">Off</option></select></label>
+    <label for="qNearSh">Near shadows (low things, sharp)<select id="qNearSh"><option value="2" selected>Every 2nd frame (between main map redraws)</option><option value="1">Every frame</option><option value="0">Off</option></select></label>
+    <label for="qFarSh">Far shadows (world-fixed tiles to 256 m)<select id="qFarSh"><option value="4" selected>One tile every 4th frame</option><option value="16">One tile every 16th frame</option><option value="0">Off (main map only)</option></select></label>
+    <label for="qLeafSh">Trees cast their full mesh out to<select id="qLeafSh"><option value="25" selected>25 m (the grown ring)</option><option value="35">35 m</option><option value="50">50 m</option></select></label>
+    <label for="qSunPic">Tree shadows beyond that<select id="qSunPic"><option value="1" selected>Sun pictures (one per variant)</option><option value="0">Impostor cards (old)</option></select></label>
+    <label for="qRing">Grown trees within<select id="qRing"><option value="0">None (cards only)</option><option value="20">20 m</option><option value="25" selected>25 m</option><option value="32">32 m</option><option value="40">40 m</option></select></label>
+    <label for="qCards">Objects beyond the grown ring<select id="qCards"><option value="1" selected>Live cards</option><option value="0">Old far versions</option></select></label>
+    <label for="qFade">Crossfade (mesh to card, old card to new)<select id="qFade"><option value="1" selected>On (0.4 s blend)</option><option value="0">Off (hard swap)</option></select></label>
+    <label for="qEps">Card error before it is baked again<select id="qEps"><option value="1">1 pixel</option><option value="2">2 pixels</option><option value="3" selected>3 pixels</option><option value="6">6 pixels</option></select></label>
+    <label for="qPool">Card memory<select id="qPool"><option value="10">160 MB</option><option value="20">320 MB</option><option value="40" selected>640 MB</option><option value="80">1280 MB</option></select></label>
+    <label for="qTint">Card debug tint<select id="qTint"><option value="0" selected>Off</option><option value="1">By how baked: green snapshot in the ring, blue outside it, red beyond shadows</option></select></label>
+    <label for="qCardR">Cards out to<select id="qCardR"><option value="50">50 m</option><option value="71">71 m</option><option value="100">100 m</option><option value="120" selected>120 m</option></select></label>
     <label for="qFoliage">Foliage<select id="qFoliage"><option value="1">Shown</option><option value="0">Hidden (wood, rock and ground only)</option></select></label>
     <label for="qBodyCol">Body collisions<select id="qBodyCol"><option value="1">On</option><option value="0">Off (walk on the ground through everything)</option></select></label>
     <label for="qPlantCol">Plant collisions<select id="qPlantCol"><option value="1" selected>On</option><option value="0">Off (only rock and soil)</option></select></label>
@@ -180,7 +195,7 @@
     <label for="qPR">Resolution<select id="qPR"><option value="auto">Default</option><option value="1">1× pixels</option><option value="0.75">0.75× pixels</option><option value="0.5">0.5× pixels</option></select></label>
   </div>
   <label class="check"><input type="checkbox" id="qWalk" checked> Walk during the benchmark (catches the stalls you feel when moving)</label>
-  <div class="actions"><button class="btn primary" id="bBench" type="button">Run benchmark (~1 min)</button><button class="btn" id="bPerfCopy" type="button">Copy report</button></div>
+  <div class="actions"><button class="btn primary" id="bBench" type="button">Run benchmark (~1 min)</button><button class="btn" id="bBake" type="button">Bake benchmark (~10 s)</button><button class="btn" id="bMem" type="button">Memory test (until it fails)</button><button class="btn" id="bPerfCopy" type="button">Copy report</button></div>
   <textarea id="perfOut" readonly></textarea>
 </section>
 
