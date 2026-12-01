@@ -106,12 +106,63 @@ scene.add(hemi);
 const sun = new THREE.DirectionalLight(new THREE.Color().setRGB(1.0, 0.93, 0.80, THREE.SRGBColorSpace), 3.0);
 sun.shadow.camera.left = -48; sun.shadow.camera.right = 48; sun.shadow.camera.top = 48; sun.shadow.camera.bottom = -48;
 sun.shadow.camera.near = 1; sun.shadow.camera.far = 320;
-sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
+sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03; // (every shadow camera spans 319 m of depth, near 1 to far 320: the PCSS lookup assumes it)
 scene.add(sun, sun.target); sun.shadow.camera.layers.enable(2);
 // Shadows fade out toward the edge of the shadow map (from 70% to 95% of the way out from its centre, in the light's
 // frame) instead of stopping at it: the map follows you, and a hard edge drew a moving line of light across the ground
-THREE.ShaderChunk.shadowmap_pars_fragment = THREE.ShaderChunk.shadowmap_pars_fragment.replace('\t\treturn shadow;', '\t\treturn mix( shadow, 1.0, smoothstep( 0.7, 0.95, 2.0 * length( shadowCoord.xy - 0.5 ) ) );');
-if (!THREE.ShaderChunk.shadowmap_pars_fragment.includes('smoothstep( 0.7, 0.95')) console.error('shadow edge fade: the shader chunk did not match');
+//
+// The sun is a disc 0.53° (9.3 mrad) across, so a shadow's edge is blurred by 9.3 mm for every metre between the thing
+// casting it and the surface it falls on: a twig on the ground casts a crisp shadow, a crown 20 m up a soft one (and a
+// gap in the canopy throws a soft disc of light, an image of the sun). Each lookup (PCSS, percentage-closer soft
+// shadows) first searches the map round the point for whatever blocks it and averages how far up toward the sun those
+// blockers are, then blurs by that distance times 9.3 mrad (and by at least about a texel, so texels never show as
+// steps). Each light's shadow.radius carries how wide that blur is in the map's own units, per unit of its depth range:
+// k = 0.0093 × (far − near) / width (sunPenumbra below). A negative radius gives three.js's plain filter (for comparison).
+const SUN_DISC = 0.0093;
+const sunPenumbra = (sh) => SUN_DISC * (sh.camera.far - sh.camera.near) / (sh.camera.right - sh.camera.left);
+function shadowFilter(kind) { // 'pcss' or 'plain' (three.js's filter, for comparison): each light's radius carries it
+  for (const L of [sun]) L.shadow.radius = (kind === 'plain' ? -1 : 1) * sunPenumbra(L.shadow);
+  shadowDirty = true;
+}
+sun.shadow.radius = sunPenumbra(sun.shadow);
+{
+  const C = THREE.ShaderChunk.shadowmap_pars_fragment, i0 = C.indexOf('\tfloat getShadow('), i1 = C.indexOf('\tvec2 cubeToUV(');
+  const pcss = `
+	float shadowTap2( sampler2D m, vec2 size, vec2 uv, float z ) { // four texels' compares, weighted by where uv falls between them
+		vec2 t = uv * size - 0.5, f = fract( t ), b = ( floor( t ) + 0.5 ) / size, d = 1.0 / size;
+		return mix( mix( texture2DCompare( m, b, z ), texture2DCompare( m, b + vec2( d.x, 0.0 ), z ), f.x ),
+			mix( texture2DCompare( m, b + vec2( 0.0, d.y ), z ), texture2DCompare( m, b + d, z ), f.x ), f.y );
+	}
+	const vec2 SH_DISC[ 8 ] = vec2[]( vec2( 0.92, 0.17 ), vec2( 0.38, 0.85 ), vec2( -0.42, 0.78 ), vec2( -0.95, 0.06 ), vec2( -0.55, -0.71 ), vec2( 0.12, -0.96 ), vec2( 0.71, -0.58 ), vec2( 0.0, 0.0 ) );
+	float getShadow( sampler2D shadowMap, vec2 shadowMapSize, float shadowBias, float shadowRadius, vec4 shadowCoord ) {
+		float shadow = 1.0;
+		shadowCoord.xyz /= shadowCoord.w;
+		shadowCoord.z += shadowBias;
+		bool inFrustum = shadowCoord.x >= 0.0 && shadowCoord.x <= 1.0 && shadowCoord.y >= 0.0 && shadowCoord.y <= 1.0;
+		if ( inFrustum && shadowCoord.z <= 1.0 ) {
+			vec2 tx = 1.0 / shadowMapSize;
+			if ( shadowRadius < 0.0 ) { // three.js's own filter
+				shadow = 0.0;
+				for ( int j = -2; j <= 2; j += 2 ) for ( int k = -2; k <= 2; k += 2 ) shadow += texture2DCompare( shadowMap, shadowCoord.xy + vec2( float( j ), float( k ) ) * tx * 0.5, shadowCoord.z );
+				shadow /= 9.0;
+			} else {
+				// blockers: within the widest blur this map can need (40 m up), and at least two texels round
+				float rs = max( 0.5 * shadowRadius * 40.0 * SH_DEPTH_PER_M, 2.0 * tx.x ), zb = 0.0, nb = 0.0;
+				for ( int j = 0; j < 8; j ++ ) { float d = unpackRGBAToDepth( texture2D( shadowMap, shadowCoord.xy + SH_DISC[ j ] * rs ) ); if ( d < shadowCoord.z ) { zb += d; nb += 1.0; } }
+				if ( nb > 0.0 ) {
+					float r = max( 0.5 * shadowRadius * ( shadowCoord.z - zb / nb ), 0.75 * tx.x ); // the blur's half-width
+					shadow = 0.0;
+					for ( int j = 0; j < 8; j ++ ) shadow += shadowTap2( shadowMap, shadowMapSize, shadowCoord.xy + SH_DISC[ j ] * r, shadowCoord.z );
+					shadow /= 8.0;
+				}
+			}
+		}
+		return mix( shadow, 1.0, smoothstep( 0.7, 0.95, 2.0 * length( shadowCoord.xy - 0.5 ) ) ); // fades out toward the map's edge
+	}
+`;
+  if (i0 < 0 || i1 < 0) console.error('PCSS: the shadow chunk did not match');
+  else THREE.ShaderChunk.shadowmap_pars_fragment = C.slice(0, i0) + '#define SH_DEPTH_PER_M ( 1.0 / 319.0 )\n' + pcss + C.slice(i1);
+}
 
 // sky dome
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1200, 32, 16), new THREE.ShaderMaterial({
@@ -6229,7 +6280,7 @@ patches  ${patchLive.size} installed · ${patchData.size} made${gen.busy ? ' · 
 plants  ${modal.owners.size} live · ${[...modal.owners].reduce((a, o) => a + o.md.parts.filter((pt) => pt.S).length, 0)} of ${[...modal.owners].reduce((a, o) => a + o.md.parts.length, 0)} parts built · ${modal.wait?.length || 0} waiting for a builder (${modal.pool?.length || 0} builders) · push-back ${Math.round(Math.hypot(...phys.force))} N`;
 }
 function applyPerfOpt() {
-  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
+  PHYS.body = $('qBodyCol').value === '1'; setPlantCollide($('qPlantCol').value === '1'); setFoliage($('qFoliage').value === '1'); PLANT_R = +$('qRing').value; perfOpt.shadow = +$('qShadow').value; shadowFilter($('qShFilter').value); perfOpt.roots = $('qRoots').value === '1'; perfOpt.ground = $('qGround').value === '1'; perfOpt.pr = $('qPR').value;
   cards.S.on = $('qCards').value === '1'; cards.S.eps = +$('qEps').value; cards.S.cardR = +$('qCardR').value; cards.S.maxPages = +$('qPool').value; cards.tint.value = +$('qTint').value; cards.S.fade = $('qFade').value === '1';
   sun.castShadow = perfOpt.shadow > 0; if (!sun.castShadow) renderer.shadowMap.needsUpdate = true;
   if (rootMeshObj) rootMeshObj.visible = perfOpt.roots;
@@ -6237,7 +6288,7 @@ function applyPerfOpt() {
   renderer.setPixelRatio(perfOpt.pr === 'auto' ? Math.min(devicePixelRatio || 1, settings.quality === 'high' ? 2 : 1.25) : +perfOpt.pr); // numbers: device pixels per CSS pixel
   resize(); plantNear.cx = 1e9; refreshPlants(player.x, player.z, true);
 }
-for (const id of ['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
+for (const id of ['qShadow', 'qShFilter', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade']) $(id).addEventListener('change', applyPerfOpt);
 function perfPanel(show) { $('pPerf').hidden = !(show ?? $('pPerf').hidden); if (!$('pPerf').hidden) { toggle(null); $('perfLive').textContent = `${perfSummary(120)}\n${cardsReport()}\n${gpuMemReport()}\n${memTestNote()}`; } }
 $('fps').addEventListener('click', () => perfPanel());
 $('perfClose').addEventListener('click', () => perfPanel(false));
@@ -6384,6 +6435,7 @@ const BENCH = [
   ['shadows off', { qShadow: '0' }],
   ['shadows every frame', { qShadow: '1' }],
   ['shadows every 4th frame', { qShadow: '4' }],
+  ['shadow filter plain (not sun disc)', { qShFilter: 'plain' }],
   ['no grown trees (cards only)', { qRing: '0' }],
   ['grown trees within 20 m', { qRing: '20' }],
   ['grown trees within 40 m', { qRing: '40' }],
@@ -6396,7 +6448,7 @@ let benching = false;
 const bench = { walk: false, pitch: 0 };
 $('bBench').addEventListener('click', async () => {
   if (benching) return; benching = true; $('bBench').disabled = true;
-  const keep = Object.fromEntries(['qShadow', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
+  const keep = Object.fromEntries(['qShadow', 'qShFilter', 'qRing', 'qRoots', 'qGround', 'qPR', 'qPlantCol', 'qFoliage', 'qBodyCol', 'qCards', 'qEps', 'qCardR', 'qPool', 'qTint', 'qFade'].map((id) => [id, $(id).value]));
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const rows = [], start = { x: player.x, z: player.z, yaw: player.yaw, pitch: player.pitch }, walk = $('qWalk').checked;
   input.keys.clear?.(); perf.spikes = [];
