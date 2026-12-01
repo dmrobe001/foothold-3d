@@ -1468,7 +1468,7 @@ function* bakeImpostorSteps(keys, had = null, pause = false) { // had: cells alr
 // tree. It is drawn through the impostor instances (their per-tree data: base, scale, atlas cell) with sunCardDepth.
 const SUNC = { G: 21, px: 96, cap: 0, perRow: 1, n: 0, ms: 0 };
 const sunU = { uSunAtlas: { value: null }, uSunMeta: { value: null }, uSunG: { value: new THREE.Vector4(21, 1, 1, 1) }, uFX: { value: FX }, uFY: { value: FY }, uFZ: { value: FZ } };
-let sunAtlas = null, sunMeta = null;
+let sunAtlas = null, sunMeta = null, sunScratch = null, sunDown = null; const sunDownScene = new THREE.Scene();
 function bakeSunCards(list, perRow, only = null) { // only: indices to bake (null: all, into a fresh atlas when it must grow)
   const t0 = performance.now(), G = SUNC.G, px = SUNC.px;
   if (only && (!sunAtlas || list.length > SUNC.cap)) only = null;
@@ -1489,6 +1489,18 @@ function bakeSunCards(list, perRow, only = null) { // only: indices to bake (nul
   const scene = new THREE.Scene(), cam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 10), M = sunMeta.image.data;
   const prevRT = renderer.getRenderTarget(), prevAuto = renderer.autoClear, prevCol = renderer.getClearColor(new THREE.Color()), prevA = renderer.getClearAlpha();
   renderer.autoClear = false; renderer.setClearColor(0x000000, 0);
+  if (!sunScratch) {
+    sunScratch = new THREE.WebGLRenderTarget(4 * px, 4 * px, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, generateMipmaps: false });
+    sunDown = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({ depthTest: false, depthWrite: false, uniforms: { uS: { value: sunScratch.texture }, uO: { value: new THREE.Vector2() } },
+      vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+      fragmentShader: `uniform sampler2D uS; uniform vec2 uO;
+        void main() {
+          ivec2 b = ivec2(gl_FragCoord.xy - uO) * 4; float n = 0.0, z = 0.0;
+          for (int j = 0; j < 4; j++) for (int i = 0; i < 4; i++) { vec4 t = texelFetch(uS, b + ivec2(i, j), 0); if (t.a > 0.5) { n += 1.0; z = max(z, (t.r * 255.0 + t.g) / 255.0); } }
+          z = min(z, 0.9999) * 255.0; gl_FragColor = vec4(floor(z) / 255.0, fract(z), 0.0, n / 16.0);
+        }` }));
+    sunDown.frustumCulled = false; sunDownScene.add(sunDown);
+  }
   const idx = only || list.map((_, i) => i);
   for (const i of idx) {
     const k = list[i], v = plantVariant(k.sp, k.ci, k.shape, 0), lm = leafM[isConifer(k.sp) ? 'needle' : 'leaf'];
@@ -1501,7 +1513,12 @@ function bakeSunCards(list, perRow, only = null) { // only: indices to bake (nul
     const mb = new THREE.Mesh(v.barkGeo, barkM), ml = new THREE.Mesh(v.leafGeo, lm); scene.add(mb, ml);
     cam.left = x0; cam.right = x1; cam.bottom = y0; cam.top = y1; cam.near = 0.5; cam.far = 2 * zr + 1;
     cam.position.copy(FZ).multiplyScalar(zr + 0.5); cam.up.copy(FY); cam.lookAt(0, 0, 0); cam.updateProjectionMatrix();
-    bakeShot(sunAtlas, (i % G) * px, Math.floor(i / G) * px, px, px, 0, scene, cam);
+    // 4 × 4 samples per texel (needles are far thinner than a texel: one sample caught a scatter of them), reduced to
+    // the fraction covered and the depth of the covered sample nearest the sun
+    renderer.setRenderTarget(sunScratch); renderer.clear(true, true, false); renderer.render(scene, cam);
+    sunAtlas.viewport.set((i % G) * px, Math.floor(i / G) * px, px, px); sunAtlas.scissor.copy(sunAtlas.viewport); sunAtlas.scissorTest = true;
+    sunDown.material.uniforms.uO.value.set((i % G) * px, Math.floor(i / G) * px); renderer.setRenderTarget(sunAtlas); renderer.render(sunDownScene, farCopyCam);
+    sunAtlas.viewport.set(0, 0, sunAtlas.width, sunAtlas.height); sunAtlas.scissorTest = false;
     scene.remove(mb, ml);
     M.set([x0, x1, y0, y1], i * 4); M.set([zr, top * 1.03, 1, 0], (SUNC.cap + i) * 4); // (top × 1.03: the impostor's height scale is the tree's height × its padded top, as bakeImpostors pads it)
   }
@@ -1527,7 +1544,12 @@ function sunCardDepth() { // an impostor instance's shadow, drawn as its variant
 	vSunZ = sZ * m1.x * 0.5 * projectionMatrix[2][2]; // depth units per unit of the picture's stored depth`);
     // (three.js hands a custom depth material the drawn material's map and alpha cut-off: here they are the impostor
     // atlas's, which this quad must not be cut by, so those steps go)
-    sh.fragmentShader = 'uniform sampler2D uSunAtlas; varying vec2 vSunUv; varying float vSunZ;\n' + sh.fragmentShader.replace('#include <map_fragment>', '').replace('#include <alphatest_fragment>', '').replace('#include <alphamap_fragment>', '').replace('float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5;', `vec4 sc = texture2D(uSunAtlas, vSunUv); if (sc.a < 0.5) discard;
+    sh.fragmentShader = 'uniform sampler2D uSunAtlas; varying vec2 vSunUv; varying float vSunZ;\n' + sh.fragmentShader.replace('#include <map_fragment>', '').replace('#include <alphatest_fragment>', '').replace('#include <alphamap_fragment>', '').replace('float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5;', `vec4 sc = texture2D(uSunAtlas, vSunUv);
+	{ // the texel's covered fraction, kept by a fixed 4 × 4 pattern over the shadow map's pixels (the blur averages it to a grey)
+		ivec2 q = ivec2(gl_FragCoord.xy) & 3; int bi = q.x + q.y * 4;
+		float th = (float(bi == 0 ? 0 : bi == 1 ? 8 : bi == 2 ? 2 : bi == 3 ? 10 : bi == 4 ? 12 : bi == 5 ? 4 : bi == 6 ? 14 : bi == 7 ? 6 : bi == 8 ? 3 : bi == 9 ? 11 : bi == 10 ? 1 : bi == 11 ? 9 : bi == 12 ? 15 : bi == 13 ? 7 : bi == 14 ? 13 : 5) + 0.5) / 16.0;
+		if (sc.a < th) discard;
+	}
 	float fragCoordZ = 0.5 * vHighPrecisionZW[0] / vHighPrecisionZW[1] + 0.5 + vSunZ * ((sc.r * 255.0 + sc.g) / 255.0 * 2.0 - 1.0);
 	gl_FragDepth = fragCoordZ;`);
     if (!sh.fragmentShader.includes('gl_FragDepth = fragCoordZ') || !sh.vertexShader.includes('vSunUv =')) console.error('sun pictures: a depth shader did not match');
